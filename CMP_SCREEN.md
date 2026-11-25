@@ -808,9 +808,14 @@ and 20.53 tok/s with resident C1, an 8.3-8.6% gain against
 The independent layer-15 operator matched a further 6,266,880
 FP32 partial sums and 119,808 output halves. Its three
 projection medians fell from 0.358-0.359 to 0.121-0.127 ms.
-An independent-load A-B-B-A confirmation is running across
-five code and prose waves and a fresh 192-step holdout.
-Receipts: `exl3-dense-c1/` and `exl3-dense-c1-short-card0-c1/`.
+The cooled A-B-B-A confirmation used five short waves for each
+of code and prose, a separate pair of 192-step requests, and an
+8K prefill check. Both pairs matched all 712 choices and stopping
+positions. Short decode rose 8.50%/8.77% against 0.22% control
+drift, and the holdout rose 8.09%/8.88%. Prefill stayed within
+0.25%. All four loads sampled 20,676 MiB peak. These are unscored.
+Receipts: `exl3-dense-c1/`, `exl3-dense-c1-short-card0-c1/` and
+`exl3-dense-c1-confirm-card0-c1/`.
 
 ### Releasing packed copies of resident weights
 
@@ -825,8 +830,25 @@ changes in this single replay are diagnostic only.
 The separate `drop-fill` trial charges the net bytes after packed
 copies are released. It loaded 24 resident matrices rather than
 18 at the same 20,678 MiB sampled peak. The frozen schedule still
-matched all 448 logit rows and 74 prefill activations. A live C1
-boundary bracket is running against the 18-matrix control,
-including the 2,049-token prompt that ends in a one-row prefill.
-These remain private diagnostics.
-Receipts: `exl3-dense-retire-fixed/`.
+matched all 448 logit rows and 74 prefill activations. The C1
+boundary bracket, including a 2,049-token prompt ending in one
+prefill row, matched all 132 choices and stopping positions. The
+C4 bracket used three complete four-request waves and matched all
+384 choices and stopping positions. Both kept the 49,152-token pool.
+
+| Internal trace | Keep packed copies | Release packed copies and refill | Gain vs both controls |
+| --- | ---: | ---: | ---: |
+| C1 boundary decode | 20.43-20.61 tok/s | 21.08 tok/s | 2.30-3.21% |
+| C4 per-request decode | 15.00-15.05 tok/s | 15.36 tok/s | 2.02-2.36% |
+
+The first C4 launch had an incomplete final group and produced no
+comparison. The first feature run shut down when a training job took
+the card. The retry on CMP 0 cancelled an active resident mixed
+prefill, drained the two decoders, and returned the exact answer
+from an uncached retry. It also passed 32,704-token retrieval, the
+four-slot wave and a native tool call, and shut down at 20,678 MiB
+sampled peak. The timing results remain unscored and the path stays
+experimental.
+Receipts: `exl3-dense-retire-fixed/`, `exl3-dense-retire-short-card1-c1/`,
+`exl3-dense-retire-bracket-card0-retry-c4/` and
+`exl3-dense-retire-features-card0/`.

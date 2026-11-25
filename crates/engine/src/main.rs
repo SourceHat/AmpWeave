@@ -284,9 +284,17 @@ async fn main() -> Result<()> {
             {
                 use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler};
                 use meshify_cuda::runner::Eager;
+                let cases = trace::Cases::read(&cases, decode_width, fixed)?;
                 meshify_cuda::check_released(&device)?;
                 let seal = SnapshotSeal::read(&snapshot_lock)?;
                 check_pin(&seal)?;
+                let compact = seal.repo == "Qwen/Qwen3-4B-AWQ";
+                let (context, pool, slots, cap) = if compact {
+                    (8192, 16384, 2, 7168u64)
+                } else {
+                    (32768, 49152, 4, 22528u64)
+                };
+                ensure!(decode_width <= slots, "decode width exceeds profile slots");
                 let snapshot = Snapshot::open(&model_dir, Some(&seal))?;
                 let chat = ChatTokenizer::load(&model_dir)?;
                 let mut eos = vec![snapshot.config.eos_token_id];
@@ -294,16 +302,6 @@ async fn main() -> Result<()> {
                     ["<|im_end|>", "<|endoftext|>"]
                         .into_iter()
                         .filter_map(|e| chat.id(e)),
-                );
-                let compact = seal.repo == "Qwen/Qwen3-4B-AWQ";
-                let (context, pool, slots, cap) = if compact {
-                    (8192, 16384, 2, 7168u64)
-                } else {
-                    (32768, 49152, 4, 22528u64)
-                };
-                ensure!(
-                    (1..=slots).contains(&decode_width) && (decode_width == 1 || fixed),
-                    "decode width exceeds profile slots or requires --fixed"
                 );
                 let page = if snapshot.layout == Layout::Awq {
                     16
@@ -326,15 +324,7 @@ async fn main() -> Result<()> {
                     false,
                 )?;
                 model.warmup()?;
-                trace::run(
-                    &mut model,
-                    &mut scheduler,
-                    &cases,
-                    &out,
-                    &eos,
-                    fixed,
-                    decode_width,
-                )?;
+                trace::run(&mut model, &mut scheduler, cases, &out, &eos, fixed)?;
             }
             #[cfg(not(feature = "native"))]
             {

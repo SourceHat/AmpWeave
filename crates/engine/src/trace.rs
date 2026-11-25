@@ -19,6 +19,47 @@ struct Case {
     forced_ids: Vec<u32>,
 }
 
+pub struct Cases {
+    inputs: Vec<Case>,
+    width: usize,
+}
+
+impl Cases {
+    pub fn read(path: &Path, width: usize, fixed: bool) -> Result<Self> {
+        ensure!(
+            (1..=4).contains(&width) && (width == 1 || fixed),
+            "invalid trace decode width (multiple requests require --fixed)"
+        );
+        let inputs = BufReader::new(File::open(path)?)
+            .lines()
+            .enumerate()
+            .map(|(line, raw)| -> Result<Case> {
+                serde_json::from_str(&raw?)
+                    .with_context(|| format!("trace case at line {}", line + 1))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!inputs.is_empty(), "trace manifest has no requests");
+        ensure!(
+            inputs.len().is_multiple_of(width),
+            "last trace group has fewer than {width} requests"
+        );
+        for (index, group) in inputs.chunks_exact(width).enumerate() {
+            let limit = group[0].steps;
+            ensure!(
+                (1..=256).contains(&limit)
+                    && group.iter().all(|case| {
+                        case.steps == limit
+                            && (case.forced_ids.is_empty()
+                                || case.forced_ids.len() == limit as usize)
+                    }),
+                "trace group {} needs equal positive step counts and valid forced IDs",
+                index + 1
+            );
+        }
+        Ok(Self { inputs, width })
+    }
+}
+
 #[derive(Serialize)]
 struct Step {
     id: u32,
@@ -115,44 +156,19 @@ impl Lane {
 pub fn run(
     model: &mut Eager,
     scheduler: &mut Scheduler,
-    cases: &Path,
+    cases: Cases,
     out: &Path,
     eos: &[u32],
     fixed: bool,
-    width: usize,
 ) -> Result<()> {
-    ensure!(
-        (1..=4).contains(&width) && (width == 1 || fixed),
-        "invalid trace decode width"
-    );
-    let mut inputs = BufReader::new(File::open(cases)?).lines();
+    let width = cases.width;
+    let mut inputs = cases.inputs.into_iter();
     let mut output = BufWriter::new(File::create_new(out)?);
     let mut next_request = 1u64;
-    loop {
-        let cases = inputs
-            .by_ref()
-            .take(width)
-            .map(|raw| -> Result<Case> { Ok(serde_json::from_str(&raw?)?) })
-            .collect::<Result<Vec<_>>>()?;
-        if cases.is_empty() {
-            break;
-        }
-        ensure!(
-            cases.len() == width,
-            "last trace group has fewer than {width} requests"
-        );
-        let limit = cases[0].steps;
-        ensure!(
-            cases.iter().all(|case| {
-                (1..=256).contains(&case.steps)
-                    && case.steps == limit
-                    && (case.forced_ids.is_empty() || case.forced_ids.len() == limit as usize)
-            }),
-            "each trace group needs equal positive step counts and valid forced IDs"
-        );
+    while inputs.len() > 0 {
         let started = Instant::now();
         let mut lanes = Vec::with_capacity(width);
-        for case in cases {
+        for case in inputs.by_ref().take(width) {
             lanes.push(Lane::submit(case, next_request, started, scheduler)?);
             next_request = next_request
                 .checked_add(1)
