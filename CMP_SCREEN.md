@@ -882,3 +882,33 @@ prefill batches. Peak rose from 20,678 to 21,670 MiB against the
 
 This is a decode lead; the mixed improvement is below 2%. The run
 is unscored. Receipt: `exl3-dense-budget-fixed/card0-16k/`.
+
+The independent short C1 and C4 brackets matched every greedy choice
+and stopping point (200 and 384 choices per candidate). With 32
+resident matrices, short C1 code/prose moved from 21.19/21.20 to
+22.00 tok/s, up 3.8% against at most 0.1% control drift. C4 moved
+from 15.39/15.36 to 15.87 tok/s per request, up 3.1-3.4% against
+0.23% drift. Computed prefill remained within 1.1%, including the
+cold 8K C1 case. The 32-matrix runs sampled at most 21,670 MiB.
+These are peer-present screens; the candidate has one load per
+width. Receipts: `exl3-dense-budget-short-card1-c1/` and
+`exl3-dense-budget-short-card0-c4/`.
+
+### cuBLAS algorithm for the EXL3 down projection
+
+A Rust diagnostic called the CUDA 13.1 cuBLASLt heuristic for actual
+EXL3 gate and down weights at 258 rows, the shape of a 256-token
+prefill with two decoders. It kept FP16 operands and outputs, FP32
+compute and the same matrix layout. At layers 0 and 15, four choices
+per projection matched all FP16 output bits on three synthetic input
+seeds. The gate choices had no repeatable improvement. Split-K choices
+changed output bits and are excluded.
+
+For the down projection, algorithm 6, tile 24, one K partition and
+zero extra workspace matched all 7,925,760 checked values across the
+two cards. The faster of the two control medians was 0.510/0.506 ms;
+the candidate took 0.410/0.406 ms, about 20% less in both cases. An
+alternate exact tile was slightly slower. As this only measures one
+projection, the full batch replay is testing the measured choice only
+for the two-decoder/256-prefill shape and comparing every logit row.
+No serving setting has changed. Receipts: `exl3-lt-trial/`.
