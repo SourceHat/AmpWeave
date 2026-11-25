@@ -412,3 +412,60 @@ The follow-up confirmation uses fresh prompts with distinct
 prefixes and separately tests each arrival order. The serving
 default remains tile 16 until that comparison and the applicable
 feature and output checks pass.
+
+### Distinct cold prefixes and matched arrival order
+
+The two five-wave A-B-B-A blocks completed all 120 requests, including
+40 genuinely cold 8K arrivals. All 60 matched control-to-candidate
+responses agreed on output hash and stop reason, at 17,606 MiB sampled
+peak in every arm. One prose response changed between the prose-first
+control loads, and changed the same way between the two candidate loads.
+
+| Arrival order | Cold 8K first token, pair 1 | Cold 8K first token, pair 2 | Control drift |
+| --- | ---: | ---: | ---: |
+| Code first | 5.142 to 4.940 s (3.9% less) | 5.302 to 4.984 s (6.0% less) | 3.1% |
+| Prose first | 5.166 to 4.993 s (3.4% less) | 5.700 to 5.313 s (6.8% less) | 10.3% |
+
+The code-first improvement cleared drift. The prose-first block
+remained inconclusive: sampled mean SM clocks fell from 1,364 MHz in
+A1 to 1,231 MHz in A2, with GPU temperature reaching 85 C. The extra
+pair started the loads at 43 C and 45 C, without changing board
+settings. Mean SM clocks matched within 1 MHz. Cold 8K first-token
+time fell from 5.180 to 4.901 s (5.4%), and mean C2 mixed forward time
+fell from 160.1 to 151.2 ms (5.5%). All 15 responses matched, and both
+loads peaked at 17,606 MiB.
+
+All arms were peer-present diagnostics; their median wave p95 time per
+output token remained above 80 ms. See `exl3-attn-distinct-confirm/`
+and `exl3-attn-distinct-cool-pair/`. A narrower build restricts the
+wide tile to two decoders and one 256-row prefill, with every history
+at or below 8,192 tokens. Its 32,704-token retrieval, four-slot wave
+and native tool call passed. That feature wave did not produce the
+eligible shape, so the activation assertion failed. Separate paired
+waves check activation and output parity on the narrow build.
+Receipts: `exl3-wide-guarded-feature/` and
+`exl3-wide-guarded-activation/`.
+
+### Combined EXL3 QKV operator
+
+A native probe reconstructed the three QKV tensors into one weight
+buffer, multiplied once, then split the outputs. In the 258-row mixed
+shape it took 0.461 ms versus 0.500 ms for three calls. Q matched
+exactly; K and V changed FP16 values. At 1,024 idle prefill rows all
+7,340,032 outputs matched, with latency 0.687 versus 0.711 ms. Those
+savings are under 1% of a full mixed turn even if repeated at every
+layer. Keep the existing projections. See `exl3-qkv-probe/`.
+
+### Batched decode attention projections
+
+The existing four-bit EXL3 batched dot kernel can also consume the Q,
+K, V and output projections in a decode-only batch. In the first
+three-wave C2 screen it raised median decode from 15.03 and 14.89
+tok/s per request on the neighbouring controls to 16.11 tok/s
+(7.2% and 8.2%). All 192 greedy choices matched. This is a screen
+with peer activity; it does not qualify the faster route. See
+`exl3-decode-attn-rows-screen-c2/`. On the separate 384-choice
+held-out C2 trace, decode rose from 14.87 to 16.02 tok/s per
+request, but prose first differed at step 174 (ID 26052 vs 501).
+Keep the current attention projections. See
+`exl3-decode-attn-rows-heldout-c2/`.
