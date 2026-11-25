@@ -165,7 +165,7 @@ struct Layer {
 enum Head {
     Tied,
     Dense(Plane),
-    Exl3(Projection),
+    Exl3Dense(Plane),
 }
 
 pub struct Eager {
@@ -238,13 +238,20 @@ impl Eager {
             m.q_width(),
             m.kv_width(),
         );
-        let dense = (h * ff.max(q).max(kv)).max(if fp16 { h * m.vocab_size } else { 0 });
+        let dense = h * ff.max(q).max(kv);
         let linear_scratch = if marlin {
             4 * gpu.sm_count * (64 * 256 + 1) + dense / 2
         } else {
             2 * dense
         };
+        // Include the reconstructed head and its packed source in the load budget.
+        let resident_head = if fp16 && !m.tie_word_embeddings {
+            2 * h * m.vocab_size
+        } else {
+            0
+        };
         let scratch = linear_scratch
+            + resident_head
             + 2 * (rows * (h * 3 + q * 2 + kv * 2 + ff * 2) + slots * h)
             + 4 * slots * m.vocab_size;
         let kv_bytes = pool * m.kv_bytes_per_token();
@@ -276,7 +283,14 @@ impl Eager {
         let head = if m.tie_word_embeddings {
             Head::Tied
         } else if fp16 {
-            Head::Exl3(Projection::load(&gpu, &snapshot, "lm_head", false, None)?)
+            let Projection::Exl3 { w, su, sv, bits } =
+                Projection::load(&gpu, &snapshot, "lm_head", false, None)?
+            else {
+                anyhow::bail!("EXL3 output head has an unexpected layout");
+            };
+            let mut weight = gpu.zeros(h * m.vocab_size)?;
+            gpu.exl3_reconstruct(&w, &su, &sv, &mut weight, (h, m.vocab_size, bits))?;
+            Head::Exl3Dense(weight)
         } else {
             Head::Dense(float("lm_head.weight")?)
         };
@@ -533,7 +547,7 @@ impl Eager {
                 true,
             )?,
             Head::Dense(w) => gpu.gemm(&self.z, w, &mut self.logits, shape, fp16, true)?,
-            Head::Exl3(w) => w.linear(gpu, &self.z, &mut self.logits, &mut self.scratch, shape)?,
+            Head::Exl3Dense(w) => gpu.gemm(&self.z, w, &mut self.logits, shape, true, false)?,
         }
         if greedy_only && let Some(greedy) = self.greedy.as_mut() {
             let ids = gpu.argmax(

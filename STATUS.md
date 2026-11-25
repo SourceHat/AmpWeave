@@ -19,6 +19,11 @@ for the local verification receipts.
 - Real 4B AWQ, 14B AWQ and EXL3 projection and FlashInfer attention probes
   passed on the 74-SM 64 GiB CMP at 250 W. Device calibration measured about
   1.59 TB/s of copy read plus write traffic and 172 TFLOP/s of BF16 GEMM.
+- The standalone EXL3 server passed 32K retrieval, the four-slot wave,
+  and a native function call on the CMP at 49,152 FP16 KV tokens.
+  Keeping its output head resident improved decode by 3.2-4.7% in
+  two internal pairs and saved 384 MiB at the sampled peak. The
+  direct Tabby comparison remains open.
 - The 4B runner completed exact retrieval at its 8,192-token boundary and
   the two-request smoke. The 14B AWQ Marlin runner with device greedy
   selection passed 32K retrieval, the four-slot wave, native function calls,

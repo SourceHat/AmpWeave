@@ -99,5 +99,38 @@ decode-heavy capture, including the initial 2K prefill. In a separate
 19.9%, respectively. These profiles identify where to investigate; the
 instrumented times are excluded from the paired timing tables.
 
+## Additional screens
+
+| Change | Observed result | Decision |
+| --- | --- | --- |
+| 128 vs. 256 mixed prefill rows | Client p95 decode gaps fell from 124-127 ms to 91 ms; cold 8K first-token latency rose from 3.72-3.82 s to 5.31-5.35 s. Prose output changed. | Keep 256 as the default. |
+| Warp reduction in RMSNorm | Exact short traces; decode changed by +0.8% and -0.2% across the two pairs. | Discard; within drift. |
+| Unsplit FlashInfer decode at GQA ratio 5 | CPU-reference operator normalized RMSE was 0.00167. Both held-out decode cases changed tokens, and longer-context decode slowed. | Keep paged prefill for decode. |
+| Eight-row eager AWQ unpack tile | Identical short traces; 2K decode regressed by 0.8-1.4%. | Keep four rows. |
+
+## Native EXL3 serving
+
+The standalone runner loaded the pinned EXL3 pack with FP16 KV,
+256-token pages, a 49,152-token pool, and four slots on the 64 GiB CMP.
+It passed 8K prefill, a native function call, exact retrieval from a
+32,704-token prompt, and all four simultaneous 2K/4K/8K/16K requests.
+The full smoke sampled 17,926 MiB; readiness took 22.5 s on a warm
+reload. These are functional results, not evidence of a speed win over
+Tabby. Raw outputs are in `exl3-engine-retry/` and `exl3-full-smoke/`.
+
+Reconstructing the EXL3 output head once at load removes its repeated
+reconstruction and shrinks the shared projection scratch. Both matched
+pairs kept the same model, FP16 cache, and slot allocation:
+
+| EXL3 internal trace | Reconstruct per token | Reconstruct once | Change, pair 1 / pair 2 |
+| --- | ---: | ---: | ---: |
+| 2K C1 steady decode, tok/s | 11.17-11.37 | 11.70-11.73 | +3.2% / +4.7% |
+| 8K cold computed prefill, tok/s | 2,233-2,267 | 2,242-2,258 | -0.4% / +0.4% |
+| Sampled peak VRAM | 17,924 MiB | 17,540 MiB | -384 MiB |
+
+All short cases in both pairs and all 400 held-out steps matched.
+The new build repeated the 32K, four-slot, and native tool smoke checks.
+Peer GPUs were active during these internal timings.
+
 Raw inputs, traces, build digests, device samples, and comparison JSON
 are under `.work/runs/20261125-marlin-parity/`.

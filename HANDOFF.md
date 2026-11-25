@@ -65,6 +65,10 @@ passed the combined 14B smoke. See `dense-correct-*`,
 `prefix-pressure-matched/`, and `resident-http/` under the same run root.
 Nsight captures under `profiles/` identify AWQ unpacking as the largest
 remaining eager kernel cost.
+Native EXL3 now passes retrieval and the four-slot wave at the planned
+allocation. The resident EXL3 head passed the held-out traces and the
+same HTTP smoke. Check `exl3-head-holdout-comparison.json` and
+`exl3-head-http/` in the run root before the next same-pack comparison.
 
 The public gates remain open: qualified wins over all three incumbents on the
 64 GiB CMP and the RTX 5090, plus separate qualification of the 48 GiB CMP
