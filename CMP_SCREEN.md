@@ -275,13 +275,25 @@ the mixed chunk from 256 to 128 rows shortened median wave p95 visible
 gaps from 170 to 123 ms. Cold 8K time to first visible token rose from
 4.10 to 5.87 s, time per output token stayed near 91 ms, and one prose
 response changed. Keep 256. See `exl3-short-mixed-chunk-*/`.
+At 512 rows, median cold 8K first-token time improved from 4.10 to 3.00 s,
+but median wave p95 visible gaps rose from 171 to 231 ms, above the
+200 ms limit. Output hashes also differed. See `exl3-mixed-512-chunk-*/`.
 
 Keeping 3 GiB of reconstructed MLP weights on the GPU reduced median
 cold 8K first-token time from 4.07 to 3.98 s in the same screen, with
 no material change in time per output token. Sampled peak increased
-from 17,606 to 20,678 MiB. All nine response hashes matched; the screen
-is a lead and the runner remains unchanged. See
-`exl3-short-mixed-resident-*/`.
+from 17,606 to 20,678 MiB. In the five-wave A-B-B-A repeat the paired
+first-token improvements were 2.4% and 5.4%, below the 10% drift between
+control loads. All response hashes matched in both pairs. Keep this
+candidate out of the runner. See `exl3-short-mixed-resident-*/` and
+`exl3-confirm-mixed-resident-*/`.
+
+A phase-tagged Nsight capture isolated 25 turns with two decoders and
+prefill. Mean projected GPU time was 163 ms per mixed turn versus
+68 ms for two decoders alone. Within the mixed turn, reconstruction
+accounted for 58 ms of kernel time, GEMM and its reductions for 69 ms,
+and paged attention for 26 ms. These are instrumented diagnostics.
+See `exl3-mixed-nvtx/range-kernels.csv` and `exl3-mixed-nvtx/range-gpu.csv`.
 
 The scheduler now checks physical capacity before evicting cached pages.
 In a deliberately small 3,072-token pool, a queued request could not fit
@@ -291,3 +303,13 @@ tokens with the same reply and stop reason. Server prefill fell from
 183 to 52 ms; the blocked request still waited about 5.36 s in both
 arms. See `exl3-cache-pressure/` for the functional test. This is a
 targeted cache result, not an open-loop throughput claim.
+
+At 0.125 requests/s, the capacity guard and control both finished 23/23
+with five full warm hits and two partial hits. Both failed the latency
+gates. Client p95 time per output token was 117 ms for the control and
+132 ms for the guard. The guard fixes unnecessary eviction but showed
+no mixed throughput gain in this diagnostic. In the control, the
+slowest warm request spent 157 ms in the admission queue and 4.18 s
+in prefill. About 3.62 s remained between dispatch and first visible
+output after accounting for those measured stages. See
+`exl3-capacity-mixed-0125-{control,candidate}/`.
