@@ -28,6 +28,15 @@ pub struct ClassStats {
     pub valid_completions: usize,
     pub p95_ttft_ms: Option<f64>,
     pub ttft_limit_ms: Option<f64>,
+    pub server_queue_samples: usize,
+    pub p95_server_queue_ms: Option<f64>,
+}
+
+#[derive(Default)]
+struct ClassSamples {
+    offered: usize,
+    ttft_ms: Vec<f64>,
+    server_queue_ms: Vec<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,7 +87,7 @@ pub fn load(dir: &Path) -> Result<(RunReceipt, Vec<Observation>)> {
 }
 
 pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
-    let mut samples: BTreeMap<Class, (usize, Vec<f64>)> = BTreeMap::new();
+    let mut samples: BTreeMap<Class, ClassSamples> = BTreeMap::new();
     let mut failures = BTreeMap::new();
     let (mut successes, mut eligible, mut warm_hits, mut warm_misses, mut warm_unknown) =
         (0, 0, 0, 0, 0);
@@ -96,7 +105,7 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
         first_dispatch = first_dispatch.min(row.dispatched_ms);
         last_finished = last_finished.max(row.finished_ms);
         let cell = samples.entry(row.class).or_default();
-        cell.0 += 1;
+        cell.offered += 1;
         if !row.success() {
             *failures
                 .entry(row.error.clone().unwrap_or_else(|| "invalid result".into()))
@@ -118,7 +127,10 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
         }
         successes += 1;
         let ttft = row.ttft_ms().unwrap_or(f64::INFINITY);
-        cell.1.push(ttft);
+        cell.ttft_ms.push(ttft);
+        if let Some(ms) = row.server_queue_ms {
+            cell.server_queue_ms.push(ms);
+        }
         let output = row.output_tokens.unwrap_or(0);
         output_total += output;
         if let Some(dt) = row.tpot_ms().filter(|x| *x > 0.) {
@@ -156,15 +168,16 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
     }
     let classes: BTreeMap<_, _> = samples
         .into_iter()
-        .map(|(class, (offered, values))| {
-            let valid_completions = values.len();
+        .map(|(class, samples)| {
             (
                 class,
                 ClassStats {
-                    offered,
-                    valid_completions,
-                    p95_ttft_ms: quantile(values, 0.95),
+                    offered: samples.offered,
+                    valid_completions: samples.ttft_ms.len(),
+                    p95_ttft_ms: quantile(samples.ttft_ms, 0.95),
                     ttft_limit_ms: class.ttft_slo_ms(),
+                    server_queue_samples: samples.server_queue_ms.len(),
+                    p95_server_queue_ms: quantile(samples.server_queue_ms, 0.95),
                 },
             )
         })

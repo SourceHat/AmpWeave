@@ -96,7 +96,9 @@ target/release/meshify-replay verify --model-dir .work/models/awq14 --manifest .
 `replay` accepts `--arm-lock` for comparator work, `--rendered` for the shared
 completion route, and `--smoke` for protocol-only tests. It never counts SSE
 chunks as tokens. The records contain actual usage counts, client arrival and
-visible timestamps, failures, output hashes, and a lock. It uses an independent
+visible timestamps, failures, output hashes, and a lock. When the engine
+reports queue time, the replay records it separately from client TTFT.
+It uses an independent
 arrival clock, and drains after the offer window. `report RUN_DIR` generates
 metrics from the records. `compare` reviews matched A-B-B-A receipts at one
 rate. `boundary DESIGN.json` accepts blocks of the form
