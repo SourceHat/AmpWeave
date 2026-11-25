@@ -852,3 +852,33 @@ experimental.
 Receipts: `exl3-dense-retire-fixed/`, `exl3-dense-retire-short-card1-c1/`,
 `exl3-dense-retire-bracket-card0-retry-c4/` and
 `exl3-dense-retire-features-card0/`.
+
+The C2 mixed HTTP bracket reused the same runner and 3,072 MiB net
+budget. All nine matched replies, stopping decisions and cache counts
+agreed with both controls. Each load executed 96 mixed turns with two
+decoders, and all cold 8K arrivals had zero reused tokens. Median cold
+8K first-token times were 4.906/4.902 s for the controls and 4.783 s
+for the 24-matrix candidate, a gain of 2.4-2.5%. Median wave p95
+client time per output token was 90.27/90.19 -> 88.46 ms, and median
+wave p95 observed stream gap was 164.39/164.01 -> 161.50 ms. All
+arms sampled 20,678 MiB. The screen remains unscored; client TPOT
+still exceeds the 80 ms mixed qualification limit.
+Receipts: `exl3-dense-retire-http/code-first/`.
+
+### More net residency under the memory cap
+
+Both arms dropped packed copies. The only change was the net budget:
+3,072 MiB kept 24 matrices and 4,096 MiB kept 32. The cooled A-B-A
+replay of a captured 16K workload matched all 448 logit rows across
+274 batches. All three loads used resident weights on the same 74
+prefill batches. Peak rose from 20,678 to 21,670 MiB against the
+22,528 MiB limit, with the same four slots and 49,152 FP16 KV tokens.
+
+| Fixed batch | 24 matrices, control medians | 32 matrices | Change vs controls |
+| --- | ---: | ---: | ---: |
+| Decode only (200) | 54.24 / 54.44 ms | 52.33 ms | 3.5-3.9% faster |
+| Prefill with two decoders (64) | 166.16 / 167.12 ms | 164.85 ms | 0.8-1.4% faster |
+| Prefill only (2) | 303.24 / 304.46 ms | 306.30 ms | 0.6-1.0% slower |
+
+This is a decode lead; the mixed improvement is below 2%. The run
+is unscored. Receipt: `exl3-dense-budget-fixed/card0-16k/`.
