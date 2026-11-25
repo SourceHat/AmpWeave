@@ -1,0 +1,89 @@
+# Meshify Engine
+
+Private development checkout. The eager Qwen3 runner, scheduler, HTTP server,
+and replay harness build locally. Start with the [session handoff](HANDOFF.md)
+for receipt locations and the restart point. See [status](STATUS.md) for
+verified behavior, [CMP results](CMP_SCREEN.md) for measured figures, and the
+[approved plan](APPROVED_PLAN.md) for the remaining release gates.
+
+```sh
+cargo test --workspace --locked
+python3 scripts/prepare-native.py
+cargo build --release --workspace --features meshify-engine/native --locked
+export LD_LIBRARY_PATH="/usr/local/cuda-13.1/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+target/release/meshify-engine doctor
+```
+
+The server needs Linux x86-64, a compatible NVIDIA driver and CUDA 13.1 cuBLAS.
+The build stages pinned source with Git and Python; the serving binary links
+the kernels and does not run Python or depend on PyTorch.
+
+The working model data is under `.work/models`, with checksum seals under
+`.work/seals`. To reproduce a seal on another host, use
+`python3 scripts/seal-snapshot.py awq14 --download --dir .work/models/awq14 --out .work/seals/awq14.json`.
+Use `inspect-model --model-dir ... --snapshot-lock ...` to verify the seal and
+every tensor shape before loading a model.
+
+Run GPU commands only on the UUID of a card explicitly released for testing.
+`calibrate --device UUID` measures copy bandwidth and BF16 GEMM.
+`probe --device UUID --model-dir ... --snapshot-lock ...` compares a real
+checkpoint projection and paged causal attention with reference math.
+The compact serve invocation, once its probe passes:
+
+```sh
+target/release/meshify-engine serve --device "$released_gpu" \
+  --model-dir .work/models/awq4 --snapshot-lock .work/seals/awq4.json \
+  --max-context 8192 --max-running 2 --kv-tokens 16384
+```
+
+The API serves chat over JSON or SSE. The rendered completion route accepts
+canonical prompt text for comparator runs. `/readyz` turns green after a real
+model warmup; requests above the context limit return 400. A non-loopback
+interface requires an API token from the named environment variable.
+The default AWQ projection is the eager reference. The private
+`--projection marlin` candidate is faster but has not cleared exact token
+parity. `--gpu-greedy` transfers only token IDs for batches of greedy
+requests, and falls back to full logits when a batch needs sampling.
+`trace` records actual token IDs from a JSONL file of `id`, `input_ids`, and
+`steps`; `--fixed` keeps stepping after EOS for internal decode comparisons.
+
+```sh
+target/release/meshify-replay generate --model-dir .work/models/awq14 \
+  --suite mixed --split dev --seed 1842 --rate 0.125 --out .work/fixtures/awq-dev-0125.jsonl
+target/release/meshify-replay verify --model-dir .work/models/awq14 --manifest .work/fixtures/awq-dev-0125.jsonl
+```
+
+`replay` accepts `--arm-lock` for comparator work, `--rendered` for the shared
+completion route, and `--smoke` for protocol-only tests. It never counts SSE
+chunks as tokens. The records contain actual usage counts, client arrival and
+visible timestamps, failures, output hashes, and a lock. It uses an independent
+arrival clock, and drains after the offer window. `report RUN_DIR` generates
+metrics from the records. `compare` reviews matched A-B-B-A receipts at one
+rate. `boundary DESIGN.json` accepts blocks of the form
+`{"session":"cmp-01","points":[["A0","B0","B1","A1"],["A2","B2","B3","A3"]]}`
+inside a top-level `blocks` array. Each point is ordered A-B-B-A at one rate,
+each block shares the rate grid, and run paths are relative to the design file.
+The report preserves the curves, passing and failing rates, and paired
+effects. Primary evidence still needs feature, fit, secondary and soak receipts.
+Use `--smoke --native-tool-check` to test an engine's own tool template. It
+validates the call and arguments and records the engine's actual prompt
+length; a different template cannot enter a locked timing comparison.
+
+The first comparator launch files are `.work/staged/vllm/launch.json`,
+`.work/staged/sglang/launch.json`, and `.work/staged/tabby/launch.json`.
+Use `scripts/incumbent.py stage --help` to
+make a new immutable launch for each independent load or tuning candidate.
+`launch --launch PATH --released-gpu UUID` verifies the artifact and installed
+package receipts, confirms the GPU is idle, and samples memory and board
+power. It does not control mining or serving. Inspect the server state and
+provide its observed allocation and SM count to `seal --evidence PATH` before
+timing. The evidence JSON holds `gpu_uuid`, `sm_count`, `context`, `slots`,
+`kv_tokens`, `kv_dtype`, `page_tokens`, and `peak_limit_mib`; read back these
+values rather than copying the requested budget. Keep the final memory and
+power receipt with the run.
+
+On this host the SGLang Marlin JIT needs `stage --cuda-glibc-shim`, which
+applies a build flag only to the staged launch. `scripts/replay-sweep.py`
+checks for other GPU processes every five seconds and stops the replay when
+isolation changes. Its explicit `--diagnostic-peers` mode writes unscored
+smoke receipts so those runs cannot be used for a matched claim.

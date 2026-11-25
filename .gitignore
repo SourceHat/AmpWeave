@@ -1,0 +1,7 @@
+/.work/
+/target/
+/runs/
+/fixtures/
+*.local.toml
+*.local.json
+__pycache__/

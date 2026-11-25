@@ -1,0 +1,466 @@
+use anyhow::{Result, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
+use meshify_core::model::{Snapshot, SnapshotSeal};
+use serde_json::json;
+use std::{net::SocketAddr, path::PathBuf};
+
+#[cfg(feature = "native")]
+mod trace;
+
+#[derive(Parser)]
+#[command(version, about = "Meshify Engine: standalone Qwen3 inference")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Projection {
+    Eager,
+    Marlin,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Doctor,
+    Calibrate {
+        #[arg(long)]
+        device: String,
+    },
+    InspectModel {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        snapshot_lock: Option<PathBuf>,
+    },
+    Probe {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        snapshot_lock: PathBuf,
+        #[arg(long)]
+        device: String,
+        #[arg(long, default_value_t = 4)]
+        rows: usize,
+    },
+    Trace {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        snapshot_lock: PathBuf,
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_enum, default_value = "eager")]
+        projection: Projection,
+        #[arg(long)]
+        gpu_greedy: bool,
+        #[arg(long)]
+        fixed: bool,
+    },
+    Serve {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        snapshot_lock: PathBuf,
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        max_context: usize,
+        #[arg(long)]
+        max_running: usize,
+        #[arg(long)]
+        kv_tokens: usize,
+        #[arg(long, default_value_t = 512)]
+        idle_chunk: usize,
+        #[arg(long, default_value_t = 256)]
+        mixed_chunk: usize,
+        #[arg(long, value_enum, default_value = "eager")]
+        projection: Projection,
+        #[arg(long)]
+        gpu_greedy: bool,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: SocketAddr,
+        #[arg(long, default_value = "MESHIFY_API_TOKEN")]
+        api_token_env: String,
+    },
+}
+
+fn check_pin(seal: &SnapshotSeal) -> Result<()> {
+    let valid = matches!(
+        (seal.repo.as_str(), seal.revision.as_str()),
+        (
+            "Qwen/Qwen3-14B-AWQ",
+            "31c69efc29464b6bb0aee1398b5a7b50a99340c3"
+        ) | (
+            "Qwen/Qwen3-4B-AWQ",
+            "74d4bd2bd4bff9cafc9345221320bffb08b406a3"
+        ) | (
+            "async0x42/Qwen3-14B-exl3_4.0bpw",
+            "87661e96d18480ca71dc0383dab17dc4cc70a3ab"
+        )
+    );
+    ensure!(
+        valid,
+        "snapshot lock does not match a verified Qwen3 revision"
+    );
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Doctor => {
+            let devices = meshify_cuda::inventory()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "native_build":cfg!(feature = "native"),
+                    "kernel_architectures":["sm_80","sm_120"],"cuda_toolkit":"13.1","cudarc":"0.19.10","devices":devices,
+                }))?
+            );
+        }
+        Command::Calibrate { device } => {
+            let gpu_info = meshify_cuda::check_released(&device)?;
+            #[cfg(feature = "native")]
+            {
+                let gpu = meshify_cuda::native::Gpu::open_released(&device)?;
+                let timing = meshify_cuda::probes::calibrate(&gpu)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "device":gpu_info,"sm_count":gpu.sm_count,"calibration":timing,
+                    }))?
+                );
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = gpu_info;
+                anyhow::bail!("calibrate requires --features native");
+            }
+        }
+        Command::InspectModel {
+            model_dir,
+            snapshot_lock,
+        } => {
+            let seal = snapshot_lock.map(|p| SnapshotSeal::read(&p)).transpose()?;
+            if let Some(s) = &seal {
+                check_pin(s)?;
+            }
+            let snapshot = Snapshot::open(&model_dir, seal.as_ref())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "layout":snapshot.layout,"config":snapshot.config,
+                    "sealed":seal.is_some(),"files":snapshot.files,"tensors":snapshot.tensors.len(),
+                    "stored_bytes":snapshot.stored_bytes(),"kv_bytes_per_token":snapshot.config.kv_bytes_per_token(),
+                }))?
+            );
+        }
+        Command::Probe {
+            model_dir,
+            snapshot_lock,
+            device,
+            rows,
+        } => {
+            meshify_cuda::check_released(&device)?;
+            let seal = SnapshotSeal::read(&snapshot_lock)?;
+            check_pin(&seal)?;
+            let snapshot = Snapshot::open(&model_dir, Some(&seal))?;
+            #[cfg(feature = "native")]
+            {
+                use meshify_core::model::Layout;
+                use meshify_cuda::{native::Gpu, probes};
+                let gpu = Gpu::open_released(&device)?;
+                let projection = match snapshot.layout {
+                    Layout::Awq => probes::awq_rows(&gpu, &snapshot, rows)?,
+                    Layout::Exl3 => probes::exl3(&gpu, &snapshot)?,
+                };
+                let attention = probes::attention(
+                    &gpu,
+                    snapshot.config.num_attention_heads,
+                    snapshot.config.num_key_value_heads,
+                    snapshot.layout == Layout::Exl3,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "device":device,"sm_count":gpu.sm_count,"pack":seal.repo,"revision":seal.revision,
+                    "layout":snapshot.layout,"rows":if snapshot.layout == Layout::Awq { rows } else { 1 },
+                    "projection":projection,"attention":attention,
+                    }))?
+                );
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = (snapshot, rows);
+                anyhow::bail!("probe requires --features native");
+            }
+        }
+        Command::Trace {
+            model_dir,
+            snapshot_lock,
+            device,
+            cases,
+            out,
+            projection,
+            gpu_greedy,
+            fixed,
+        } => {
+            #[cfg(feature = "native")]
+            {
+                use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler};
+                use meshify_cuda::{native::Gpu, runner::Eager};
+                meshify_cuda::check_released(&device)?;
+                let seal = SnapshotSeal::read(&snapshot_lock)?;
+                check_pin(&seal)?;
+                let snapshot = Snapshot::open(&model_dir, Some(&seal))?;
+                let chat = ChatTokenizer::load(&model_dir)?;
+                let mut eos = vec![snapshot.config.eos_token_id];
+                eos.extend(
+                    ["<|im_end|>", "<|endoftext|>"]
+                        .into_iter()
+                        .filter_map(|e| chat.id(e)),
+                );
+                let compact = seal.repo == "Qwen/Qwen3-4B-AWQ";
+                let (context, pool, slots, cap) = if compact {
+                    (8192, 16384, 2, 7168u64)
+                } else {
+                    (32768, 49152, 4, 22528u64)
+                };
+                let page = if snapshot.layout == Layout::Awq {
+                    16
+                } else {
+                    256
+                };
+                let mut scheduler = Scheduler::new(page, pool, slots, context)?;
+                let mut model = Eager::load(
+                    Gpu::open_released(&device)?,
+                    snapshot,
+                    page,
+                    pool,
+                    slots,
+                    512,
+                    cap * 1024 * 1024,
+                    matches!(projection, Projection::Marlin),
+                    gpu_greedy,
+                )?;
+                model.warmup()?;
+                trace::run(&mut model, &mut scheduler, &cases, &out, &eos, fixed)?;
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = (
+                    model_dir,
+                    snapshot_lock,
+                    device,
+                    cases,
+                    out,
+                    projection,
+                    gpu_greedy,
+                    fixed,
+                );
+                anyhow::bail!("trace requires --features native");
+            }
+        }
+        Command::Serve {
+            model_dir,
+            snapshot_lock,
+            device,
+            max_context,
+            max_running,
+            kv_tokens,
+            idle_chunk,
+            mixed_chunk,
+            projection,
+            gpu_greedy,
+            bind,
+            api_token_env,
+        } => {
+            let token = std::env::var(api_token_env).ok().filter(|t| !t.is_empty());
+            ensure!(
+                bind.ip().is_loopback() || token.is_some(),
+                "non-loopback serving requires an API token"
+            );
+            meshify_cuda::check_released(&device)?;
+            let seal = SnapshotSeal::read(&snapshot_lock)?;
+            check_pin(&seal)?;
+            let compact = seal.repo == "Qwen/Qwen3-4B-AWQ";
+            let (context_limit, slot_limit, limit_mib) = if compact {
+                (8192, 2, 7168)
+            } else {
+                (32768, 4, 22528)
+            };
+            ensure!(
+                max_context <= context_limit
+                    && max_running <= slot_limit
+                    && if compact {
+                        kv_tokens <= 16384
+                    } else {
+                        kv_tokens <= 49152
+                    },
+                "profile exceeds its budget"
+            );
+            #[cfg(feature = "native")]
+            serve(
+                model_dir,
+                seal,
+                device,
+                max_context,
+                max_running,
+                kv_tokens,
+                idle_chunk,
+                mixed_chunk,
+                projection,
+                gpu_greedy,
+                bind,
+                token,
+                limit_mib,
+            )
+            .await?;
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = (
+                    model_dir,
+                    idle_chunk,
+                    mixed_chunk,
+                    limit_mib,
+                    projection,
+                    gpu_greedy,
+                );
+                anyhow::bail!("serve requires --features native");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+fn trace_top(values: &[f32]) -> Result<(u32, f32, f32)> {
+    ensure!(values.len() >= 2, "no trace logits");
+    let mut largest = f32::NEG_INFINITY;
+    let mut second = largest;
+    let mut winner = 0;
+    for (index, &value) in values.iter().enumerate() {
+        ensure!(value.is_finite(), "non-finite trace logit");
+        if value > largest {
+            winner = index;
+            second = largest;
+            largest = value;
+        } else if value > second {
+            second = value;
+        }
+    }
+    Ok((winner.try_into()?, largest, largest - second))
+}
+
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    model_dir: PathBuf,
+    seal: SnapshotSeal,
+    device: String,
+    context: usize,
+    slots: usize,
+    pool: usize,
+    idle_chunk: usize,
+    mixed_chunk: usize,
+    projection: Projection,
+    gpu_greedy: bool,
+    bind: SocketAddr,
+    token: Option<String>,
+    limit_mib: u64,
+) -> Result<()> {
+    use anyhow::Context;
+    use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler, sha256};
+    use meshify_cuda::{native::Gpu, runner::Eager};
+    use meshify_engine::{
+        http::Http,
+        worker::{self, Metrics},
+    };
+    use std::sync::{Arc, atomic::Ordering::Release};
+    use tokio::sync::mpsc;
+    let verified = Snapshot::open(&model_dir, Some(&seal))?;
+    let chat = Arc::new(ChatTokenizer::load(&model_dir)?);
+    let mut eos = vec![verified.config.eos_token_id];
+    for token in ["<|im_end|>", "<|endoftext|>"] {
+        if let Some(id) = chat.id(token) {
+            eos.push(id);
+        }
+    }
+    let page = if verified.layout == Layout::Awq {
+        16
+    } else {
+        256
+    };
+    let mut scheduler = Scheduler::new(page, pool, slots, context)?;
+    scheduler.set_chunks(idle_chunk, mixed_chunk)?;
+    let pack = sha256(&serde_json::to_vec(&seal)?);
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .context("bind Meshify HTTP server")?;
+    let metrics = Arc::new(Metrics::default());
+    let (tx, rx) = mpsc::channel(32);
+    let http = Http::new(
+        chat.clone(),
+        tx.clone(),
+        seal.repo,
+        context,
+        &pack,
+        token.as_deref(),
+        metrics.clone(),
+    );
+    let m = metrics.clone();
+    let (exit, mut exited) = tokio::sync::oneshot::channel();
+    let owner = std::thread::Builder::new()
+        .name("meshify-cuda-owner".into())
+        .spawn(move || {
+            let result = (|| {
+                let gpu = Gpu::open_released(&device)?;
+                let mut model = Eager::load(
+                    gpu,
+                    verified,
+                    page,
+                    pool,
+                    slots,
+                    idle_chunk.max(mixed_chunk),
+                    limit_mib * 1024 * 1024,
+                    matches!(projection, Projection::Marlin),
+                    gpu_greedy,
+                )?;
+                model.warmup()?;
+                m.ready.store(true, Release);
+                worker::run(model, &chat, &eos, scheduler, rx, m.clone())
+            })();
+            m.ready.store(false, Release);
+            let _ = exit.send(());
+            result
+        })?;
+    let server = axum::serve(listener, http.router()).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = shutdown_signal() => {
+                metrics.ready.store(false, Release);
+                let _ = tx.send(worker::Command::Shutdown).await;
+            }
+            _ = &mut exited => {}
+        }
+    });
+    server.await?;
+    tokio::task::spawn_blocking(move || {
+        owner
+            .join()
+            .map_err(|_| anyhow::anyhow!("GPU owner thread panicked"))?
+    })
+    .await??;
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("register SIGTERM");
+    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+}

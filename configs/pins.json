@@ -1,0 +1,30 @@
+{
+  "models": {
+    "awq14": {
+      "repo": "Qwen/Qwen3-14B-AWQ",
+      "revision": "31c69efc29464b6bb0aee1398b5a7b50a99340c3",
+      "license": "Apache-2.0"
+    },
+    "awq4": {
+      "repo": "Qwen/Qwen3-4B-AWQ",
+      "revision": "74d4bd2bd4bff9cafc9345221320bffb08b406a3",
+      "license": "Apache-2.0"
+    },
+    "exl3": {
+      "repo": "async0x42/Qwen3-14B-exl3_4.0bpw",
+      "revision": "87661e96d18480ca71dc0383dab17dc4cc70a3ab",
+      "license": "Apache-2.0"
+    }
+  },
+  "comparators": {
+    "vllm": { "version": "0.34.0", "revision": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca", "model": "awq14" },
+    "sglang": { "version": "0.5.23", "revision": "297e54fd105e974cdf401e5b4d20253a22c16f90", "model": "awq14" },
+    "tabby": {
+      "version": "47281587fafb",
+      "revision": "47281587fafbd69e50aaf77c7626f390811126b6",
+      "exllamav3_version": "1.6.7",
+      "exllamav3_revision": "8c593e4e5c88da76a4aaf8f1b1838bb7c1fce4e0",
+      "model": "exl3"
+    }
+  }
+}

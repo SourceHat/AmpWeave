@@ -1,0 +1,66 @@
+# Implementation status - 2026-11-25
+
+Native execution and the first private serving screens have run on the CMP.
+The full baseline tuning, exact Marlin parity and release gates remain open.
+See [CMP results](CMP_SCREEN.md) for the measured table and [session
+handoff](HANDOFF.md) for the restart point. The raw receipts are in
+`.work/runs/20261125-cmp0`.
+
+- Real 4B AWQ, 14B AWQ and EXL3 projection and FlashInfer attention probes
+  passed on the 74-SM 64 GiB CMP at 250 W. Device calibration measured about
+  1.59 TB/s of copy read plus write traffic and 172 TFLOP/s of BF16 GEMM.
+- The 4B runner completed exact retrieval at its 8,192-token boundary and
+  the two-request smoke. The 14B AWQ Marlin runner with device greedy
+  selection passed 32K retrieval, the four-slot wave, native function calls,
+  and short cold and warm replays. It drained after a streaming disconnect,
+  repeated the same sampled output at a fixed seed, and returned HTTP 400
+  for a request over the context limit.
+- vLLM and SGLang both allocated 49,152 BF16 KV tokens for four slots and a
+  32,768-token context on the same 64 GiB CMP. Their runtime page sizes were
+  64 and one token respectively. SGLang needed the process-local CUDA/glibc
+  shim. Its native function check passed separately from the rendered timing
+  route. Tabby loaded the pinned EXL3 pack with the configured FP16 cache
+  and served the 49,152-token capacity and full 32K retrieval. Its live
+  metrics showed four active requests, and its native function call passed.
+- The three incumbents completed 23/23 in their 0.125 requests/s diagnostics.
+  Each observed five full warm hits and two partial misses, and none met
+  the warm p95 first-token limit. The isolated vLLM 1,024-row tuning run
+  was interrupted by another GPU job and is excluded. These observations
+  do not establish a competitor speed ratio.
+- On the 2K fixed-step internal traces, the experimental Marlin projection
+  raised decode from roughly 3.3 to 67 tokens/s and 8K prefill from roughly
+  1,145 to 2,477 tokens/s relative to the eager diagnostic path. The first
+  differing greedy IDs were at output positions 164 (code) and 47 (prose).
+  The other eight traced cases matched. The eager reference also matched
+  vLLM's first 16 IDs on the two decode inputs and all eight on both prefill
+  inputs. Marlin stays opt-in.
+- On the same experimental Marlin path, GPU greedy selection preserved
+  every ID and stopping decision on all ten fixtures across two pairs.
+  The C1 decode median per case rose by 5.4% to 7.3%. This is a development
+  result; peer GPU activity prevents a release qualification from these loads.
+
+All three snapshot checksums and tensor layouts are sealed. The Qwen 4B
+checkpoint uses FP16 AWQ scales; the 14B uses BF16 scales. Transformer
+reference checks cover both AWQ fixture sets and the EXL3 mixed set. The
+loader rejects overlapping shard spans; the CPU tests cover page
+ownership, API behavior and SSE failures. CUDA 13.1 builds the native
+kernels for both SM80 and SM120. The RTX targets have not been tested.
+
+The 14B model uses five query heads per KV head. The regular FlashInfer
+decode dispatcher at the pinned revision does not support that group
+size. The runner uses its causal paged prefill operator for one-row
+decode as well as prefill. The default full runner retains the eager
+dequantization and cuBLAS projection path.
+
+Allocated KV alone is 2.25 GiB for compact at 16,384 tokens, and 7.5 GiB for
+either 14B lane at 49,152 tokens (6.25 GiB at the shared fit fallback).
+These are byte counts from the model geometry. The comparator launchers
+retain sampled peak usage and power under their stage directories.
+The next performance checks are isolated rate-boundary runs, the warm
+prefix retention path and exact fast-path parity. There is no release or
+qualified win against vLLM, SGLang, or Tabby.
+
+Session closed on 2026-11-25. The private benchmark listeners and GPU
+workers were stopped. At the final check, mining was running on GPUs 2-5
+and the separate training job was running on GPU 6. Recheck device
+ownership before starting another run.
