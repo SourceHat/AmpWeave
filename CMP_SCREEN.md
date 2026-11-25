@@ -657,5 +657,30 @@ Each capture had 25 of these mixed turns. The cache was used in all
 35 batches containing prefill per capture. The path did not activate
 in decode-only batches, whose median forward times stayed within 0.4%.
 The fixed schedules verify arithmetic and isolate forward time. Cooled
-HTTP brackets are running with distinct prompts and both arrival orders.
+HTTP brackets used distinct prompts and both arrival orders.
 Receipts: `exl3-dense-combined-fixed/`.
+
+The three-wave HTTP brackets compared prefill reuse with the
+decode-only cache. They matched all 18 replies, finish reasons and
+cache counts against both controls. Every cold 8K arrival had zero
+cached tokens and each load sampled 20,678 MiB.
+
+| Arrival order | Cold 8K first token, controls / reuse | Client p95 time per output token, controls / reuse |
+| --- | ---: | ---: |
+| Code first | 5.122 / 5.131 s to 4.888 s | 92.26 / 92.32 ms to 90.05 ms |
+| Prose first | 5.129 / 5.130 s to 4.906 s | 92.69 / 92.63 ms to 90.35 ms |
+
+First-token time fell 4.4-4.7%, versus less than 0.2% control drift.
+Median wave p95 visible gaps fell from 170-172 ms to 163-164 ms.
+The path activated in all 126 prefill batches per candidate load.
+This is an unscored screen; the regular mixed traffic and feature
+checks are separate. Receipts: `exl3-dense-combined-http/`.
+
+The combined cache passed live cancellation after the first
+resident prefill batch with two decoders. Both decoders finished
+and the scheduler returned to no active or queued requests.
+The retry reused zero tokens, processed all 8,192 input tokens
+and returned the expected answer. The same process passed
+32,704-token retrieval, the 2K/4K/8K/16K four-slot smoke and the
+native tool call, then shut down cleanly. Peak was 20,678 MiB.
+Receipts: `exl3-dense-combined-features/`.
