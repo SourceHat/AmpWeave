@@ -313,3 +313,78 @@ slowest warm request spent 157 ms in the admission queue and 4.18 s
 in prefill. About 3.62 s remained between dispatch and first visible
 output after accounting for those measured stages. See
 `exl3-capacity-mixed-0125-{control,candidate}/`.
+
+## EXL3 mixed projection probes
+
+At 258 rows (256 prefill and two decode), using two weight buffers in
+series cost the same as reusing one. Overlapping the up reconstruction
+with the gate GEMM preserved all 8,982,528 FP16 outputs on each card.
+Even if the time saved at layer 0 held across all 40 layers, it would
+save only about 1.1-1.4 ms of the 163 ms mixed turn. Keep serial scratch.
+
+| 74-SM CMP | One buffer, ms per pair | Two serial buffers | Two overlapping streams |
+| --- | ---: | ---: | ---: |
+| GPU 0 | 1.643 | 1.642 | 1.608 |
+| GPU 1 | 1.641 | 1.638 | 1.614 |
+
+A separate CUDA prototype used each reconstructed weight tile from
+shared memory for the entire 258-row batch. The unsplit accumulation
+matched all 5,812,224 FP16 values across both shapes. It took 1.77x
+as long for gate and 2.44x as long for down. Four splits still took
+longer and changed some values. Keep reconstruction followed by cuBLAS.
+
+| Actual packed projection | Reconstruction and cuBLAS, ms | Fused, one split | Fused, four splits |
+| --- | ---: | ---: | ---: |
+| Layer 0 gate, 258 x 5120 x 17408 | 0.760 | 1.347 | 1.401 |
+| Layer 15 down, 258 x 17408 x 5120 | 0.864 | 2.111 | 1.642 |
+
+Both tables use medians of repeated CUDA event timings with neighbouring
+controls. Training was active on other GPUs. These are operator results;
+no serving recipe changed. Receipts: `exl3-gate-up/` and
+`exl3-fused-prefill/`.
+
+## EXL3 mixed attention tiles
+
+With two decoders and a 256-row prefill, widening the query tile in
+FlashInfer from 16 to 64 reduced attention operator time by 42-43%.
+Both arms used 256-token FP16 pages and 49,152 physical KV tokens.
+The pinned dispatcher rejected the 32-row tile for this head shape.
+
+| Prefill sequence history | Tile 16 | Tile 64 |
+| --- | ---: | ---: |
+| 4,197 tokens | 0.506 ms | 0.290 ms |
+| 8,393 tokens | 0.977 ms | 0.565 ms |
+
+In two full-model short pairs, with the order reversed on the second
+74-SM CMP, the wide tile reduced mean C2 mixed forward time by 5.5%
+and 8.3%. All arms completed nine requests and sampled 17,606 MiB.
+The same prose response changed in both pairs. Keep this uniform
+wide tile out of the serving path.
+
+| Three-wave median | GPU 0, tile 16 to 64 | GPU 1, tile 16 to 64 |
+| --- | ---: | ---: |
+| Cold 8K first visible token | 4.069 to 3.855 s | 4.185 to 3.827 s |
+| Client p95 time per output token | 90.9 to 89.5 ms | 91.8 to 88.7 ms |
+| Client p95 visible stream gap | 168.6 to 157.1 ms | 172.1 to 154.6 ms |
+
+Using separate query worklists keeps tile 16 for decoders and uses tile
+64 for prefill. That returned all 10,240 decode values bit for bit on
+each operator probe and kept a 41-44% reduction in joined attention
+time. Prefill values still differed. The split path cut mixed C2
+forward time by 5.4% and 7.9%, but each three-wave pair still had one
+changed prose reply. Those changes can enter during the early prefill
+of the second request, while just one other request is decoding.
+
+Restricting the split path to at least two decoders removed that early
+case but did not establish parity. Median cold 8K first-token time fell
+from 4.111 to 3.914 s on GPU 0 and 4.186 to 3.883 s on GPU 1. The two
+pairs matched 9/9 and 8/9 response hashes and stop reasons, respectively.
+The wrapper reported a shell parse error after collecting all waves;
+the timing, parity and device receipts were complete. Keep the existing
+attention dispatch. Compare fixed batch descriptors before attributing
+the remaining prose difference to the kernel or changed arrival timing.
+
+All tests had peer training activity and are unscored.
+Receipts: `exl3-attn-tile/`, `exl3-attn-tile-mixed/`, and
+`exl3-attn-tile-split-mixed/`, with the two decoder trial in
+`exl3-attn-tile-split-c2-mixed/`.

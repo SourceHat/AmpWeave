@@ -29,7 +29,7 @@ for the local verification receipts.
   raised decode another 33% in two integrated pairs and passed
   held-out output and serving checks. An idle chunk of
   1,024 rows raised 8K prefill 30-32% and the combined trace kept both
-  gains. The mixed-load comparison of the combined runner is open.
+  gains. The diagnostic mixed-load replays still missed the latency gates.
   The opt-in batched MLP also raised fixed-width decode by 17-26% with
   two to four active requests. Mixed prefill still uses the existing
   projection path.
@@ -105,3 +105,12 @@ qualified win against vLLM, SGLang, or Tabby.
 
 The CMP runs use locks on the two released GPU UUIDs. Recheck device
 ownership and peer activity before starting another run.
+
+Two native EXL3 projection experiments at 258 rows are recorded in
+[CMP results](CMP_SCREEN.md#exl3-mixed-projection-probes). Overlapping
+reconstruction and GEMM was exact but moved too little of the mixed
+turn. Keeping reconstructed tiles in shared memory and multiplying
+without split accumulation was exact but slower than cuBLAS.
+Larger attention tiles reduced mixed forward time but changed generated
+prose. The faster path remains in local diagnostics while the
+eligibility and output parity checks continue.
