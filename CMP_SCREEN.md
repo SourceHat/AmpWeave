@@ -388,3 +388,27 @@ All tests had peer training activity and are unscored.
 Receipts: `exl3-attn-tile/`, `exl3-attn-tile-mixed/`, and
 `exl3-attn-tile-split-mixed/`, with the two decoder trial in
 `exl3-attn-tile-split-c2-mixed/`.
+
+### Fixed batches explain the prose mismatch
+
+Two fresh captures of wave 24119 ran the code and prose prompts in
+opposite prefill orders. The first different prose choice was token
+25 (ID 2990 versus 7424). Each capture contains 137 batches and 260
+scored rows. Replaying each with both tile settings reproduced all
+520 greedy choices, with all 512 code and prose logit rows bit for
+bit. Only the eight logit rows for the 8K request changed bits; it
+returned the same answer and stop token. Replaying either capture
+with tile 16 on the other CMP produced a byte identical receipt.
+The prose difference follows the batch schedule even with tile 16.
+
+The 8K arrival in this wave reused 1,792 tokens from an earlier
+prompt. Its earlier timing compares a partially cached request in
+both arms. The first offline replay excluded shared pages and
+stopped there; the corrected replay accepts complete shared pages
+only when an earlier captured batch wrote them. Fixed-batch results
+and failed attempts are in `exl3-fixed-batch/`.
+
+The follow-up confirmation uses fresh prompts with distinct
+prefixes and separately tests each arrival order. The serving
+default remains tile 16 until that comparison and the applicable
+feature and output checks pass.

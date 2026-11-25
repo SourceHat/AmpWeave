@@ -22,6 +22,11 @@ fn quantile(mut values: Vec<f64>, p: f64) -> Option<f64> {
     Some(values[rank - 1])
 }
 
+const COLD_CLASSES: [Class; 3] = [Class::Cold2k, Class::Cold8k, Class::Cold16k];
+// Native comparators can reuse a few chat header tokens. A full AWQ page
+// or more is evidence that a purported cold prompt reused work.
+const COLD_CACHE_LIMIT: u64 = 16;
+
 #[derive(Debug, Serialize)]
 pub struct ClassStats {
     pub offered: usize,
@@ -30,6 +35,10 @@ pub struct ClassStats {
     pub ttft_limit_ms: Option<f64>,
     pub server_queue_samples: usize,
     pub p95_server_queue_ms: Option<f64>,
+    pub cache_samples: usize,
+    pub cache_hits: usize,
+    pub cached_prompt_tokens: u64,
+    pub max_cached_prompt_tokens: u64,
 }
 
 #[derive(Default)]
@@ -37,6 +46,10 @@ struct ClassSamples {
     offered: usize,
     ttft_ms: Vec<f64>,
     server_queue_ms: Vec<f64>,
+    cache_samples: usize,
+    cache_hits: usize,
+    cached_prompt_tokens: u64,
+    max_cached_prompt_tokens: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,6 +100,7 @@ pub fn load(dir: &Path) -> Result<(RunReceipt, Vec<Observation>)> {
 }
 
 pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
+    let mixed = receipt.header.suite == Suite::Mixed;
     let mut samples: BTreeMap<Class, ClassSamples> = BTreeMap::new();
     let mut failures = BTreeMap::new();
     let (mut successes, mut eligible, mut warm_hits, mut warm_misses, mut warm_unknown) =
@@ -111,6 +125,12 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
                 .entry(row.error.clone().unwrap_or_else(|| "invalid result".into()))
                 .or_insert(0) += 1;
             continue;
+        }
+        if let Some(tokens) = row.cached_tokens {
+            cell.cache_samples += 1;
+            cell.cache_hits += usize::from(tokens > 0);
+            cell.cached_prompt_tokens += tokens;
+            cell.max_cached_prompt_tokens = cell.max_cached_prompt_tokens.max(tokens);
         }
         if row.class == Class::Warm {
             match row.cached_tokens {
@@ -156,7 +176,12 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
             streaming_ok =
                 dt <= 80. && quantile(row.visible_gaps_ms.clone(), 0.95).is_some_and(|v| v <= 200.);
         }
-        if row.class.ttft_slo_ms().is_none_or(|slo| ttft <= slo) && streaming_ok {
+        let cache_ok = !mixed
+            || !COLD_CLASSES.contains(&row.class)
+            || row
+                .cached_tokens
+                .is_some_and(|tokens| tokens < COLD_CACHE_LIMIT);
+        if row.class.ttft_slo_ms().is_none_or(|slo| ttft <= slo) && streaming_ok && cache_ok {
             eligible += 1;
         }
     }
@@ -178,13 +203,16 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
                     ttft_limit_ms: class.ttft_slo_ms(),
                     server_queue_samples: samples.server_queue_ms.len(),
                     p95_server_queue_ms: quantile(samples.server_queue_ms, 0.95),
+                    cache_samples: samples.cache_samples,
+                    cache_hits: samples.cache_hits,
+                    cached_prompt_tokens: samples.cached_prompt_tokens,
+                    max_cached_prompt_tokens: samples.max_cached_prompt_tokens,
                 },
             )
         })
         .collect();
     let p95_tpot = quantile(tpot, 0.95);
     let p95_gap = quantile(gaps, 0.95);
-    let mixed = receipt.header.suite == Suite::Mixed;
     let pass = mixed
         && !rows.is_empty()
         && successes * 100 >= rows.len() * 99
@@ -198,6 +226,12 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
             })
         && p95_tpot.is_some_and(|v| v <= 80.)
         && p95_gap.is_some_and(|v| v <= 200.)
+        && COLD_CLASSES.iter().all(|class| {
+            classes.get(class).is_some_and(|c| {
+                c.cache_samples == c.valid_completions
+                    && c.max_cached_prompt_tokens < COLD_CACHE_LIMIT
+            })
+        })
         && warm_unknown == 0
         && missing_visible_intervals == 0;
     let duration = last_finished - first_dispatch;
@@ -226,6 +260,60 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
         failures,
         mixed_slo_pass: pass,
         arm_locked: receipt.lock.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mixed_pass_requires_observed_cold_prompts() -> Result<()> {
+        let receipt: RunReceipt = serde_json::from_value(json!({
+            "schema": 1, "started_unix_ms": 0, "manifest_sha256": "", "replay_artifact_sha256": "",
+            "engine_label": "test", "model": "test", "route": "rendered", "endpoint": "",
+            "chat_template_kwargs": false, "deadline_ms": 90_000, "arrivals": 4,
+            "header": {
+                "schema": 1, "suite":"mixed", "split":"dev", "seed": 0,
+                "tokenizer_sha256":"", "template_sha256":"", "primers": [],
+                "offer_window_ms": 4000, "offered_rps": 1.0,
+            }
+        }))?;
+        let mut rows = [Class::Cold2k, Class::Cold8k, Class::Cold16k, Class::Warm]
+            .into_iter()
+            .enumerate()
+            .map(|(i, class)| {
+                serde_json::from_value::<Observation>(json!({
+                    "id": i.to_string(), "class": class, "correct": true, "status": 200,
+                    "scheduled_ms": 0, "dispatched_ms": 0.0, "finished_ms": 600.0,
+                    "first_visible_ms": 200.0, "last_visible_ms": 590.0,
+                    "visible_events": 40, "visible_gaps_ms": vec![10.0; 39], "output_tokens": 40,
+                    "cached_tokens": if class == Class::Warm { 8192 } else { 0 },
+                }))
+            })
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let control = summarize(&receipt, &rows);
+        assert!(control.mixed_slo_pass);
+        assert_eq!(control.goodput_rps, Some(1.0));
+
+        rows[1].cached_tokens = Some(4);
+        assert!(summarize(&receipt, &rows).mixed_slo_pass);
+        rows[1].cached_tokens = Some(16);
+        assert!(!summarize(&receipt, &rows).mixed_slo_pass);
+
+        rows[1].cached_tokens = Some(1792);
+        let partial = summarize(&receipt, &rows);
+        assert!(!partial.mixed_slo_pass);
+        assert_eq!(partial.valid_completions, 4);
+        assert_eq!(partial.goodput_rps, Some(0.75));
+        assert_eq!(partial.classes[&Class::Cold8k].cached_prompt_tokens, 1792);
+
+        rows[1].cached_tokens = None;
+        let unknown = summarize(&receipt, &rows);
+        assert!(!unknown.mixed_slo_pass);
+        assert_eq!(unknown.classes[&Class::Cold8k].cache_samples, 0);
+        Ok(())
     }
 }
 

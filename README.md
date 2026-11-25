@@ -107,6 +107,11 @@ inside a top-level `blocks` array. Each point is ordered A-B-B-A at one rate,
 each block shares the rate grid, and run paths are relative to the design file.
 The report preserves the curves, passing and failing rates, and paired
 effects. Primary evidence still needs feature, fit, secondary and soak receipts.
+Each latency class includes the number of cache samples and hits, plus
+total and maximum cached prompt tokens. A mixed run cannot pass if a
+completed cold-class request lacks cache telemetry or reused 16 or more
+tokens. This allows a few shared chat header tokens while excluding a
+full cached AWQ page.
 Use `--smoke --native-tool-check` to test an engine's own tool template. It
 validates the call and arguments and records the engine's actual prompt
 length; a different template cannot enter a locked timing comparison.
