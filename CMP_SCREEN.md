@@ -627,3 +627,35 @@ FP16 KV tokens. The cooled A-B-B-A trials use fresh held-out inputs
 as well as five short waves per load. This remains an unscored
 EXL3 diagnostic with peer training active. No serving default
 changed. Receipts: `exl3-dense-decode-bracket-c{2,4}/`.
+
+The cooled A-B-B-A loads started at 42-45 C. Each load ran five
+short waves and a separate held-out wave of 192 steps per request.
+
+| Decode width | Steady decode gain, short pairs | Control drift | Held-out choices matched |
+| --- | ---: | ---: | ---: |
+| 2 | 6.26% / 6.72% | 0.60% | 768 / 768 |
+| 4 | 7.08% / 7.10% | 0.04% | 1,536 / 1,536 |
+
+Stopping positions also matched, prefill varied by less than 0.5%,
+and sampled peaks remained 17,606 / 20,678 MiB. These are unscored
+peer-present diagnostics. Receipts: `exl3-dense-decode-confirm-c{2,4}/`.
+
+### Reuse the decode weight cache for prefill
+
+The next trial passes the same resident FP16 weights to the same
+cuBLAS call instead of reconstructing them in each prefill chunk.
+Both arms keep the decode cache and peak at 20,678 MiB. On two recorded
+137-batch schedules, output logits matched bit for bit for all 520
+scored rows.
+
+| Fixed capture | Two decoders plus prefill, control / reuse | Reduction |
+| --- | ---: | ---: |
+| CMP 0 | 162.80 / 155.62 ms | 4.4% |
+| CMP 1 | 163.14 / 157.55 ms | 3.4% |
+
+Each capture had 25 of these mixed turns. The cache was used in all
+35 batches containing prefill per capture. The path did not activate
+in decode-only batches, whose median forward times stayed within 0.4%.
+The fixed schedules verify arithmetic and isolate forward time. Cooled
+HTTP brackets are running with distinct prompts and both arrival orders.
+Receipts: `exl3-dense-combined-fixed/`.
