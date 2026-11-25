@@ -746,6 +746,54 @@ tokens and at most 512 fresh tokens go first for at most two
 consecutive prefill turns. Its core tests passed, including a
 case that forces the oldest request to make progress on the
 third turn. Full-duration reclaim and the short priority diagnostic
-are running. All runs remain unscored.
-Receipts: `exl3-kv-event-card1-96s-traced/` and
-`exl3-kv-reclaim-card1-first96-exclusive-traced/`.
+finished. On the 180-second run, exclusive reclaim kept all seven
+warm prefixes at 8,192 tokens. Warm p95 fell from 7.26 to 3.62 s,
+and cold 2K/8K/16K first-token p95s each moved less than 1%.
+Client p95 time per token went from
+104.65 to 105.83 ms. All 23 fixture checks passed; one cold 8K
+reply hash changed.
+
+With two-turn warm priority, the late return in the 96-second run
+took 0.46 s instead of 3.73 s. The trace shows exactly two
+overtakes, of 512 and 256 remaining tokens, before the cold
+request resumed. Four warm prefixes were fully retained in
+both arms. Cold 16K p95 rose from 11.37 to 11.77 s, and client
+p95 time per token stayed near 104 ms. All 12 fixture checks
+passed; the cold 16K reply hash changed. Both policies sampled
+20,678 MiB.
+
+On the full development replay, adding priority to exclusive
+reclaim cut warm p95 from 3.62 to 0.42 s. All 23 reply hashes,
+stop reasons and cache counts matched, including all seven
+full warm hits. Cold 16K p95 rose from 11.66 to 11.94 s.
+Client p95 time per output token increased from 105.83 to
+108.29 ms; nine rather than ten requests met their individual
+latency limits. Neither run passed the mixed gate.
+
+An independently generated 96-second held-out control exposed
+heavier pressure. Cold requests used the available idle pages
+and three warm returns reused 5,120, zero and 8,192 tokens.
+Priority only applies to the last of these. The first candidate
+load missed its 45 C startup requirement before allocating a
+GPU context. It was restarted with the same locked inputs after
+the card cooled. All runs are unscored.
+
+Receipts: `exl3-kv-event-card1-96s-traced/`,
+`exl3-kv-reclaim-card0-full-exclusive-traced/`,
+`exl3-kv-reclaim-card1-first96-exclusive-traced/` and
+`exl3-kv-warm-first-card1-first96-priority-traced/` and
+`exl3-kv-warm-first-card0-full-priority-traced/`.
+
+### Single-request resident EXL3 dot
+
+The layer-0 operator compares C1 resident weights against the
+packed C1 kernel, using identical FP32 reduction order. All
+6,266,880 FP32 partial sums and 119,808 output halves match.
+Bracketed gate/up/down kernel medians fell from
+0.445/0.364/0.365 ms to 0.125/0.122/0.128 ms. This only
+measures the three projections and does not include serving.
+The full-model bracket holds the existing cache and prefill
+routes fixed, enabling resident dot only in C1 decode. Its
+first pair matched all 132 greedy choices and moved median
+decode from 18.96 to 20.53 tok/s. The closing control is pending.
+Receipts: `exl3-dense-c1/card0-layer0-c1/`.
