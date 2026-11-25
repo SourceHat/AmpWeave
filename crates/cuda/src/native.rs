@@ -69,6 +69,19 @@ unsafe extern "C" {
         n: i32,
         codebook: i32,
     ) -> i32;
+    fn meshify_exl3_gemv_blocks_per_sm(blocks: *mut i32) -> i32;
+    fn meshify_exl3_gemv(
+        stream: Ptr,
+        x: *const u16,
+        packed: *const u16,
+        su: *const u16,
+        sv: *const u16,
+        out: *mut u16,
+        rotated: *mut u16,
+        k: i32,
+        n: i32,
+        max_blocks: i32,
+    ) -> i32;
     fn meshify_blas_create(stream: Ptr, out: *mut Ptr) -> i32;
     fn meshify_blas_destroy(blas: Ptr) -> i32;
     fn meshify_blas_full_reduce(blas: Ptr, enabled: i32) -> i32;
@@ -636,6 +649,70 @@ impl Gpu {
                 )
             },
             "EXL3 original-basis reconstruction",
+        )
+    }
+
+    pub(crate) fn exl3_gemv_grid_limit(&self) -> Result<i32> {
+        use sys::CUdevice_attribute::*;
+        let major = self
+            .ctx
+            .attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let minor = self
+            .ctx
+            .attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        ensure!(
+            (major, minor) == (8, 0)
+                && self.ctx.attribute(CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH)? == 1,
+            "EXL3 attention GEMV requires an SM80 GPU with cooperative launch support"
+        );
+        let mut blocks = 0;
+        status(
+            unsafe { meshify_exl3_gemv_blocks_per_sm(&mut blocks) },
+            "EXL3 cooperative GEMV occupancy",
+        )?;
+        ensure!(blocks > 0, "EXL3 cooperative GEMV has no resident blocks");
+        let sms = i32::try_from(self.sm_count)?;
+        blocks.checked_mul(sms).context("EXL3 grid limit overflow")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exl3_gemv(
+        &self,
+        x: &CudaSlice<u16>,
+        packed: &CudaSlice<u16>,
+        su: &CudaSlice<u16>,
+        sv: &CudaSlice<u16>,
+        out: &mut CudaSlice<u16>,
+        rotated: &mut CudaSlice<u16>,
+        (k, n): (usize, usize),
+        max_blocks: i32,
+    ) -> Result<()> {
+        check_exl3(k, n, 4, packed.len())?;
+        ensure!(
+            x.len() >= k
+                && su.len() == k
+                && sv.len() == n
+                && out.len() >= n
+                && rotated.len() >= k
+                && max_blocks > 0,
+            "EXL3 GEMV buffer shape mismatch"
+        );
+        status(
+            unsafe {
+                meshify_exl3_gemv(
+                    self.raw(),
+                    self.read(x).cast(),
+                    self.read(packed).cast(),
+                    self.read(su).cast(),
+                    self.read(sv).cast(),
+                    self.write(out).cast(),
+                    self.write(rotated).cast(),
+                    k.try_into()?,
+                    n.try_into()?,
+                    max_blocks,
+                )
+            },
+            "EXL3 attention GEMV",
         )
     }
 

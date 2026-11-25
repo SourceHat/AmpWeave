@@ -69,6 +69,11 @@ Native EXL3 now passes retrieval and the four-slot wave at the planned
 allocation. The resident EXL3 head passed the held-out traces and the
 same HTTP smoke. Check `exl3-head-holdout-comparison.json` and
 `exl3-head-http/` in the run root before the next same-pack comparison.
+The SM80 `--projection exl3-attention` candidate passed the exact greedy
+checks and the same serving smoke. Decode improved in both pairs; cold
+prefill remained within drift. The fused MLP and fully fused paths failed
+greedy parity. Use `profiles/exl3-attention-kernels.csv` as the starting
+point for work on reconstruction.
 
 The public gates remain open: qualified wins over all three incumbents on the
 64 GiB CMP and the RTX 5090, plus separate qualification of the 48 GiB CMP

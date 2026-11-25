@@ -204,6 +204,8 @@ pub fn prepare(args: &Prepare) -> Result<()> {
         "ptx.cuh",
         "ptx_portable.cuh",
         "quant/exl3_dq.cuh",
+        "quant/exl3_gemv_kernel.cuh",
+        "quant/exl3_kernel_map.cuh",
         "quant/codebook.cuh",
         "quant/hadamard_inner.cuh",
     ] {

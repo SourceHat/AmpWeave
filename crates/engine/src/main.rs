@@ -20,10 +20,21 @@ enum Projection {
     /// AWQ eager diagnostic with FP32 cuBLAS reduction.
     EagerFp32,
     Marlin,
+    /// EXL3 single-row attention GEMV on SM80.
+    Exl3Attention,
 }
 
 #[cfg(feature = "native")]
 impl Projection {
+    fn mode(self) -> meshify_cuda::runner::ProjectionMode {
+        use meshify_cuda::runner::ProjectionMode;
+        match self {
+            Self::Eager | Self::EagerFp32 => ProjectionMode::Eager,
+            Self::Marlin => ProjectionMode::Marlin,
+            Self::Exl3Attention => ProjectionMode::Exl3Attention,
+        }
+    }
+
     fn open_gpu(
         self,
         device: &str,
@@ -77,6 +88,8 @@ enum Command {
         cases: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        idle_chunk: usize,
         #[arg(long, value_enum, default_value = "eager")]
         projection: Projection,
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=3072),
@@ -245,6 +258,7 @@ async fn main() -> Result<()> {
             device,
             cases,
             out,
+            idle_chunk,
             projection,
             awq_resident_mib,
             gpu_greedy,
@@ -277,16 +291,17 @@ async fn main() -> Result<()> {
                     256
                 };
                 let mut scheduler = Scheduler::new(page, pool, slots, context)?;
+                scheduler.set_chunks(idle_chunk, 256)?;
                 let mut model = Eager::load(
                     projection.open_gpu(&device, snapshot.layout)?,
                     snapshot,
                     page,
                     pool,
                     slots,
-                    512,
+                    idle_chunk.max(256),
                     cap * 1024 * 1024,
                     awq_resident_mib,
-                    matches!(projection, Projection::Marlin),
+                    projection.mode(),
                     gpu_greedy,
                 )?;
                 model.warmup()?;
@@ -300,6 +315,7 @@ async fn main() -> Result<()> {
                     device,
                     cases,
                     out,
+                    idle_chunk,
                     projection,
                     awq_resident_mib,
                     gpu_greedy,
@@ -478,7 +494,7 @@ async fn serve(
                     idle_chunk.max(mixed_chunk),
                     limit_mib * 1024 * 1024,
                     awq_resident_mib,
-                    matches!(projection, Projection::Marlin),
+                    projection.mode(),
                     gpu_greedy,
                 )?;
                 model.warmup()?;

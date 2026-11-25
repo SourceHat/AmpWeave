@@ -23,7 +23,9 @@ for the local verification receipts.
   and a native function call on the CMP at 49,152 FP16 KV tokens.
   Keeping its output head resident improved decode by 3.2-4.7% in
   two internal pairs and saved 384 MiB at the sampled peak. The
-  direct Tabby comparison remains open.
+  opt-in single-row attention GEMV raised C1 decode another 15-17% in
+  two development pairs and matched the held-out and serving checks.
+  The direct Tabby comparison remains open.
 - The 4B runner completed exact retrieval at its 8,192-token boundary and
   the two-request smoke. The 14B AWQ Marlin runner with device greedy
   selection passed 32K retrieval, the four-slot wave, native function calls,
@@ -89,7 +91,5 @@ The next performance checks are isolated rate-boundary runs, the warm
 prefix retention path and exact fast-path parity. There is no release or
 qualified win against vLLM, SGLang, or Tabby.
 
-Session closed on 2026-11-25. The private benchmark listeners and GPU
-workers were stopped. At the final check, mining was running on GPUs 2-5
-and the separate training job was running on GPU 6. Recheck device
-ownership before starting another run.
+The CMP runs use locks on the two released GPU UUIDs. Recheck device
+ownership and peer activity before starting another run.

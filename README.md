@@ -18,6 +18,9 @@ The server needs Linux x86-64, a compatible NVIDIA driver and CUDA 13.1 cuBLAS.
 Rust handles serving, model loading, scheduling, and setup. CMake and nvcc
 compile the CUDA kernels from pinned sources staged with Git. The native
 build and serving binary have no Python or PyTorch dependency.
+If an older staging directory lacks the EXL3 GEMV headers, stage to a fresh
+path with `prepare-native --out PATH` and point `MESHIFY_NATIVE_DEPS` at it
+for the build.
 
 The working model data is under `.work/models`, with checksum seals under
 `.work/seals`. To verify a public checkpoint against its pinned Hub revision
@@ -59,8 +62,12 @@ On the 14B AWQ eager profile, `--awq-resident-mib 3072` can trade extra
 VRAM for decode speed by keeping some reconstructed MLP weights on the
 card. The runner checks that the requested headroom fits the same VRAM
 cap. The option defaults to zero.
+`--projection exl3-attention` selects the experimental EXL3 attention GEMV
+on SM80. It runs on the four-bit attention projections for one-row batches.
+Larger batches and the MLP use the eager kernels. The default is eager.
 `trace` records actual token IDs from a JSONL file of `id`, `input_ids`, and
 `steps`; `--fixed` keeps stepping after EOS for internal decode comparisons.
+Use `--idle-chunk` on both the trace and server to test the same prefill shape.
 Use `meshify-replay trace-cases --model-dir PATH --out PATH MANIFEST...`
 to export verified prompt IDs from replay fixtures.
 

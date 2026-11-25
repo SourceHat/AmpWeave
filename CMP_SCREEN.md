@@ -134,3 +134,31 @@ Peer GPUs were active during these internal timings.
 
 Raw inputs, traces, build digests, device samples, and comparison JSON
 are under `.work/runs/20261125-marlin-parity/`.
+
+## EXL3 single-row attention
+
+The fused route reads the packed weights directly for Q, K, V and the
+attention output projection. The MLP and larger batches continue with the
+same reconstruction and cuBLAS math. The private `exl3-attention` projection
+mode is opt-in and requires SM80.
+
+| EXL3 internal trace | Eager | Fused attention | Change, pair 1 / pair 2 |
+| --- | ---: | ---: | ---: |
+| 2K C1 steady decode, tok/s | 11.50-11.79 | 13.46-13.54 | +14.9% / +17.1% |
+| 8K cold computed prefill, tok/s | 2,203-2,249 | 2,219-2,225 | -1.0% / +0.7% |
+| Sampled peak VRAM | 17,540 MiB | 17,542 MiB | +2 MiB |
+
+The integrated runner repeated the three-wave screen with five waves per
+cell in A-B-B-A order. Decode control drift was 2.4%. Both arms used
+49,152 FP16 KV tokens, 256-token pages, and
+four slots on the same 64 GiB CMP at 250 W. All 936 held-out output steps
+matched, including one-row tails at chunk boundaries. The integrated binary
+also matched the eager response hashes and stopping reasons in the 32K
+retrieval, four-slot wave, and native tool checks. Full fusion and MLP-only
+fusion both changed a held-out prose token at position 63 and were discarded.
+
+Peer GPUs were active; these are internal development measurements. Raw
+receipts are in `exl3-attention-integrated-pairs/` and `exl3-attention-http/`;
+see also `exl3-attention-extra-parity.json` in the same run root. The
+instrumented short trace put original-basis reconstruction at 47.7% of GPU
+kernel time.

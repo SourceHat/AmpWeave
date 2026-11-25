@@ -36,6 +36,10 @@ int meshify_exl3_reconstruct(cudaStream_t, const uint16_t* packed, const uint16_
                             const uint16_t* sv, uint16_t* w, int k, int n, int bits, int codebook);
 int meshify_exl3_rotated_prefix(cudaStream_t, const uint16_t* packed,
                                uint16_t* w, int k, int n, int codebook);
+int meshify_exl3_gemv_blocks_per_sm(int* blocks);
+int meshify_exl3_gemv(cudaStream_t, const uint16_t* x, const uint16_t* packed,
+                     const uint16_t* su, const uint16_t* sv, uint16_t* out,
+                     uint16_t* rotated, int k, int n, int max_blocks);
 
 int meshify_blas_create(cudaStream_t, void**);
 int meshify_blas_destroy(void*);

@@ -1,5 +1,41 @@
 #include "abi.h"
 #include "quant/reconstruct.cuh"
+#include <algorithm>
+
+#define CEIL_DIVIDE(x, size) (((x) + (size) - 1) / (size))
+#include "quant/exl3_gemv_kernel.cuh"
+#undef CEIL_DIVIDE
+
+namespace {
+constexpr int GEMV_THREADS = 512;
+constexpr int GEMV_COLUMNS = 32;
+const void* gemv_kernel() {
+    return reinterpret_cast<const void*>(exl3_gemv_kernel<4, false, 0, 0, 0, false, false, true>);
+}
+}
+
+extern "C" int meshify_exl3_gemv_blocks_per_sm(int* blocks) {
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(blocks, gemv_kernel(), GEMV_THREADS, 0);
+}
+
+extern "C" int meshify_exl3_gemv(cudaStream_t stream, const uint16_t* x, const uint16_t* packed,
+    const uint16_t* su, const uint16_t* sv, uint16_t* out, uint16_t* rotated,
+    int k, int n, int max_blocks) {
+    if (!stream || !x || !packed || !su || !sv || !out || !rotated ||
+        k < 128 || n < 128 || k % 128 || n % 128 || max_blocks < 1)
+        return cudaErrorInvalidValue;
+    auto* input = reinterpret_cast<const half*>(x);
+    auto* scales_u = reinterpret_cast<const half*>(su);
+    auto* scales_v = reinterpret_cast<const half*>(sv);
+    auto* had = reinterpret_cast<half*>(rotated);
+    void* output = out;
+    int rows = 1;
+    // The kernel synchronizes the grid instead of using the GEMM lock array.
+    int* locks = nullptr;
+    void* args[] = {&input, &packed, &output, &rows, &k, &n, &locks, &scales_u, &had, &scales_v};
+    return cudaLaunchCooperativeKernel(gemv_kernel(), std::min(n / GEMV_COLUMNS, max_blocks),
+                                       GEMV_THREADS, args, 0, stream);
+}
 
 template<int bits, int cb>
 int run_had(cudaStream_t stream, const uint16_t* packed, const uint16_t* su, const uint16_t* sv,

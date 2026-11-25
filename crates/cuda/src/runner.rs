@@ -12,6 +12,13 @@ use meshify_core::{
 
 type Plane = CudaSlice<u16>;
 
+#[derive(Clone, Copy)]
+pub enum ProjectionMode {
+    Eager,
+    Marlin,
+    Exl3Attention,
+}
+
 enum Projection {
     AwqDense(Plane),
     Awq {
@@ -30,15 +37,24 @@ enum Projection {
         su: Plane,
         sv: Plane,
         bits: usize,
+        attention: bool,
     },
 }
 
 enum Scratch {
-    Dense(Plane),
+    Dense {
+        weights: Plane,
+        gemv: Option<Exl3Gemv>,
+    },
     Marlin {
         locks: CudaSlice<i32>,
         reduce: CudaSlice<f32>,
     },
+}
+
+struct Exl3Gemv {
+    rotated: Plane,
+    max_blocks: i32,
 }
 
 impl Projection {
@@ -46,12 +62,12 @@ impl Projection {
         gpu: &Gpu,
         snapshot: &Snapshot,
         name: &str,
-        marlin: bool,
+        mode: ProjectionMode,
         resident: Option<&mut usize>,
     ) -> Result<Self> {
         let read = |suffix| snapshot.read_tensor(&format!("{name}.{suffix}"));
         Ok(match snapshot.layout {
-            Layout::Awq if marlin => {
+            Layout::Awq if matches!(mode, ProjectionMode::Marlin) => {
                 let scale_tensor = &snapshot.tensors[&format!("{name}.scales")];
                 let (k, n) = (scale_tensor.shape[0] * 128, scale_tensor.shape[1]);
                 let original = gpu.upload(&words32(read("qweight")?))?;
@@ -100,16 +116,17 @@ impl Projection {
                     su: gpu.upload(&words16(read("suh")?))?,
                     sv: gpu.upload(&words16(read("svh")?))?,
                     bits: snapshot.tensors[&format!("{name}.trellis")].shape[2] / 16,
+                    attention: name.contains(".self_attn."),
                 }
             }
         })
     }
 
-    fn linear<T: Output>(
+    fn linear(
         &self,
         gpu: &Gpu,
         x: &Plane,
-        out: &mut CudaSlice<T>,
+        out: &mut Plane,
         scratch: &mut Scratch,
         (m, k, n): (usize, usize, usize),
     ) -> Result<()> {
@@ -124,14 +141,39 @@ impl Projection {
                     s,
                     fp16_scale,
                 },
-                Scratch::Dense(dense),
+                Scratch::Dense { weights, .. },
             ) => {
-                gpu.dequant_awq(w, z, s, dense, (k, n), *fp16_scale)?;
-                (false, dense)
+                gpu.dequant_awq(w, z, s, weights, (k, n), *fp16_scale)?;
+                (false, weights)
             }
-            (Self::Exl3 { w, su, sv, bits }, Scratch::Dense(dense)) => {
-                gpu.exl3_reconstruct(w, su, sv, dense, (k, n, *bits))?;
-                (true, dense)
+            (
+                Self::Exl3 {
+                    w,
+                    su,
+                    sv,
+                    bits,
+                    attention,
+                },
+                Scratch::Dense { weights, gemv },
+            ) => {
+                if *attention
+                    && m == 1
+                    && *bits == 4
+                    && let Some(gemv) = gemv
+                {
+                    return gpu.exl3_gemv(
+                        x,
+                        w,
+                        su,
+                        sv,
+                        out,
+                        &mut gemv.rotated,
+                        (k, n),
+                        gemv.max_blocks,
+                    );
+                }
+                gpu.exl3_reconstruct(w, su, sv, weights, (k, n, *bits))?;
+                (true, weights)
             }
             (Self::Marlin { w, z, s }, Scratch::Marlin { locks, reduce }) => {
                 return gpu.marlin(x, w, z, s, out, reduce, locks, (m, k, n));
@@ -141,10 +183,6 @@ impl Projection {
         gpu.gemm(x, dense, out, (m, k, n), fp16, false)
     }
 }
-
-trait Output: cudarc::driver::DeviceRepr {}
-impl Output for f32 {}
-impl Output for u16 {}
 
 struct Layer {
     input_norm: Plane,
@@ -211,12 +249,18 @@ impl Eager {
         row_chunk: usize,
         limit_bytes: u64,
         awq_resident_mib: u32,
-        marlin: bool,
+        mode: ProjectionMode,
         gpu_greedy: bool,
     ) -> Result<Self> {
         let m = &snapshot.config;
         let fp16 = snapshot.layout == Layout::Exl3;
+        let marlin = matches!(mode, ProjectionMode::Marlin);
+        let exl3_attention = matches!(mode, ProjectionMode::Exl3Attention);
         ensure!(!marlin || !fp16, "Marlin requires the AWQ snapshot");
+        ensure!(
+            fp16 || !exl3_attention,
+            "EXL3 attention GEMV requires the EXL3 snapshot"
+        );
         ensure!(
             awq_resident_mib <= 3072
                 && (awq_resident_mib == 0 || (!fp16 && !marlin && m.hidden_size == 5120)),
@@ -242,8 +286,11 @@ impl Eager {
         let linear_scratch = if marlin {
             4 * gpu.sm_count * (64 * 256 + 1) + dense / 2
         } else {
-            2 * dense
+            2 * (dense + if exl3_attention { h.max(q) } else { 0 })
         };
+        let gemv_grid = exl3_attention
+            .then(|| gpu.exl3_gemv_grid_limit())
+            .transpose()?;
         // Include the reconstructed head and its packed source in the load budget.
         let resident_head = if fp16 && !m.tie_word_embeddings {
             2 * h * m.vocab_size
@@ -283,8 +330,9 @@ impl Eager {
         let head = if m.tie_word_embeddings {
             Head::Tied
         } else if fp16 {
-            let Projection::Exl3 { w, su, sv, bits } =
-                Projection::load(&gpu, &snapshot, "lm_head", false, None)?
+            let Projection::Exl3 {
+                w, su, sv, bits, ..
+            } = Projection::load(&gpu, &snapshot, "lm_head", ProjectionMode::Eager, None)?
             else {
                 anyhow::bail!("EXL3 output head has an unexpected layout");
             };
@@ -300,7 +348,7 @@ impl Eager {
             let prefix = format!("model.layers.{i}");
             let mut proj = |key: &str| {
                 let budget = (remaining > 0 && key.starts_with("mlp.")).then_some(&mut remaining);
-                Projection::load(&gpu, &snapshot, &format!("{prefix}.{key}"), marlin, budget)
+                Projection::load(&gpu, &snapshot, &format!("{prefix}.{key}"), mode, budget)
             };
             layers.push(Layer {
                 input_norm: float(&format!("{prefix}.input_layernorm.weight"))?,
@@ -354,7 +402,17 @@ impl Eager {
                     reduce: gpu.zeros(gpu.sm_count * 64 * 256)?,
                 }
             } else {
-                Scratch::Dense(gpu.zeros(dense)?)
+                Scratch::Dense {
+                    weights: gpu.zeros(dense)?,
+                    gemv: gemv_grid
+                        .map(|max_blocks| -> Result<_> {
+                            Ok(Exl3Gemv {
+                                rotated: gpu.zeros(h.max(q))?,
+                                max_blocks,
+                            })
+                        })
+                        .transpose()?,
+                }
             },
             chosen: gpu.zeros(slots * h)?,
             logits: gpu.zeros(slots * m.vocab_size)?,
