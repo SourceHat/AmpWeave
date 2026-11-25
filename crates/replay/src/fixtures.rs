@@ -447,7 +447,13 @@ fn body_with_fit<T>(
                 }
                 padding = (padding as isize + target as isize - actual as isize).max(0) as usize;
             }
-            break;
+            // The first pad word can split a token at the template boundary.
+            // Make room for a longer pad if this row count skips the target.
+            if rows == 0 {
+                break;
+            }
+            rows -= 1;
+            continue;
         }
         let step = n.abs_diff(target) * 8 / (sample - base);
         rows = if n > target {
@@ -634,4 +640,22 @@ fn returning(
         Ok((p.tokens, p))
     })?;
     Ok((p, expect))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::body_with_fit;
+
+    #[test]
+    fn fits_prompt_when_first_pad_word_splits_a_boundary_token() {
+        let (rows, pad, count) = body_with_fit(8192, |rows, pad| {
+            let report = 70 + 31 * rows + rows.saturating_sub(8) + rows.saturating_sub(121);
+            let count = report + if pad > 0 { pad + 1 } else { 0 };
+            Ok((count, (rows, pad, count)))
+        })
+        .unwrap();
+
+        assert_eq!(count, 8192);
+        assert!(rows < 250 && pad > 1);
+    }
 }
