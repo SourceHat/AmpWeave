@@ -31,6 +31,7 @@ struct MeshifyPaged {
     int32_t fp16;
 };
 int meshify_paged_attention(cudaStream_t, const MeshifyPaged*);
+int meshify_paged_exl3_wide_prefill(cudaStream_t, const MeshifyPaged*);
 
 int meshify_exl3_reconstruct(cudaStream_t, const uint16_t* packed, const uint16_t* su,
                             const uint16_t* sv, uint16_t* w, int k, int n, int bits, int codebook);

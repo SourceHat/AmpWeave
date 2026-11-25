@@ -50,6 +50,7 @@ unsafe extern "C" {
         shared: i32,
     ) -> i32;
     fn meshify_paged_attention(stream: Ptr, p: *const Paged) -> i32;
+    fn meshify_paged_exl3_wide_prefill(stream: Ptr, p: *const Paged) -> i32;
     fn meshify_exl3_reconstruct(
         stream: Ptr,
         packed: *const u16,
@@ -879,8 +880,13 @@ impl Gpu {
             page_size: plan_dims.page_size.try_into()?,
             fp16: fp16 as i32,
         };
+        let launch = if plan.uses_wide_prefill() {
+            meshify_paged_exl3_wide_prefill
+        } else {
+            meshify_paged_attention
+        };
         status(
-            unsafe { meshify_paged_attention(self.raw(), &param) },
+            unsafe { launch(self.raw(), &param) },
             "FlashInfer paged causal attention",
         )
     }
@@ -956,6 +962,7 @@ pub struct Sequence<'a> {
 
 pub struct PagePlan {
     dims: PageDims,
+    wide_prefill: bool,
     pub rows: usize,
     q_indptr: Vec<i32>,
     page_indptr: Vec<i32>,
@@ -968,6 +975,14 @@ pub struct PagePlan {
 
 impl PagePlan {
     pub fn new(dims: PageDims, seqs: &[Sequence<'_>]) -> Result<Self> {
+        Self::with_wide_prefill(dims, seqs, false)
+    }
+
+    pub(crate) fn with_wide_prefill(
+        dims: PageDims,
+        seqs: &[Sequence<'_>],
+        enabled: bool,
+    ) -> Result<Self> {
         ensure!(
             matches!(dims.page_size, 16 | 256)
                 && (1..=4096).contains(&dims.page_capacity)
@@ -977,8 +992,20 @@ impl PagePlan {
                 && (1..=4).contains(&seqs.len()),
             "invalid paged attention geometry"
         );
+        let wide = if enabled
+            && dims.page_size == 256
+            && (dims.q_heads, dims.kv_heads) == (40, 8)
+            && seqs.len() == 3
+            && seqs.iter().all(|seq| seq.kv_len <= 8192)
+            && seqs.iter().filter(|seq| seq.q_len == 1).count() == 2
+        {
+            seqs.iter().position(|seq| seq.q_len == 256)
+        } else {
+            None
+        };
         let mut plan = Self {
             dims,
+            wide_prefill: wide.is_some(),
             rows: 0,
             q_indptr: vec![0],
             page_indptr: vec![0],
@@ -1007,9 +1034,11 @@ impl PagePlan {
             plan.page_indptr.push(plan.pages.len().try_into()?);
             plan.tails
                 .push(((seq.kv_len - 1) % dims.page_size + 1).try_into()?);
-            for tile in 0..(seq.q_len * (dims.q_heads / dims.kv_heads)).div_ceil(16) {
-                plan.tile_seq.push(i as i32);
-                plan.qo_tile_indices.push(tile as i32);
+            if wide.is_none() {
+                for tile in 0..(seq.q_len * (dims.q_heads / dims.kv_heads)).div_ceil(16) {
+                    plan.tile_seq.push(i as i32);
+                    plan.qo_tile_indices.push(tile as i32);
+                }
             }
             for pos in seq.kv_len - seq.q_len..seq.kv_len {
                 let page = seq.pages[pos / dims.page_size] as usize;
@@ -1030,7 +1059,22 @@ impl PagePlan {
                 }
             }
         }
+        if let Some(prefill) = wide {
+            // Preserve request and page order; only partition the CTA worklist.
+            for decode in (0..seqs.len()).filter(|i| *i != prefill) {
+                plan.tile_seq.push(decode as i32);
+                plan.qo_tile_indices.push(0);
+            }
+            for tile in 0..(seqs[prefill].q_len * (dims.q_heads / dims.kv_heads)).div_ceil(64) {
+                plan.tile_seq.push(prefill as i32);
+                plan.qo_tile_indices.push(tile as i32);
+            }
+        }
         Ok(plan)
+    }
+
+    pub(crate) fn uses_wide_prefill(&self) -> bool {
+        self.wide_prefill
     }
 
     pub fn upload(&self, gpu: &Gpu) -> Result<GpuPagePlan<'_>> {
@@ -1065,6 +1109,54 @@ pub struct GpuPagePlan<'plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_prefill_only_partitions_a_checked_mixed_shape() -> Result<()> {
+        let dims = PageDims {
+            page_size: 256,
+            page_capacity: 35,
+            q_heads: 40,
+            kv_heads: 8,
+        };
+        let prefill_pages = (2..35).collect::<Vec<_>>();
+        let mut seqs = [
+            Sequence {
+                pages: &[0],
+                kv_len: 1,
+                q_len: 1,
+            },
+            Sequence {
+                pages: &prefill_pages[..32],
+                kv_len: 8192,
+                q_len: 256,
+            },
+            Sequence {
+                pages: &[1],
+                kv_len: 1,
+                q_len: 1,
+            },
+        ];
+        let eager = PagePlan::new(dims, &seqs)?;
+        let mixed = PagePlan::with_wide_prefill(dims, &seqs, true)?;
+        assert!(!eager.uses_wide_prefill());
+        assert!(mixed.uses_wide_prefill());
+        assert_eq!(mixed.q_indptr, [0, 1, 257, 258]);
+        assert_eq!(mixed.page_indptr, eager.page_indptr);
+        assert_eq!(mixed.write_rows, eager.write_rows);
+        assert_eq!(&mixed.tile_seq[..2], &[0, 2]);
+        assert_eq!(&mixed.tile_seq[2..], &[1; 20]);
+        assert_eq!(&mixed.qo_tile_indices[2..], &(0..20).collect::<Vec<_>>());
+
+        seqs[1].q_len = 255;
+        assert!(!PagePlan::with_wide_prefill(dims, &seqs, true)?.uses_wide_prefill());
+        seqs[1].q_len = 256;
+        seqs[1].kv_len = 8193;
+        seqs[1].pages = &prefill_pages;
+        let fallback = PagePlan::with_wide_prefill(dims, &seqs, true)?;
+        assert!(!fallback.uses_wide_prefill());
+        assert_eq!(fallback.tile_seq.len(), 82);
+        Ok(())
+    }
 
     #[test]
     fn checked_attention_plan_allows_shared_reads_but_never_shared_writes() -> Result<()> {

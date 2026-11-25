@@ -73,6 +73,12 @@ larger batches. The default is eager.
 `--projection exl3-multi-row` extends the MLP path to decode batches of
 two through four requests on SM80. Batches that contain prefill keep the
 existing projection path.
+With that mode and `--mixed-chunk 256`, `serve --exl3-wide-prefill`
+opts into a wider attention tile for a batch with two decode tokens and
+one 256-token prefill chunk. Every history must be at or below 8,192
+tokens; the 32K serving profile still uses normal attention outside
+that shape. The option is off by default. The
+`meshify_exl3_wide_prefill_batches_total` metric records use.
 On the 64 GiB CMP, the single-row path and `--idle-chunk 1024` kept their
 respective decode and cold prefill gains in a private trace check. Keep
 `--mixed-chunk 256` for that trial.

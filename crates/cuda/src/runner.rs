@@ -230,6 +230,8 @@ pub struct Eager {
     rows: usize,
     slots: usize,
     fp16: bool,
+    wide_exl3_prefill: bool,
+    used_wide_exl3_prefill: bool,
     layers: Vec<Layer>,
     embedding: Plane,
     norm: Plane,
@@ -269,6 +271,7 @@ impl Eager {
         awq_resident_mib: u32,
         mode: ProjectionMode,
         gpu_greedy: bool,
+        wide_exl3_prefill: bool,
     ) -> Result<Self> {
         let m = &snapshot.config;
         let fp16 = snapshot.layout == Layout::Exl3;
@@ -276,6 +279,16 @@ impl Eager {
         let multirow = matches!(mode, ProjectionMode::Exl3MultiRow);
         let exl3_mlp = multirow || matches!(mode, ProjectionMode::Exl3SingleRow);
         let exl3_attention = exl3_mlp || matches!(mode, ProjectionMode::Exl3Attention);
+        ensure!(
+            !wide_exl3_prefill
+                || (fp16
+                    && multirow
+                    && page == 256
+                    && slots >= 3
+                    && row_chunk >= 256
+                    && (m.num_attention_heads, m.num_key_value_heads) == (40, 8)),
+            "wide prefill requires EXL3 multi-row with 256-token pages and at least three slots"
+        );
         ensure!(!marlin || !fp16, "Marlin requires the AWQ snapshot");
         ensure!(
             fp16 || !exl3_attention,
@@ -408,6 +421,8 @@ impl Eager {
             rows,
             slots,
             fp16,
+            wide_exl3_prefill,
+            used_wide_exl3_prefill: false,
             embedding,
             norm,
             head,
@@ -499,6 +514,10 @@ impl Eager {
             .collect()
     }
 
+    pub fn used_wide_prefill(&self) -> bool {
+        self.used_wide_exl3_prefill
+    }
+
     pub fn score(
         &mut self,
         batch: &Batch,
@@ -515,7 +534,13 @@ impl Eager {
                 q_len: item.tokens.len(),
             })
             .collect::<Vec<_>>();
-        let plan = PagePlan::new(self.dims, &sequences)?;
+        let allow_wide = self.wide_exl3_prefill
+            && batch
+                .items
+                .iter()
+                .all(|item| item.tokens.len() == if item.prefill { 256 } else { 1 });
+        let plan = PagePlan::with_wide_prefill(self.dims, &sequences, allow_wide)?;
+        self.used_wide_exl3_prefill = plan.uses_wide_prefill();
         let rows = plan.rows;
         if let Scratch::Dense {
             gemv: Some(gemv), ..

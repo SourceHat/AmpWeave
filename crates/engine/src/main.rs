@@ -136,6 +136,9 @@ enum Command {
         awq_resident_mib: u32,
         #[arg(long)]
         gpu_greedy: bool,
+        /// Opt in to wider EXL3 prefill tiles for the validated mixed batch.
+        #[arg(long)]
+        exl3_wide_prefill: bool,
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: SocketAddr,
         #[arg(long, default_value = "MESHIFY_API_TOKEN")]
@@ -320,6 +323,7 @@ async fn main() -> Result<()> {
                     awq_resident_mib,
                     projection.mode(),
                     gpu_greedy,
+                    false,
                 )?;
                 model.warmup()?;
                 trace::run(
@@ -362,6 +366,7 @@ async fn main() -> Result<()> {
             projection,
             awq_resident_mib,
             gpu_greedy,
+            exl3_wide_prefill,
             bind,
             api_token_env,
         } => {
@@ -369,6 +374,13 @@ async fn main() -> Result<()> {
             ensure!(
                 bind.ip().is_loopback() || token.is_some(),
                 "non-loopback serving requires an API token"
+            );
+            ensure!(
+                !exl3_wide_prefill
+                    || (matches!(projection, Projection::Exl3MultiRow)
+                        && mixed_chunk == 256
+                        && max_running >= 3),
+                "--exl3-wide-prefill requires exl3-multi-row, a 256-row mixed chunk and at least three slots"
             );
             meshify_cuda::check_released(&device)?;
             let seal = SnapshotSeal::read(&snapshot_lock)?;
@@ -402,6 +414,7 @@ async fn main() -> Result<()> {
                 projection,
                 awq_resident_mib,
                 gpu_greedy,
+                exl3_wide_prefill,
                 bind,
                 token,
                 limit_mib,
@@ -417,6 +430,7 @@ async fn main() -> Result<()> {
                     projection,
                     awq_resident_mib,
                     gpu_greedy,
+                    exl3_wide_prefill,
                 );
                 anyhow::bail!("serve requires --features native");
             }
@@ -461,6 +475,7 @@ async fn serve(
     projection: Projection,
     awq_resident_mib: u32,
     gpu_greedy: bool,
+    exl3_wide_prefill: bool,
     bind: SocketAddr,
     token: Option<String>,
     limit_mib: u64,
@@ -522,6 +537,7 @@ async fn serve(
                     awq_resident_mib,
                     projection.mode(),
                     gpu_greedy,
+                    exl3_wide_prefill,
                 )?;
                 model.warmup()?;
                 m.ready.store(true, Release);

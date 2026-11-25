@@ -27,6 +27,10 @@ pub trait Forward {
             .map(|(id, logits)| (id, ScoreRow::Logits(logits)))
             .collect())
     }
+
+    fn used_wide_prefill(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "native")]
@@ -37,6 +41,10 @@ impl Forward for meshify_cuda::runner::Eager {
 
     fn score(&mut self, batch: &Batch, greedy_only: bool) -> Result<Vec<(RequestId, ScoreRow)>> {
         self.score(batch, greedy_only)
+    }
+
+    fn used_wide_prefill(&self) -> bool {
+        self.used_wide_prefill()
     }
 }
 
@@ -97,6 +105,7 @@ pub struct Metrics {
     pub delivery_wait_us: AtomicU64,
     pub cached: AtomicU64,
     pub computed: AtomicU64,
+    pub(crate) wide_prefill_batches: AtomicU64,
     pub(crate) forward: [[ForwardMetrics; 5]; 2],
 }
 
@@ -372,6 +381,9 @@ pub fn run(
         );
         let us = elapsed.as_micros() as u64;
         metrics.record_forward(&batch, us);
+        if backend.used_wide_prefill() {
+            metrics.wide_prefill_batches.fetch_add(1, Relaxed);
+        }
         for work in &batch.items {
             let state = requests.get_mut(&work.id).context("missing live request")?;
             if work.prefill {

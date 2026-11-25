@@ -446,6 +446,19 @@ waves check activation and output parity on the narrow build.
 Receipts: `exl3-wide-guarded-feature/` and
 `exl3-wide-guarded-activation/`.
 
+Both narrow-build activation pairs matched all 18 responses and
+stopping decisions at zero cached tokens on the 8K arrivals. The
+tracked `--exl3-wide-prefill` option repeated a three-wave pair:
+5.077 to 4.884 s cold 8K first-token time (3.8%), all nine responses
+and stop reasons exact, and 96 wide batches on the candidate versus
+zero on the control. Both sampled 17,606 MiB. Median wave p95 time
+per output token was 95.0 versus 93.9 ms; the 80 ms target remains open.
+During a separate cancellation check, the active prefill disconnected
+after the first wide batch. Both decoding requests finished, the
+queue and active slots drained, and retrying the 8K request returned
+the exact expected answer with zero cached tokens. Peer training was
+active. See `exl3-wide-tracked-pair/` and `exl3-wide-tracked-cancel/`.
+
 ### Combined EXL3 QKV operator
 
 A native probe reconstructed the three QKV tensors into one weight
