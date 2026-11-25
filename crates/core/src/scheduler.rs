@@ -59,6 +59,16 @@ impl Pool {
         slot
     }
 
+    fn can_reserve(&self, needed: usize) -> bool {
+        let missing = needed.saturating_sub(self.free.len());
+        self.pages
+            .iter()
+            .filter(|page| page.live == 0 && page.cached > 0)
+            .take(missing)
+            .count()
+            == missing
+    }
+
     fn retain(&mut self, page: Page, cache: bool) {
         self.get(page);
         let entry = &mut self.pages[page.index as usize];
@@ -285,17 +295,22 @@ impl Scheduler {
                 })
                 .max();
             let mut pages = hit.map_or_else(Vec::new, |(n, index)| {
-                let prefix = self.prefixes.remove(index).expect("prefix exists");
-                let pages = prefix.pages[..n].to_vec();
-                self.prefixes.push_back(prefix);
-                pages
+                self.prefixes[index].pages[..n].to_vec()
             });
             for &page in &pages {
                 self.pool.retain(page, false);
             }
             let needed =
                 (req.prompt.len() + req.max_output as usize).div_ceil(self.page_size) - pages.len();
-            while self.pool.free.len() < needed && self.evict_idle_tail(needed) {}
+            // A retry cannot create capacity while these pages still have live owners.
+            // Avoid trimming prefixes if even every idle page would be insufficient.
+            if self.pool.can_reserve(needed) {
+                if let Some((_, index)) = hit {
+                    let prefix = self.prefixes.remove(index).expect("prefix exists");
+                    self.prefixes.push_back(prefix);
+                }
+                while self.pool.free.len() < needed && self.evict_idle_tail(needed) {}
+            }
             if self.pool.free.len() < needed {
                 for page in pages {
                     self.pool.release(page, false);
@@ -600,6 +615,29 @@ mod tests {
         let turn = s.next_turn(now)?;
         assert_eq!(turn.admitted[0].cached_tokens, 64);
         assert_eq!(&turn.batch.unwrap().items[0].pages[..4], &original[..4]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_that_cannot_fit_does_not_evict_a_returning_prefix() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Scheduler::new(16, 128, 2, 128)?;
+        s.submit(request(1, 32, 1, 0, now)).unwrap();
+        let primer = s.next_turn(now)?.batch.unwrap();
+        s.completed(primer)?;
+        s.finish(1);
+
+        s.submit(request(2, 64, 1, 1, now)).unwrap();
+        let active = s.next_turn(now)?.batch.unwrap();
+        s.completed(active)?;
+        s.submit(request(3, 64, 1, 2, now)).unwrap();
+        let blocked = s.next_turn(now)?;
+        assert!(blocked.admitted.is_empty() && blocked.batch.is_none());
+        s.finish(3);
+
+        s.submit(request(4, 33, 1, 0, now)).unwrap();
+        let returning = s.next_turn(now)?;
+        assert_eq!(returning.admitted[0].cached_tokens, 32);
         Ok(())
     }
 }

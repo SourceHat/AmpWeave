@@ -260,3 +260,34 @@ each arm. On the control, batches containing both decode and prefill
 took 42% of forward time. The replay supports the next mixed-prefill
 experiment and does not qualify a throughput win. See
 `exl3-multirow-mixed-0125-{control,candidate}/`.
+
+The integrated two-through-four path also finished 23/23 at 0.125
+requests/s. Compared with the single-row mode, p95 client time per output
+token moved from 133.3 to 130.8 ms and p95 stream gap from 183 to 191 ms.
+Both arms had five full warm hits and two partial hits and failed the
+mixed latency gates. Batches with prefill and live decoders accounted for
+41-43% of total forward time. See `exl3-full-multirow-mixed-0125-*/`.
+
+## Mixed prefill and cache pressure
+
+In three short waves with two generators and an 8K arrival, reducing
+the mixed chunk from 256 to 128 rows shortened median wave p95 visible
+gaps from 170 to 123 ms. Cold 8K time to first visible token rose from
+4.10 to 5.87 s, time per output token stayed near 91 ms, and one prose
+response changed. Keep 256. See `exl3-short-mixed-chunk-*/`.
+
+Keeping 3 GiB of reconstructed MLP weights on the GPU reduced median
+cold 8K first-token time from 4.07 to 3.98 s in the same screen, with
+no material change in time per output token. Sampled peak increased
+from 17,606 to 20,678 MiB. All nine response hashes matched; the screen
+is a lead and the runner remains unchanged. See
+`exl3-short-mixed-resident-*/`.
+
+The scheduler now checks physical capacity before evicting cached pages.
+In a deliberately small 3,072-token pool, a queued request could not fit
+until another request finished. The old scheduler evicted a prefix on
+the failed attempt. The returning 513-token request now reused 512
+tokens with the same reply and stop reason. Server prefill fell from
+183 to 52 ms; the blocked request still waited about 5.36 s in both
+arms. See `exl3-cache-pressure/` for the functional test. This is a
+targeted cache result, not an open-loop throughput claim.

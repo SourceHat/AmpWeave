@@ -84,6 +84,10 @@ reclaims idle tail pages without dropping the shared prefix head.
 A deliberately small pool reproduced the old admission timeout and
 served the same requests with the fix. The two changes also passed
 held-out traces and the full-budget 32K/four-slot/tool smoke together.
+The scheduler also leaves idle prefixes in place when a waiting request
+cannot fit even with those pages reclaimed. A live EXL3 test with a
+small pool retained 512 tokens for a returning request and returned
+the same output. See the cache pressure results in `CMP_SCREEN.md`.
 
 The 14B model uses five query heads per KV head. The regular FlashInfer
 decode dispatcher at the pinned revision does not support that group
