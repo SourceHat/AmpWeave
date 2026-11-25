@@ -18,6 +18,7 @@ pub enum ProjectionMode {
     Marlin,
     Exl3Attention,
     Exl3SingleRow,
+    Exl3MultiRow,
 }
 
 enum Projection {
@@ -57,6 +58,8 @@ struct Exl3Gemv {
     rotated: Plane,
     max_blocks: i32,
     mlp_partial: Option<CudaSlice<f32>>,
+    multirow: bool,
+    decode_only: bool,
 }
 
 impl Projection {
@@ -178,6 +181,15 @@ impl Projection {
                         return gpu.exl3_mlp_dot(x, w, su, sv, out, partial, (k, n));
                     }
                 }
+                if !*attention
+                    && *bits == 4
+                    && (2..=4).contains(&m)
+                    && let Some(gemv) = gemv
+                    && gemv.decode_only
+                    && let Some(partial) = &mut gemv.mlp_partial
+                {
+                    return gpu.exl3_mlp_rows(x, w, su, sv, out, partial, (m, k, n));
+                }
                 gpu.exl3_reconstruct(w, su, sv, weights, (k, n, *bits))?;
                 (true, weights)
             }
@@ -261,7 +273,8 @@ impl Eager {
         let m = &snapshot.config;
         let fp16 = snapshot.layout == Layout::Exl3;
         let marlin = matches!(mode, ProjectionMode::Marlin);
-        let exl3_mlp = matches!(mode, ProjectionMode::Exl3SingleRow);
+        let multirow = matches!(mode, ProjectionMode::Exl3MultiRow);
+        let exl3_mlp = multirow || matches!(mode, ProjectionMode::Exl3SingleRow);
         let exl3_attention = exl3_mlp || matches!(mode, ProjectionMode::Exl3Attention);
         ensure!(!marlin || !fp16, "Marlin requires the AWQ snapshot");
         ensure!(
@@ -290,7 +303,11 @@ impl Eager {
             m.kv_width(),
         );
         let dense = h * ff.max(q).max(kv);
-        let mlp_partial = if exl3_mlp { dense / 128 } else { 0 };
+        let mlp_partial = if exl3_mlp {
+            dense / 128 * if multirow { slots } else { 1 }
+        } else {
+            0
+        };
         let linear_scratch = if marlin {
             4 * gpu.sm_count * (64 * 256 + 1) + dense / 2
         } else {
@@ -420,6 +437,8 @@ impl Eager {
                                 mlp_partial: (mlp_partial > 0)
                                     .then(|| gpu.zeros(mlp_partial))
                                     .transpose()?,
+                                multirow,
+                                decode_only: false,
                             })
                         })
                         .transpose()?,
@@ -498,6 +517,12 @@ impl Eager {
             .collect::<Vec<_>>();
         let plan = PagePlan::new(self.dims, &sequences)?;
         let rows = plan.rows;
+        if let Scratch::Dense {
+            gemv: Some(gemv), ..
+        } = &mut self.scratch
+        {
+            gemv.decode_only = gemv.multirow && batch.items.iter().all(|item| !item.prefill);
+        }
         ensure!(
             rows <= self.rows && sequences.len() <= self.slots,
             "batch exceeds eager scratch"

@@ -79,6 +79,9 @@ individual trace checks and kept both gains in the combined EXL3 trace.
 See `exl3-single-row-holdout/`, `prefill-chunk-confirm-exl3/`, and
 `exl3-stack/`. Read the local `NEXT.md` and worker receipts before
 starting another GPU load.
+Use `--projection exl3-multi-row` for the opt-in batched MLP on SM80.
+The fixed-width and mixed replay receipts are under
+`exl3-multirow-confirm-c{2,3,4}/` and `exl3-multirow-mixed-0125-*/`.
 
 The public gates remain open: qualified wins over all three incumbents on the
 64 GiB CMP and the RTX 5090, plus separate qualification of the 48 GiB CMP

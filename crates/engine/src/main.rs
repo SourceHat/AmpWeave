@@ -24,6 +24,8 @@ enum Projection {
     Exl3Attention,
     /// EXL3 single-row attention and original-basis MLP on SM80.
     Exl3SingleRow,
+    /// EXL3 single-row paths plus fused MLP for two to four decoders on SM80.
+    Exl3MultiRow,
 }
 
 #[cfg(feature = "native")]
@@ -35,6 +37,7 @@ impl Projection {
             Self::Marlin => ProjectionMode::Marlin,
             Self::Exl3Attention => ProjectionMode::Exl3Attention,
             Self::Exl3SingleRow => ProjectionMode::Exl3SingleRow,
+            Self::Exl3MultiRow => ProjectionMode::Exl3MultiRow,
         }
     }
 

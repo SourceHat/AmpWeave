@@ -1,6 +1,7 @@
 #include "abi.h"
 #include "quant/reconstruct.cuh"
 #include "quant/reconstruct_dot.cuh"
+#include "quant/reconstruct_dot_rows.cuh"
 #include <algorithm>
 
 #define CEIL_DIVIDE(x, size) (((x) + (size) - 1) / (size))
@@ -62,6 +63,44 @@ extern "C" int meshify_exl3_mlp_dot(cudaStream_t stream, const uint16_t* input, 
     auto err = cudaPeekAtLastError();
     if (err != cudaSuccess) return err;
     mlp_dot_finish<<<n / 128, 128, 0, stream>>>(partial, reinterpret_cast<half*>(out), k / 128, n);
+    return cudaPeekAtLastError();
+}
+
+template<int Rows>
+__global__ __launch_bounds__(RH_THREADS)
+void mlp_dot_rows(const half* input, const uint16_t* packed, const half* su,
+                  const half* sv, float* partial, int k, int n) {
+    reconstruct_had_dot_rows<Rows, 4, 0>(input, packed, su, sv, n / 16, k, partial);
+}
+
+__global__ void mlp_dot_rows_finish(const float* partial, half* out, int splits, int n) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    float value = 0.f;
+    for (int i = 0; i < splits; ++i)
+        value += partial[(size_t(row) * splits + i) * n + col];
+    out[size_t(row) * n + col] = __float2half_rn(value);
+}
+
+extern "C" int meshify_exl3_mlp_rows(cudaStream_t stream, const uint16_t* input,
+    const uint16_t* packed, const uint16_t* su, const uint16_t* sv, uint16_t* out,
+    float* partial, int m, int k, int n) {
+    if (!stream || !input || !packed || !su || !sv || !out || !partial ||
+        m < 2 || m > 4 || k < 128 || n < 128 || k % 128 || n % 128 || k / 128 > 65535)
+        return cudaErrorInvalidValue;
+    const dim3 grid(n / 128, k / 128);
+    auto* a = reinterpret_cast<const half*>(input);
+    auto* scales_u = reinterpret_cast<const half*>(su);
+    auto* scales_v = reinterpret_cast<const half*>(sv);
+    switch (m) {
+        case 2: mlp_dot_rows<2><<<grid, RH_THREADS, 0, stream>>>(a, packed, scales_u, scales_v, partial, k, n); break;
+        case 3: mlp_dot_rows<3><<<grid, RH_THREADS, 0, stream>>>(a, packed, scales_u, scales_v, partial, k, n); break;
+        case 4: mlp_dot_rows<4><<<grid, RH_THREADS, 0, stream>>>(a, packed, scales_u, scales_v, partial, k, n); break;
+    }
+    auto err = cudaPeekAtLastError();
+    if (err != cudaSuccess) return err;
+    mlp_dot_rows_finish<<<dim3(n / 128, m), 128, 0, stream>>>(
+        partial, reinterpret_cast<half*>(out), k / 128, n);
     return cudaPeekAtLastError();
 }
 

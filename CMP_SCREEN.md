@@ -225,3 +225,38 @@ and larger idle prefill left p95 client time per output token at about
 Those captures included prefill and code generation; they are
 diagnostics, not steady decode timing. See `exl3-stack-mixed-{control,candidate}/`
 and `exl3-multirow-profiles/`.
+
+## EXL3 concurrent decode
+
+One reconstructed MLP weight tile now serves up to four requests in a
+decode batch. The `exl3-multi-row` mode keeps the single-row paths and
+uses the batched MLP on four-bit projections only when every row is a
+decode token. Attention and batches that include prefill use their
+previous paths.
+
+| Active requests | Before, tok/s per request | Batched MLP, tok/s per request | Change, pair 1 / pair 2 |
+| --- | ---: | ---: | ---: |
+| 2 | 11.68-11.76 | 14.69-14.71 | +24.9% / +26.0% |
+| 3 | 11.58 | 14.02-14.05 | +21.1% / +21.3% |
+| 4 | 11.53-11.68 | 13.66-13.68 | +17.1% / +18.5% |
+
+Each load ran five fixed-width waves with 2K prompts and 32 output steps.
+All 1,728 fresh held-out steps matched across the three widths. Prompt
+timing varied less than 1%, and every arm sampled the same 17,606 MiB
+peak with four slots and 49,152 FP16 KV tokens. Each comparison used one
+card at 250 W. Peer workloads were active. Receipts:
+`exl3-multirow-confirm-c{2,3,4}/` and `exl3-multirow-heldout-c{2,3,4}/`.
+
+The integrated build repeated all 1,728 held-out steps and passed 32K
+retrieval, the four-slot wave, and the native tool check. See
+`exl3-multirow-main/` and `exl3-multirow-main-http/`.
+
+The first mixed replay enabled the new MLP at widths two and four.
+At 0.125 requests/s both arms finished 23/23 and fell short of the
+latency gates. Client p95 time per output token was 134 ms versus
+136 ms (limit 80 ms). Warm p95 first-visible latency was 8.21 s
+versus 9.25 s, with five full prefix hits and two partial hits in
+each arm. On the control, batches containing both decode and prefill
+took 42% of forward time. The replay supports the next mixed-prefill
+experiment and does not qualify a throughput win. See
+`exl3-multirow-mixed-0125-{control,candidate}/`.

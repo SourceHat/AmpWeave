@@ -70,6 +70,9 @@ on SM80. It runs on the four-bit attention projections for one-row batches.
 `--projection exl3-single-row` also uses the reconstructed FP16 MLP tiles
 directly for a one-row projection. Both modes fall back to eager for
 larger batches. The default is eager.
+`--projection exl3-multi-row` extends the MLP path to decode batches of
+two through four requests on SM80. Batches that contain prefill keep the
+existing projection path.
 On the 64 GiB CMP, the single-row path and `--idle-chunk 1024` kept their
 respective decode and cold prefill gains in a private trace check. Keep
 `--mixed-chunk 256` for that trial.

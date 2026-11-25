@@ -85,7 +85,9 @@ fn span<'a>(text: &'a str, start: &str, end: &str, inclusive: bool) -> Result<&'
     Ok(&tail[..stop + if inclusive { end.len() } else { 0 }])
 }
 
-fn exl3_dot_tile(source: &str) -> Result<String> {
+const EXL3_DOT_ROW_LOOP: &str = "    #pragma unroll\n    for (int rr = 0; rr < ROWS_PW; ++rr)";
+
+fn exl3_dot_transform(source: &str) -> Result<&str> {
     let tile = span(
         source,
         "void reconstruct_had_tile\n(",
@@ -98,11 +100,15 @@ fn exl3_dot_tile(source: &str) -> Result<String> {
         "        *((half4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128 + lane_id * 4)) = v;",
         false,
     )?;
-    let row_loop = "    #pragma unroll\n    for (int rr = 0; rr < ROWS_PW; ++rr)";
     ensure!(
-        transform.matches(row_loop).count() == 1,
+        transform.matches(EXL3_DOT_ROW_LOOP).count() == 1,
         "unexpected EXL3 row transform"
     );
+    Ok(transform)
+}
+
+fn exl3_dot_tile(source: &str) -> Result<String> {
+    let transform = exl3_dot_transform(source)?;
     let mut dot = String::from(
         r#"// Derived from ExLlamaV3 reconstruct.cu (MIT). Meshify dot product epilogue.
 template <int K, int cb, bool HALF = false>
@@ -118,8 +124,8 @@ __device__ __forceinline__ void reconstruct_had_dot_tile(
 "#,
     );
     dot.push_str(&transform.replacen(
-        row_loop,
-        &format!("    float dot[4] = {{}};\n{row_loop}"),
+        EXL3_DOT_ROW_LOOP,
+        &format!("    float dot[4] = {{}};\n{EXL3_DOT_ROW_LOOP}"),
         1,
     ));
     dot.push_str(
@@ -151,6 +157,71 @@ __device__ __forceinline__ void reconstruct_had_dot_tile(
                                    (uint32_t(__half_as_ushort(__high2half(bits))) << 16));
         }
         partial[(size_t) kb * row_len + nb * 128 + t] = sum;
+    }
+}
+"#,
+    );
+    Ok(dot)
+}
+
+fn exl3_dot_rows(source: &str) -> Result<String> {
+    let transform = exl3_dot_transform(source)?;
+    let mut dot = String::from(
+        r#"// Derived from ExLlamaV3 reconstruct.cu (MIT). Meshify batched dot product epilogue.
+template <int Rows, int K, int cb, bool HALF = false>
+__device__ __forceinline__ void reconstruct_had_dot_rows(
+    const half* __restrict__ input,
+    const uint16_t* __restrict__ g_packed,
+    const half* __restrict__ suh,
+    const half* __restrict__ svh,
+    int packed_blocks_n,
+    int k,
+    float* __restrict__ partial)
+{
+    constexpr int packed_n_offset = 0;
+"#,
+    );
+    dot.push_str(&transform.replacen(
+        EXL3_DOT_ROW_LOOP,
+        &format!("    float dot[Rows][4] = {{}};\n{EXL3_DOT_ROW_LOOP}"),
+        1,
+    ));
+    dot.push_str(
+        r#"        const float w[4] = {__low2float(v.x), __high2float(v.x), __low2float(v.y), __high2float(v.y)};
+        #pragma unroll
+        for (int lane_row = 0; lane_row < Rows; ++lane_row) {
+            const float a = __half2float(input[(size_t) lane_row * k + kb * 128 + R]);
+            #pragma unroll
+            for (int col = 0; col < 4; ++col)
+                dot[lane_row][col] = __fmaf_rn(a, w[col], dot[lane_row][col]);
+        }
+    }
+    // The expanded weight tile is dead. Reuse its 32-bit slots for all warp sums.
+    constexpr int WarpSums = RH_THREADS / 32 * 128;
+    static_assert(Rows * WarpSums <= 128 * 64, "dot scratch exceeds shared tile");
+    __syncthreads();
+    #pragma unroll
+    for (int lane_row = 0; lane_row < Rows; ++lane_row) {
+        #pragma unroll
+        for (int col = 0; col < 4; ++col) {
+            const uint32_t bits = __float_as_uint(dot[lane_row][col]);
+            stile[lane_row * WarpSums + warp_id * 128 + lane_id * 4 + col] =
+                __halves2half2(__ushort_as_half(uint16_t(bits)), __ushort_as_half(uint16_t(bits >> 16)));
+        }
+    }
+    __syncthreads();
+    if (t < 128) {
+        #pragma unroll
+        for (int lane_row = 0; lane_row < Rows; ++lane_row) {
+            float sum = 0.f;
+            #pragma unroll
+            for (int warp = 0; warp < RH_THREADS / 32; ++warp) {
+                const half2 bits = stile[lane_row * WarpSums + warp * 128 + t];
+                sum += __uint_as_float(uint32_t(__half_as_ushort(__low2half(bits))) |
+                       (uint32_t(__half_as_ushort(__high2half(bits))) << 16));
+            }
+            partial[((size_t) lane_row * gridDim.y + kb) * row_len + nb * 128 + t] = sum;
+        }
     }
 }
 "#,
@@ -320,6 +391,10 @@ pub fn prepare(args: &Prepare) -> Result<()> {
     write(
         "exl3/quant/reconstruct_dot.cuh",
         exl3_dot_tile(&reconstruct)?.as_bytes(),
+    )?;
+    write(
+        "exl3/quant/reconstruct_dot_rows.cuh",
+        exl3_dot_rows(&reconstruct)?.as_bytes(),
     )?;
     write("revisions.txt", revisions.as_bytes())?;
 

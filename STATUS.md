@@ -30,6 +30,9 @@ for the local verification receipts.
   held-out output and serving checks. An idle chunk of
   1,024 rows raised 8K prefill 30-32% and the combined trace kept both
   gains. The mixed-load comparison of the combined runner is open.
+  The opt-in batched MLP also raised fixed-width decode by 17-26% with
+  two to four active requests. Mixed prefill still uses the existing
+  projection path.
   The direct Tabby comparison remains open.
 - The 4B runner completed exact retrieval at its 8,192-token boundary and
   the two-request smoke. The 14B AWQ Marlin runner with device greedy
