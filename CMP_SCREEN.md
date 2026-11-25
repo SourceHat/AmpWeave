@@ -775,14 +775,21 @@ heavier pressure. Cold requests used the available idle pages
 and three warm returns reused 5,120, zero and 8,192 tokens.
 Priority only applies to the last of these. The first candidate
 load missed its 45 C startup requirement before allocating a
-GPU context. It was restarted with the same locked inputs after
-the card cooled. All runs are unscored.
+GPU context. The identical retry lowered first-token time for
+the full hit from 0.76 to 0.46 s with two overtakes. It could
+not help the partial or zero hits: warm p95 went from 8.41 to
+9.00 s and only three of 12 requests met their individual
+latency limits in either arm. Both completed 12/12, with the
+same cache counts and stop reasons. One cold 8K reply hash
+changed. Keep the scheduling change experimental.
 
 Receipts: `exl3-kv-event-card1-96s-traced/`,
 `exl3-kv-reclaim-card0-full-exclusive-traced/`,
 `exl3-kv-reclaim-card1-first96-exclusive-traced/` and
 `exl3-kv-warm-first-card1-first96-priority-traced/` and
-`exl3-kv-warm-first-card0-full-priority-traced/`.
+`exl3-kv-warm-first-card0-full-priority-traced/`. Held-out
+receipts: `exl3-kv-warm-heldout-card1-seed77143-control/` and
+`exl3-kv-warm-first-card1-seed77143-retry-traced/`. All are unscored.
 
 ### Single-request resident EXL3 dot
 
@@ -793,7 +800,33 @@ Bracketed gate/up/down kernel medians fell from
 0.445/0.364/0.365 ms to 0.125/0.122/0.128 ms. This only
 measures the three projections and does not include serving.
 The full-model bracket holds the existing cache and prefill
-routes fixed, enabling resident dot only in C1 decode. Its
-first pair matched all 132 greedy choices and moved median
-decode from 18.96 to 20.53 tok/s. The closing control is pending.
-Receipts: `exl3-dense-c1/card0-layer0-c1/`.
+routes fixed, enabling resident dot only in C1 decode. Both
+45 C controls agreed with all 132 greedy choices and stopping
+positions. Median decode was 18.96/18.91 tok/s in the controls
+and 20.53 tok/s with resident C1, an 8.3-8.6% gain against
+0.23% control drift. All arms sampled under 20,679 MiB.
+The independent layer-15 operator matched a further 6,266,880
+FP32 partial sums and 119,808 output halves. Its three
+projection medians fell from 0.358-0.359 to 0.121-0.127 ms.
+An independent-load A-B-B-A confirmation is running across
+five code and prose waves and a fresh 192-step holdout.
+Receipts: `exl3-dense-c1/` and `exl3-dense-c1-short-card0-c1/`.
+
+### Releasing packed copies of resident weights
+
+The `drop-fixed` trial reconstructs the same 18 matrices,
+synchronizes their final read, and frees the packed tensors
+and scales. The 274-batch 16K replay matched all 448 logit rows
+bit for bit and used the resident prefill route in the same
+74 batches. Sampled peak dropped from 20,678 to 19,910 MiB
+while keeping the 49,152-token KV allocation. The wall-time
+changes in this single replay are diagnostic only.
+
+The separate `drop-fill` trial charges the net bytes after packed
+copies are released. It loaded 24 resident matrices rather than
+18 at the same 20,678 MiB sampled peak. The frozen schedule still
+matched all 448 logit rows and 74 prefill activations. A live C1
+boundary bracket is running against the 18-matrix control,
+including the 2,049-token prompt that ends in a one-row prefill.
+These remain private diagnostics.
+Receipts: `exl3-dense-retire-fixed/`.
