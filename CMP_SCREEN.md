@@ -545,3 +545,85 @@ output token was 116.8 versus 116.6 ms; warm p95 first-token
 time was 7.97 versus 7.94 s. Leave the option off by default.
 Both loads are unscored peer-present diagnostics.
 See `exl3-wide-mixed-coverage-*/`.
+
+### Full C2 decode graph
+
+The graph ran the existing two-row MLP path with a separate KV page
+table for each request. At four prompt lengths, each card ran 32 decode
+steps for both requests. All 512 token choices and stopping positions
+matched dynamic eager, including both sides of the 2,048-token page
+boundary. This screen did not exercise fallback above the capture range.
+
+| Prompt tokens per request | CMP 0 eager / graph, ms per step | CMP 1 eager / graph, ms per step |
+| --- | ---: | ---: |
+| 2,047 | 66.85 / 65.88 | 67.19 / 65.72 |
+| 2,048 | 67.35 / 65.86 | 67.59 / 66.38 |
+| 2,049 | 67.55 / 66.51 | 67.96 / 66.58 |
+| 8,192 | 71.23 / 69.73 | 71.53 / 70.75 |
+
+Eager is the mean of the two bracketing medians. These step times
+include metadata staging and token readback. The median reductions
+across shapes were 1.82% and 1.91%; staged eager moved less than 0.5%
+in either direction. Capture and upload took 80-85 ms and added
+42 MiB to a sampled peak of 17,646 MiB. Neither card cleared the
+2% gate across the suite. Keep the graph in diagnostics and target
+the mixed-turn reconstruction cost next. Peer work was active
+throughout, so the runs are unscored. Receipts: `exl3-c2-full-graph/`.
+
+### EXL3 reconstruction thread count
+
+At 256 threads per 128x128 tile, the sum of the seven projection
+medians was 1.467 ms at layer 0 and 1.465 ms at layer 15. Running
+128 threads took 1.488 and 1.497 ms; 512 took 1.484 and 1.490 ms.
+Each variant matched all 660,602,880 FP16 weight values across
+the two layers. The three MLP projections all slowed down on
+both cards, so keep the existing launch width. These were
+bracketed operator timings, not serving runs; peer training was
+active. Receipts: `exl3-reconstruct-width/`.
+
+### EXL3 packed weight staging
+
+At the original 256-thread width, asynchronous copies into shared
+memory changed the summed operator medians from 1.460 to 1.420 ms
+at layer 0 and from 1.455 to 1.412 ms at layer 15. Reading one word
+per warp lane and obtaining its adjacent word with a shuffle took
+1.434 and 1.435 ms. Both variants matched every one of the
+660,602,880 reconstructed FP16 values. The faster copy path saves
+2.8-2.9% of reconstruction time, about 1% of a profiled mixed turn.
+Keep the result as a possible addition to a larger improvement.
+Neither path has been integrated. Receipts: `exl3-reconstruct-io/`.
+
+### EXL3 resident weights for batched decode
+
+Reading a resident FP16 matrix preserves the packed dot kernel's
+per-lane FMA, warp sum, and cross-split reduction. On three inputs
+per projection, it matched all 37,601,280 FP32 partial sums and
+718,848 FP16 outputs.
+
+| Real MLP projection | C2 packed / resident, ms | C4 packed / resident, ms |
+| --- | ---: | ---: |
+| Gate | 0.463 / 0.138 | 0.412 / 0.147 |
+| Up | 0.376 / 0.132 | 0.411 / 0.147 |
+| Down | 0.377 / 0.141 | 0.415 / 0.160 |
+
+C2 uses layer 0 on CMP 0; C4 uses layer 15 on CMP 1. Each number
+is a median from five bracketed operator waves that repeat one
+projection at a time. Receipts: `exl3-dense-decode/`.
+
+The full model used the resident path only for decode batches of
+two to four rows and kept the packed weights for the other shapes.
+It cached the first 18 MLP matrices in 3,060 MiB. Each load ran
+three waves with 2,048 input tokens and 32 output steps per request.
+
+| Decode width | Control medians, tok/s per request | Resident, tok/s per request | Gain over the two controls |
+| --- | ---: | ---: | ---: |
+| 2 | 15.00 / 14.85 | 16.01 | 6.8% / 7.9% |
+| 4 | 14.04 / 13.94 | 14.89 | 6.1% / 6.8% |
+
+All 576 greedy choices and stopping positions matched both controls.
+Prefill varied less than 1%. Sampled peak rose from 17,606 to
+20,678 MiB, within 22 GiB. Both arms used four slots and 49,152
+FP16 KV tokens. The cooled A-B-B-A trials use fresh held-out inputs
+as well as five short waves per load. This remains an unscored
+EXL3 diagnostic with peer training active. No serving default
+changed. Receipts: `exl3-dense-decode-bracket-c{2,4}/`.
