@@ -482,3 +482,38 @@ held-out C2 trace, decode rose from 14.87 to 16.02 tok/s per
 request, but prose first differed at step 174 (ID 26052 vs 501).
 Keep the current attention projections. See
 `exl3-decode-attn-rows-heldout-c2/`.
+
+Changing only the Q projection preserved all 384 greedy choices
+on the forced history, including the close choice at step 174.
+Changing only the output projection flipped that same choice from
+26052 to 501. The control margin was 0.00088; the alternative
+margin was 0.00658 for token 501. The Q-only route then failed the
+GPU-greedy three-wave screen: both controls agreed, but prose
+changed at step 25 in all three waves. It gained 2.7-3.0% of
+decode speed. Keep Q and output projections on the existing path.
+See `exl3-decode-attn-subset-{q,o}-c2/` and
+`exl3-decode-attn-q-greedy-screen-c2/`.
+
+### C1 graph replay of one attention block
+
+A native CUDA graph captured one width-1 attention block with
+the real packed Q/K/V/O projections, Q/K norms, RoPE, KV writes,
+and paged attention. The probe restaged token positions and page
+tables outside capture. It cleared eager outputs and restored the
+starting KV buffers before testing the graph. At 2,048, 2,049 and
+2,304 history tokens, including page remaps, all 15,360 output
+halves matched eager exactly. Capture plus upload took 4.22 ms.
+At the final shape, median device time was 0.217 ms eager versus
+0.206 ms replayed, excluding staging. This validates an operator,
+not an end-to-end decode gain. See `exl3-graph-attention/`.
+
+### Wide prefill coverage at 0.125 requests/s
+
+The opt-in path activated in 8 of 183 batches that contained
+two decode rows plus prefill (8 of 507 total prefill batches).
+At 0.125 requests/s, all 23 requests completed, with five full
+warm hits and two partial hits. Warm p95 first-token time was
+7.94 s and client p95 time per output token was 116.6 ms. The
+workload still misses the latency gates. A cooled same-card
+control is collecting receipts. Both loads are diagnostic
+while peers are active. See `exl3-wide-mixed-coverage-*/`.
