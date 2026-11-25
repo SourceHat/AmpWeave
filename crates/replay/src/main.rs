@@ -7,7 +7,13 @@ use meshify_replay::{
     report,
     run::{ClientConfig, Route, replay},
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{BufWriter, Write},
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Parser)]
 #[command(
@@ -85,6 +91,17 @@ enum Command {
         model_dir: PathBuf,
         #[arg(long)]
         manifest: PathBuf,
+    },
+    /// Export the checked input IDs from workload manifests for engine traces.
+    TraceCases {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=256))]
+        max_steps: Option<u32>,
+        #[arg(required = true)]
+        manifests: Vec<PathBuf>,
     },
     Replay {
         #[arg(long)]
@@ -171,6 +188,48 @@ async fn main() -> Result<()> {
             let manifest = Manifest::read(&manifest)?;
             manifest.verify_prompts(&ChatTokenizer::load(&model_dir)?)?;
             println!("verified {} requests", manifest.fixtures.len());
+        }
+        Command::TraceCases {
+            model_dir,
+            out,
+            max_steps,
+            manifests,
+        } => {
+            let chat = ChatTokenizer::load(&model_dir)?;
+            let mut out = BufWriter::new(File::create_new(out)?);
+            let mut stems = HashSet::new();
+            let mut count = 0;
+            for path in &manifests {
+                let stem = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .context("invalid manifest filename")?;
+                ensure!(stems.insert(stem), "duplicate manifest name: {stem}");
+                let manifest = Manifest::read(path)?;
+                ensure!(
+                    chat.tokenizer_sha256 == manifest.header.tokenizer_sha256
+                        && chat.template_sha256 == manifest.header.template_sha256,
+                    "manifest tokenizer or template differs"
+                );
+                for request in manifest.fixtures {
+                    let (_, ids) = request.prompt.checked_render(&chat)?;
+                    let steps =
+                        max_steps.map_or(request.output_cap, |cap| cap.min(request.output_cap));
+                    ensure!((1..=256).contains(&steps), "trace step cap must be 1-256");
+                    serde_json::to_writer(
+                        &mut out,
+                        &serde_json::json!({
+                            "id": format!("{stem}:{}", request.id),
+                            "input_ids": ids,
+                            "steps": steps,
+                        }),
+                    )?;
+                    writeln!(out)?;
+                    count += 1;
+                }
+            }
+            out.flush()?;
+            println!("exported {count} trace cases");
         }
         Command::Replay {
             model_dir,

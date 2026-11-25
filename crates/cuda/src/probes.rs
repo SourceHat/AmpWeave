@@ -1,5 +1,5 @@
 use crate::native::{Gpu, PageDims, PagePlan, Sequence};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
 use meshify_core::model::{Dtype, Layout, Snapshot};
 use serde::Serialize;
@@ -58,6 +58,7 @@ pub struct Accuracy {
     pub compared: usize,
     pub max_absolute_error: f32,
     pub normalized_rmse: f64,
+    pub bit_matches: usize,
 }
 
 fn compare(
@@ -65,7 +66,7 @@ fn compare(
     target: impl Iterator<Item = f32>,
     relative: f64,
 ) -> Result<Accuracy> {
-    let (mut e, mut sum, mut max, mut n) = (0_f64, 0_f64, 0_f32, 0);
+    let (mut e, mut sum, mut max, mut n, mut bit_matches) = (0_f64, 0_f64, 0_f32, 0, 0);
     for (a, b) in got.zip(target) {
         ensure!(
             a.is_finite() && b.is_finite(),
@@ -76,6 +77,7 @@ fn compare(
         sum += (b as f64).powi(2);
         max = max.max(diff);
         n += 1;
+        bit_matches += usize::from(a.to_bits() == b.to_bits());
     }
     let rmse = (e / sum).sqrt();
     ensure!(
@@ -86,23 +88,44 @@ fn compare(
         compared: n,
         max_absolute_error: max,
         normalized_rmse: rmse,
+        bit_matches,
     })
 }
 
-pub fn awq(gpu: &Gpu, pack: &Snapshot) -> Result<Accuracy> {
-    awq_rows(gpu, pack, 4)
+#[derive(Debug, Serialize)]
+pub struct AwqAccuracy {
+    #[serde(flatten)]
+    marlin_vs_eager: Accuracy,
+    marlin_vs_fp32: Accuracy,
+    eager_vs_fp32: Accuracy,
+    full_reduce_vs_fp32: Accuracy,
+    marlin_vs_full_reduce: Accuracy,
+    dequant_bits_checked: usize,
 }
 
-pub fn awq_rows(gpu: &Gpu, pack: &Snapshot, m: usize) -> Result<Accuracy> {
+pub fn awq_rows(gpu: &Gpu, pack: &Snapshot, m: usize, weight: Option<&str>) -> Result<AwqAccuracy> {
     ensure!(pack.layout == Layout::Awq, "expected AWQ");
-    let k = pack.config.hidden_size;
-    let n = pack.config.q_width();
     ensure!((1..=1028).contains(&m), "unsupported probe row count");
-    let sw = format!("{Q_PROJ}.scales");
+    let weight = weight.unwrap_or(Q_PROJ);
+    let qw = format!("{weight}.qweight");
+    let [k, packed_n] = *pack
+        .tensors
+        .get(&qw)
+        .context("AWQ projection weight not found")?
+        .shape
+        .as_slice()
+    else {
+        anyhow::bail!("AWQ projection weight must have two dimensions");
+    };
+    let n = packed_n
+        .checked_mul(8)
+        .context("projection width overflow")?;
+    let sw = format!("{weight}.scales");
     let scales = words16(pack.read_tensor(&sw)?);
-    let zeros = words32(pack.read_tensor(&format!("{Q_PROJ}.qzeros"))?);
+    let zeros = words32(pack.read_tensor(&format!("{weight}.qzeros"))?);
     let scale_dtype = pack.tensors[&sw].dtype;
-    let w = gpu.upload(&words32(pack.read_tensor(&format!("{Q_PROJ}.qweight"))?))?;
+    let packed = words32(pack.read_tensor(&qw)?);
+    let w = gpu.upload(&packed)?;
     let s = gpu.upload(&scales)?;
     let z = gpu.upload(&zeros)?;
     let a = gpu.upload(
@@ -115,6 +138,8 @@ pub fn awq_rows(gpu: &Gpu, pack: &Snapshot, m: usize) -> Result<Accuracy> {
     let mw = gpu.marlin_repack(&w, k, n)?;
     let mut got = gpu.zeros::<u16>(m * n)?;
     let mut reference = gpu.zeros::<u16>(m * n)?;
+    let mut full_reduce = gpu.zeros::<u16>(m * n)?;
+    let mut fp32 = gpu.zeros::<f32>(m * n)?;
     let mut dense = gpu.zeros(k * n)?;
     let mut locks = gpu.zeros(gpu.sm_count)?;
     let mut reduction = gpu.zeros(gpu.sm_count * 64 * 256)?;
@@ -129,16 +154,53 @@ pub fn awq_rows(gpu: &Gpu, pack: &Snapshot, m: usize) -> Result<Accuracy> {
         (m, k, n),
     )?;
     gpu.dequant_awq(&w, &z, &s, &mut dense, (k, n), scale_dtype == Dtype::F16)?;
+    let restored = gpu.download(&dense)?;
+    for (i, &bits) in restored.iter().enumerate() {
+        let col = i % n;
+        let scale_at = i / (128 * n) * n + col;
+        let shift = 4 * AWQ_UNDO[col % 8];
+        let q = ((packed[i / 8] >> shift) & 15) as i32;
+        let zero = ((zeros[scale_at / 8] >> shift) & 15) as i32;
+        let scale = if scale_dtype == Dtype::F16 {
+            f16::from_bits(scales[scale_at]).to_f32()
+        } else {
+            bf16::from_bits(scales[scale_at]).to_f32()
+        };
+        ensure!(
+            bits == bf16::from_f32((q - zero) as f32 * scale).to_bits(),
+            "eager AWQ dequantization differs at row {}, column {col}",
+            i / n
+        );
+    }
     gpu.gemm(&a, &dense, &mut reference, (m, k, n), false, false)?;
-    compare(
-        gpu.download(&got)?
-            .into_iter()
-            .map(|v| bf16::from_bits(v).to_f32()),
-        gpu.download(&reference)?
-            .into_iter()
-            .map(|v| bf16::from_bits(v).to_f32()),
-        0.02,
-    )
+    gpu.gemm(&a, &dense, &mut fp32, (m, k, n), false, false)?;
+    gpu.full_precision_reduction(true)?;
+    gpu.gemm(&a, &dense, &mut full_reduce, (m, k, n), false, false)?;
+    gpu.full_precision_reduction(false)?;
+    let got = gpu.download(&got)?;
+    let reference = gpu.download(&reference)?;
+    let full_reduce = gpu.download(&full_reduce)?;
+    let rounded = gpu
+        .download(&fp32)?
+        .into_iter()
+        .map(|v| bf16::from_f32(v).to_bits())
+        .collect::<Vec<_>>();
+    let cmp = |lhs: &[u16], rhs: &[u16]| -> Result<Accuracy> {
+        let to_float = |v| bf16::from_bits(v).to_f32();
+        compare(
+            lhs.iter().copied().map(to_float),
+            rhs.iter().copied().map(to_float),
+            0.02,
+        )
+    };
+    Ok(AwqAccuracy {
+        marlin_vs_eager: cmp(&got, &reference)?,
+        marlin_vs_fp32: cmp(&got, &rounded)?,
+        eager_vs_fp32: cmp(&reference, &rounded)?,
+        full_reduce_vs_fp32: cmp(&full_reduce, &rounded)?,
+        marlin_vs_full_reduce: cmp(&got, &full_reduce)?,
+        dequant_bits_checked: restored.len(),
+    })
 }
 
 pub fn exl3(gpu: &Gpu, pack: &Snapshot) -> Result<Accuracy> {

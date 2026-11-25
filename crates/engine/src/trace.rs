@@ -23,6 +23,7 @@ struct Case {
 struct Step {
     id: u32,
     best_logit: Option<f32>,
+    runner_up: Option<u32>,
     margin: Option<f32>,
     elapsed_ms: f64,
 }
@@ -76,17 +77,18 @@ pub fn run(
                 continue;
             };
             ensure!(row_id == id, "unexpected trace row");
-            let (winner, best, margin) = match row {
+            let (winner, best, runner_up, margin) = match row {
                 ScoreRow::Logits(logits) => {
-                    let (id, v, margin) = super::trace_top(&logits)?;
-                    (id, Some(v), Some(margin))
+                    let (id, v, second, next) = super::trace_top(&logits)?;
+                    (id, Some(v), Some(second), Some(v - next))
                 }
-                ScoreRow::Greedy(id) => (id, None, None),
+                ScoreRow::Greedy(id) => (id, None, None, None),
             };
             let selected = case.forced_ids.get(steps.len()).copied().unwrap_or(winner);
             steps.push(Step {
                 id: winner,
                 best_logit: best,
+                runner_up,
                 margin,
                 elapsed_ms,
             });

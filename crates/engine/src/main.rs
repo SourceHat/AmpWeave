@@ -17,7 +17,28 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum Projection {
     Eager,
+    /// AWQ eager diagnostic with FP32 cuBLAS reduction.
+    EagerFp32,
     Marlin,
+}
+
+#[cfg(feature = "native")]
+impl Projection {
+    fn open_gpu(
+        self,
+        device: &str,
+        layout: meshify_core::model::Layout,
+    ) -> Result<meshify_cuda::native::Gpu> {
+        let gpu = meshify_cuda::native::Gpu::open_released(device)?;
+        if matches!(self, Self::EagerFp32) {
+            ensure!(
+                layout == meshify_core::model::Layout::Awq,
+                "eager-fp32 requires the AWQ layout"
+            );
+            gpu.full_precision_reduction(true)?;
+        }
+        Ok(gpu)
+    }
 }
 
 #[derive(Subcommand)]
@@ -42,6 +63,8 @@ enum Command {
         device: String,
         #[arg(long, default_value_t = 4)]
         rows: usize,
+        #[arg(long, help = "AWQ projection tensor prefix (default: layer 0 Q)")]
+        weight: Option<String>,
     },
     Trace {
         #[arg(long)]
@@ -165,6 +188,7 @@ async fn main() -> Result<()> {
             snapshot_lock,
             device,
             rows,
+            weight,
         } => {
             meshify_cuda::check_released(&device)?;
             let seal = SnapshotSeal::read(&snapshot_lock)?;
@@ -176,8 +200,16 @@ async fn main() -> Result<()> {
                 use meshify_cuda::{native::Gpu, probes};
                 let gpu = Gpu::open_released(&device)?;
                 let projection = match snapshot.layout {
-                    Layout::Awq => probes::awq_rows(&gpu, &snapshot, rows)?,
-                    Layout::Exl3 => probes::exl3(&gpu, &snapshot)?,
+                    Layout::Awq => serde_json::to_value(probes::awq_rows(
+                        &gpu,
+                        &snapshot,
+                        rows,
+                        weight.as_deref(),
+                    )?)?,
+                    Layout::Exl3 => {
+                        ensure!(weight.is_none(), "--weight is only supported for AWQ");
+                        serde_json::to_value(probes::exl3(&gpu, &snapshot)?)?
+                    }
                 };
                 let attention = probes::attention(
                     &gpu,
@@ -190,13 +222,14 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&json!({
                         "device":device,"sm_count":gpu.sm_count,"pack":seal.repo,"revision":seal.revision,
                     "layout":snapshot.layout,"rows":if snapshot.layout == Layout::Awq { rows } else { 1 },
+                    "weight":weight,
                     "projection":projection,"attention":attention,
                     }))?
                 );
             }
             #[cfg(not(feature = "native"))]
             {
-                let _ = (snapshot, rows);
+                let _ = (snapshot, rows, weight);
                 anyhow::bail!("probe requires --features native");
             }
         }
@@ -213,7 +246,7 @@ async fn main() -> Result<()> {
             #[cfg(feature = "native")]
             {
                 use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler};
-                use meshify_cuda::{native::Gpu, runner::Eager};
+                use meshify_cuda::runner::Eager;
                 meshify_cuda::check_released(&device)?;
                 let seal = SnapshotSeal::read(&snapshot_lock)?;
                 check_pin(&seal)?;
@@ -238,7 +271,7 @@ async fn main() -> Result<()> {
                 };
                 let mut scheduler = Scheduler::new(page, pool, slots, context)?;
                 let mut model = Eager::load(
-                    Gpu::open_released(&device)?,
+                    projection.open_gpu(&device, snapshot.layout)?,
                     snapshot,
                     page,
                     pool,
@@ -339,22 +372,25 @@ async fn main() -> Result<()> {
 }
 
 #[cfg(feature = "native")]
-fn trace_top(values: &[f32]) -> Result<(u32, f32, f32)> {
+fn trace_top(values: &[f32]) -> Result<(u32, f32, u32, f32)> {
     ensure!(values.len() >= 2, "no trace logits");
     let mut largest = f32::NEG_INFINITY;
     let mut second = largest;
     let mut winner = 0;
+    let mut runner_up = 0;
     for (index, &value) in values.iter().enumerate() {
         ensure!(value.is_finite(), "non-finite trace logit");
         if value > largest {
-            winner = index;
+            runner_up = winner;
             second = largest;
+            winner = index;
             largest = value;
         } else if value > second {
+            runner_up = index;
             second = value;
         }
     }
-    Ok((winner.try_into()?, largest, largest - second))
+    Ok((winner.try_into()?, largest, runner_up.try_into()?, second))
 }
 
 #[cfg(feature = "native")]
@@ -376,7 +412,7 @@ async fn serve(
 ) -> Result<()> {
     use anyhow::Context;
     use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler, sha256};
-    use meshify_cuda::{native::Gpu, runner::Eager};
+    use meshify_cuda::runner::Eager;
     use meshify_engine::{
         http::Http,
         worker::{self, Metrics},
@@ -419,7 +455,7 @@ async fn serve(
         .name("meshify-cuda-owner".into())
         .spawn(move || {
             let result = (|| {
-                let gpu = Gpu::open_released(&device)?;
+                let gpu = projection.open_gpu(&device, verified.layout)?;
                 let mut model = Eager::load(
                     gpu,
                     verified,

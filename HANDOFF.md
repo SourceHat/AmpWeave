@@ -54,6 +54,13 @@ this machine's `.work/` tree; preserve it for the local restart.
    stage SGLang with `--cuda-glibc-shim`. `meshify-tools sweep` aborts scored runs
    if other GPUs become active; `--diagnostic-peers` produces unscored receipts.
 
+The later [CMP diagnostics](CMP_SCREEN.md#exact-awq-eager-unpacking) are
+under `.work/runs/20261125-marlin-parity/`. Vectorized eager AWQ unpacking
+passed held-out greedy parity and the 32K/four-slot HTTP smoke.
+Full-precision cuBLAS reduction and a larger Marlin decode tile did not
+resolve the first differing IDs. The rounded RoPE table did not improve
+timing reliably. Keep Marlin opt-in.
+
 The public gates remain open: qualified wins over all three incumbents on the
 64 GiB CMP and the RTX 5090, plus separate qualification of the 48 GiB CMP
 and RTX 5060 Ti. Neither RTX target has been tested.

@@ -56,6 +56,13 @@ loader rejects overlapping shard spans; the CPU tests cover page
 ownership, API behavior and SSE failures. CUDA 13.1 builds the native
 kernels for both SM80 and SM120. The RTX targets have not been tested.
 
+In a later CMP screen, vectorized AWQ unpacking preserved the eager path's
+greedy tokens and moved 2K C1 decode from about 3.25 to 18.9 tok/s. Cold 8K
+prefill moved from 1.1-1.2K to about 3K tok/s. Both matched pairs sampled
+the same VRAM peak. Full precision cuBLAS reductions and a different
+small-batch tile did not resolve Marlin's greedy differences. See the
+[CMP notes](CMP_SCREEN.md) for the measurements and discarded RoPE test.
+
 The 14B model uses five query heads per KV head. The regular FlashInfer
 decode dispatcher at the pinned revision does not support that group
 size. The runner uses its causal paged prefill operator for one-row

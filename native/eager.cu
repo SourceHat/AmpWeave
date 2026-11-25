@@ -24,6 +24,12 @@ extern "C" int meshify_blas_destroy(void* h) {
     return blas_status(cublasDestroy(static_cast<cublasHandle_t>(h)));
 }
 
+extern "C" int meshify_blas_full_reduce(void* h, int enabled) {
+    if (!h) return cudaErrorInvalidValue;
+    auto mode = enabled ? CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION : CUBLAS_DEFAULT_MATH;
+    return blas_status(cublasSetMathMode(static_cast<cublasHandle_t>(h), mode));
+}
+
 extern "C" int meshify_gemm(void* handle, const void* a, const void* w, void* o,
     int m, int k, int n, int fp16, int transpose_weight, int float_output) {
     if (!handle || !a || !w || !o || m < 1 || k < 1 || n < 1) return cudaErrorInvalidValue;
@@ -35,29 +41,64 @@ extern "C" int meshify_gemm(void* handle, const void* a, const void* w, void* o,
         float_output ? CUDA_R_32F : type, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
 
-__global__ void awq_dequant(const uint32_t* w, const uint32_t* z, const uint16_t* s,
-    nv_bfloat16* o, size_t total, int n, bool half_scale) {
-    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    size_t group = i / (128 * size_t(n));
-    size_t col = i % n;
-    size_t z_elem = group * n + col;
+template <bool HalfScale>
+__device__ float awq_scale(uint16_t value) {
+    if constexpr (HalfScale)
+        return __half2float(__ushort_as_half(value));
+    return __bfloat162float(__ushort_as_bfloat16(value));
+}
+
+template <bool HalfScale, int TileRows>
+__global__ void awq_dequant(const uint32_t* w, const uint32_t* z, const uint4* s,
+    uint4* out, int words_per_row) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= words_per_row) return;
+    const int row = blockIdx.y * TileRows;
+    const size_t group_word = size_t(row / 128) * words_per_row + col;
+    const uint32_t zero = z[group_word];
+    const uint4 scale_bits = s[group_word];
+    const uint32_t pairs[] = {scale_bits.x, scale_bits.y, scale_bits.z, scale_bits.w};
     constexpr int shift[] = {0, 16, 4, 20, 8, 24, 12, 28};
-    int off = shift[col % 8];
-    int q = (w[i / 8] >> off) & 15;
-    int zp = (z[z_elem / 8] >> off) & 15;
-    float scale = half_scale ? __half2float(reinterpret_cast<const half*>(s)[z_elem])
-                             : __bfloat162float(reinterpret_cast<const nv_bfloat16*>(s)[z_elem]);
-    o[i] = __float2bfloat16((q - zp) * scale);
+    float scales[8];
+    int zeros[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        scales[i] = awq_scale<HalfScale>(uint16_t(pairs[i / 2] >> (16 * (i % 2))));
+        zeros[i] = int((zero >> shift[i]) & 15);
+    }
+    // All rows in a tile use the same group of 128 input channels.
+    #pragma unroll
+    for (int r = 0; r < TileRows; ++r) {
+        const size_t word = size_t(row + r) * words_per_row + col;
+        const uint32_t packed = w[word];
+        uint32_t restored[4];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int lo = 2 * p, hi = lo + 1;
+            const float a = (int((packed >> shift[lo]) & 15) - zeros[lo]) * scales[lo];
+            const float b = (int((packed >> shift[hi]) & 15) - zeros[hi]) * scales[hi];
+            restored[p] = __bfloat16_as_ushort(__float2bfloat16(a)) |
+                          (uint32_t(__bfloat16_as_ushort(__float2bfloat16(b))) << 16);
+        }
+        out[word] = make_uint4(restored[0], restored[1], restored[2], restored[3]);
+    }
 }
 
 extern "C" int meshify_awq_dequant(cudaStream_t stream, const uint32_t* w, const uint32_t* z,
     const uint16_t* s, uint16_t* out, int k, int n, int fp16_scale) {
-    if (!stream || !w || !z || !s || !out || k < 128 || n < 8 || k % 128 || n % 8)
+    constexpr int tile_rows = 4;
+    constexpr int threads = 128;
+    if (!stream || !w || !z || !s || !out || k < 128 || n < 8 || k % 128 || n % 8 ||
+        k / tile_rows > 65535 || (uintptr_t(s) | uintptr_t(out)) % alignof(uint4))
         return cudaErrorInvalidValue;
-    size_t total = size_t(k) * n;
-    awq_dequant<<<(total + 255) / 256, 256, 0, stream>>>(
-        w, z, s, reinterpret_cast<nv_bfloat16*>(out), total, n, fp16_scale);
+    const int words = n / 8;
+    const dim3 grid((words + threads - 1) / threads, k / tile_rows);
+    const auto* scales = reinterpret_cast<const uint4*>(s);
+    auto* weights = reinterpret_cast<uint4*>(out);
+    if (fp16_scale)
+        awq_dequant<true, tile_rows><<<grid, threads, 0, stream>>>(w, z, scales, weights, words);
+    else
+        awq_dequant<false, tile_rows><<<grid, threads, 0, stream>>>(w, z, scales, weights, words);
     return cudaPeekAtLastError();
 }
 

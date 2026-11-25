@@ -51,10 +51,14 @@ model warmup; requests above the context limit return 400. A non-loopback
 interface requires an API token from the named environment variable.
 The default AWQ projection is the eager reference. The private
 `--projection marlin` candidate is faster but has not cleared exact token
-parity. `--gpu-greedy` transfers only token IDs for batches of greedy
-requests, and falls back to full logits when a batch needs sampling.
+parity. `--projection eager-fp32` is a diagnostic eager route that requests
+full precision for cuBLAS reductions. `--gpu-greedy` transfers only token IDs
+for batches of greedy requests and falls back to full logits when a batch
+needs sampling.
 `trace` records actual token IDs from a JSONL file of `id`, `input_ids`, and
 `steps`; `--fixed` keeps stepping after EOS for internal decode comparisons.
+Use `meshify-replay trace-cases --model-dir PATH --out PATH MANIFEST...`
+to export verified prompt IDs from replay fixtures.
 
 ```sh
 target/release/meshify-replay generate --model-dir .work/models/awq14 \

@@ -17,3 +17,48 @@ Offered schedule: 0.125 requests/s, 180 seconds, 23 arrivals. All three miss the
 | Greedy decode on Marlin (CPU vs GPU selection) | 67.11 tok/s | 71.33 tok/s | +5.4% to +7.3%, identical IDs on all traced cases in both pairs |
 
 Internal traces used the same GPU 1 and fixed 192-step 2K code/prose inputs. Peer processes were recorded; this is not a release comparison. The compact 8K and the 14B 32K retrieval checks, as well as native tool and cancellation checks, are separately recorded under the run root.
+
+## Exact AWQ eager unpacking
+
+The eager reference now unpacks eight adjacent AWQ values per thread and
+shares each scale and zero-point load across four rows. The BF16 weights
+and cuBLAS call are unchanged. On one 74-SM 64 GiB CMP at 250 W:
+
+| Workload | Scalar unpack | Vector unpack | Pair 1 / pair 2 |
+| --- | ---: | ---: | ---: |
+| 2K C1 steady decode, tok/s | 3.23-3.26 | 18.86-18.89 | 5.79x / 5.85x |
+| 8K cold computed prefill, tok/s | 1,117-1,210 | 2,963-2,967 | 2.45x / 2.66x |
+| Sampled peak VRAM | 17,764 MiB | 17,764 MiB | No change |
+
+These are medians from two matched pairs in A-B-B-A order, with three waves
+per cell. Each load has six 32-step code/prose traces and three 8K cold
+prompts. Both used the 32,768-token context, 49,152 BF16 KV tokens, and four
+slots. All 18 paired cases matched greedy tokens and stopping. A scalar
+CPU check matched 121,896,960 dequantized values across K and MLP down
+projections from the FP16-scale 4B and BF16-scale 14B packs. The full
+192-step held-out decode traces, held-out 8K/16K prefill, and six chunk
+boundary traces matched across all 496 output steps. The 14B HTTP smoke
+passed the 32K retrieval case, the four-slot wave, and a native function
+call after a streaming disconnect. Peer GPUs were active, so this is an
+internal development comparison.
+
+The measured copy bandwidth puts the approximate 2K C1 eager ceiling
+at 26 tok/s, including reads and writes of the reconstructed weights.
+At 18.9 tok/s the new path reaches roughly 73% of that estimate.
+
+## Follow-up diagnostics
+
+- In the real four-row layer 0 Q projection, default eager matched
+  12,486 of 20,480 values from the round-once FP32 reference, and Marlin
+  matched 20,470. Disallowing reduced-precision cuBLAS reduction made
+  eager match all 20,480. Small differences remained at 512 rows.
+- Full-precision eager still disagreed with Marlin at code token 164 and
+  prose token 47 on the same recorded histories. A held-out prose input
+  first differed at token 24. Switching Marlin from its eight-row tile
+  to its 16-row tile left all three first differences unchanged.
+- Caching rounded RoPE values preserved all 19 trace cases in both
+  pairs. The 8K prefill changes were about -0.6% and +1.1%, within the
+  2.2% control drift; the cache was discarded.
+
+Raw inputs, traces, build digests, device samples, and comparison JSON
+are under `.work/runs/20261125-marlin-parity/`.

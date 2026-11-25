@@ -71,6 +71,7 @@ unsafe extern "C" {
     ) -> i32;
     fn meshify_blas_create(stream: Ptr, out: *mut Ptr) -> i32;
     fn meshify_blas_destroy(blas: Ptr) -> i32;
+    fn meshify_blas_full_reduce(blas: Ptr, enabled: i32) -> i32;
     fn meshify_gemm(
         blas: Ptr,
         a: Const,
@@ -500,6 +501,13 @@ impl Gpu {
                 )
             },
             "cuBLAS GEMM",
+        )
+    }
+
+    pub fn full_precision_reduction(&self, enabled: bool) -> Result<()> {
+        status(
+            unsafe { meshify_blas_full_reduce(self.blas, enabled as i32) },
+            "cuBLAS math mode",
         )
     }
 

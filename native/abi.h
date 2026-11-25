@@ -39,6 +39,7 @@ int meshify_exl3_rotated_prefix(cudaStream_t, const uint16_t* packed,
 
 int meshify_blas_create(cudaStream_t, void**);
 int meshify_blas_destroy(void*);
+int meshify_blas_full_reduce(void*, int enabled);
 int meshify_gemm(void* blas, const void* a, const void* w, void* o, int m, int k, int n,
                  int fp16, int transpose_weight, int float_output);
 int meshify_awq_dequant(cudaStream_t, const uint32_t* w, const uint32_t* z, const uint16_t* s,
