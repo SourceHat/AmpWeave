@@ -684,3 +684,68 @@ and returned the expected answer. The same process passed
 32,704-token retrieval, the 2K/4K/8K/16K four-slot smoke and the
 native tool call, then shut down cleanly. Peak was 20,678 MiB.
 Receipts: `exl3-dense-combined-features/`.
+
+On the 0.125 requests/s mixed schedule, the stacked cache and the
+unmodified runner each completed all 23 requests. The stack reused
+weights in 507 prefill batches and returned the same cache counts
+and stopping reasons. One 16K reply at the 80-second arrival had a
+different text hash (both produced 192 tokens and passed the fixture).
+
+| Mixed metric | Control | Stack | Limit |
+| --- | ---: | ---: | ---: |
+| Cold 2K p95 first token | 3.59 s | 3.13 s | 2.50 s |
+| Cold 8K p95 first token | 9.26 s | 8.53 s | 8.00 s |
+| Cold 16K p95 first token | 12.09 s | 11.58 s | 16.00 s |
+| Warm p95 first token | 7.87 s | 7.26 s | 1.50 s |
+| Client p95 time per output token | 116.16 ms | 104.65 ms | 80 ms |
+| Client p95 visible gap | 178.11 ms | 169.06 ms | 200 ms |
+
+Five versus eight requests met their individual limits. Neither
+arm passed the workload gates. Peak rose from 17,606 to 20,678 MiB.
+This is an unscored diagnostic with peer activity. A repeat of the
+137-batch fixed schedule with the entire cache toggled matched all
+260 logit rows. A targeted 16K capture used the same fixture that
+changed in the live replay, with two decoders and 64 mixed C2
+turns. On its frozen 274-batch schedule, all 448 logit rows matched
+and median C2 mixed forward time fell from 177.50 to 171.50 ms.
+These captures verify the executed arithmetic. They do not recreate
+the original mixed schedule.
+Receipts: `exl3-dense-combined-mixed-card0-0125-*/` and
+`exl3-dense-stack-{fixed,16k}/`.
+
+### Warm KV eviction under pressure
+
+The first 96 seconds of the mixed schedule reproduced both partial
+hits on the combined stack. A cold 8K admission reclaimed 21 of 32
+pages from one 8K primer while an idle 64-page cold tail was available.
+At the 80-second cold 16K admission, removing the other primer's 32
+shared references freed zero pages. The following trim removed 24
+pages from its returning branch even though two idle cold 8K tails
+remained. The affected warm requests reused 2,816 and 2,560 tokens
+and took 3.77 and 7.42 s to first output. The two full hits took
+0.42 and 0.37 s.
+
+The tested policy changes only victim selection: use the longest
+idle tail whose pages can be freed immediately. Stop at the shared
+portion, and fall back to the existing order if no exclusive tail
+exists. The page pool, admission order and decoder are unchanged.
+The Rust scheduler passed eight local tests, including retaining
+an older prefix under pressure and reclaiming shared-only tails.
+
+On the same CMP, all four warm returns kept their full 8,192-token
+prefixes. Reclaiming a cold tail first cut the 48-second return
+from 3.77 to 0.39 s. The 88-second return fell from 7.42 to 3.73 s;
+only 0.36 s was its own prefill, with 0.06 s of admission queue.
+The remaining delay points to the preceding 16K prefill. All 12
+requests completed and passed their fixture checks. Eleven reply
+hashes matched; the same 16K response as in the regular replay
+switched hashes even though the weight cache stayed enabled.
+
+A separate scheduling trial lets a request with at least 512 cached
+tokens and at most 512 fresh tokens go first for at most two
+consecutive prefill turns. Its core tests passed, including a
+case that forces the oldest request to make progress on the
+third turn. Full-duration reclaim and the short priority diagnostic
+are running. All runs remain unscored.
+Receipts: `exl3-kv-event-card1-96s-traced/` and
+`exl3-kv-reclaim-card1-first96-exclusive-traced/`.
