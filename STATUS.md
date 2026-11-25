@@ -63,6 +63,13 @@ the same VRAM peak. Full precision cuBLAS reductions and a different
 small-batch tile did not resolve Marlin's greedy differences. See the
 [CMP notes](CMP_SCREEN.md) for the measurements and discarded RoPE test.
 
+An opt-in resident AWQ weight budget gave another 8.9-9.8% of C1 decode
+in two development pairs at 20,804 MiB sampled peak. The scheduler now
+reclaims idle tail pages without dropping the shared prefix head.
+A deliberately small pool reproduced the old admission timeout and
+served the same requests with the fix. The two changes also passed
+held-out traces and the full-budget 32K/four-slot/tool smoke together.
+
 The 14B model uses five query heads per KV head. The regular FlashInfer
 decode dispatcher at the pinned revision does not support that group
 size. The runner uses its causal paged prefill operator for one-row

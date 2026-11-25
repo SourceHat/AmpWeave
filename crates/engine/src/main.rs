@@ -79,6 +79,9 @@ enum Command {
         out: PathBuf,
         #[arg(long, value_enum, default_value = "eager")]
         projection: Projection,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=3072),
+              help = "Extra MiB for resident BF16 MLP weights on 14B AWQ eager")]
+        awq_resident_mib: u32,
         #[arg(long)]
         gpu_greedy: bool,
         #[arg(long)]
@@ -103,6 +106,9 @@ enum Command {
         mixed_chunk: usize,
         #[arg(long, value_enum, default_value = "eager")]
         projection: Projection,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=3072),
+              help = "Extra MiB for resident BF16 MLP weights on 14B AWQ eager")]
+        awq_resident_mib: u32,
         #[arg(long)]
         gpu_greedy: bool,
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -240,6 +246,7 @@ async fn main() -> Result<()> {
             cases,
             out,
             projection,
+            awq_resident_mib,
             gpu_greedy,
             fixed,
         } => {
@@ -278,6 +285,7 @@ async fn main() -> Result<()> {
                     slots,
                     512,
                     cap * 1024 * 1024,
+                    awq_resident_mib,
                     matches!(projection, Projection::Marlin),
                     gpu_greedy,
                 )?;
@@ -293,6 +301,7 @@ async fn main() -> Result<()> {
                     cases,
                     out,
                     projection,
+                    awq_resident_mib,
                     gpu_greedy,
                     fixed,
                 );
@@ -309,6 +318,7 @@ async fn main() -> Result<()> {
             idle_chunk,
             mixed_chunk,
             projection,
+            awq_resident_mib,
             gpu_greedy,
             bind,
             api_token_env,
@@ -348,6 +358,7 @@ async fn main() -> Result<()> {
                 idle_chunk,
                 mixed_chunk,
                 projection,
+                awq_resident_mib,
                 gpu_greedy,
                 bind,
                 token,
@@ -362,6 +373,7 @@ async fn main() -> Result<()> {
                     mixed_chunk,
                     limit_mib,
                     projection,
+                    awq_resident_mib,
                     gpu_greedy,
                 );
                 anyhow::bail!("serve requires --features native");
@@ -405,6 +417,7 @@ async fn serve(
     idle_chunk: usize,
     mixed_chunk: usize,
     projection: Projection,
+    awq_resident_mib: u32,
     gpu_greedy: bool,
     bind: SocketAddr,
     token: Option<String>,
@@ -464,6 +477,7 @@ async fn serve(
                     slots,
                     idle_chunk.max(mixed_chunk),
                     limit_mib * 1024 * 1024,
+                    awq_resident_mib,
                     matches!(projection, Projection::Marlin),
                     gpu_greedy,
                 )?;

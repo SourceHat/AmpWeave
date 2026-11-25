@@ -60,6 +60,11 @@ passed held-out greedy parity and the 32K/four-slot HTTP smoke.
 Full-precision cuBLAS reduction and a larger Marlin decode tile did not
 resolve the first differing IDs. The rounded RoPE table did not improve
 timing reliably. Keep Marlin opt-in.
+The opt-in `--awq-resident-mib 3072` path and idle-tail eviction fix
+passed the combined 14B smoke. See `dense-correct-*`,
+`prefix-pressure-matched/`, and `resident-http/` under the same run root.
+Nsight captures under `profiles/` identify AWQ unpacking as the largest
+remaining eager kernel cost.
 
 The public gates remain open: qualified wins over all three incumbents on the
 64 GiB CMP and the RTX 5090, plus separate qualification of the 48 GiB CMP

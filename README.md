@@ -55,6 +55,10 @@ parity. `--projection eager-fp32` is a diagnostic eager route that requests
 full precision for cuBLAS reductions. `--gpu-greedy` transfers only token IDs
 for batches of greedy requests and falls back to full logits when a batch
 needs sampling.
+On the 14B AWQ eager profile, `--awq-resident-mib 3072` can trade extra
+VRAM for decode speed by keeping some reconstructed MLP weights on the
+card. The runner checks that the requested headroom fits the same VRAM
+cap. The option defaults to zero.
 `trace` records actual token IDs from a JSONL file of `id`, `input_ids`, and
 `steps`; `--fixed` keeps stepping after EOS for internal decode comparisons.
 Use `meshify-replay trace-cases --model-dir PATH --out PATH MANIFEST...`

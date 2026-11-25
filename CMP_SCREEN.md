@@ -59,6 +59,45 @@ At 18.9 tok/s the new path reaches roughly 73% of that estimate.
 - Caching rounded RoPE values preserved all 19 trace cases in both
   pairs. The 8K prefill changes were about -0.6% and +1.1%, within the
   2.2% control drift; the cache was discarded.
+- Keeping eager prefill's KV and switching to Marlin for decode fixed the
+  code mismatch but still changed prose. The hybrid remains a diagnostic.
+
+## Resident AWQ weights
+
+The optional `--awq-resident-mib 3072` budget kept about 3,020 MiB of extra
+BF16 MLP weights resident. It uses the same dequantized values and cuBLAS
+calls as the packed eager path. The corrected comparison built both arms
+with vectorized unpacking. The first attempted comparison used scalar
+unpacking in the candidate and is excluded.
+
+| Internal trace | Packed eager | With resident weights | Change, pair 1 / pair 2 |
+| --- | ---: | ---: | ---: |
+| 2K C1 steady decode, tok/s | 19.11-19.23 | 20.94-20.98 | +8.9% / +9.8% |
+| 8K cold computed prefill, tok/s | 3,013-3,056 | 3,101-3,116 | +2.0% / +2.9% |
+| Sampled peak VRAM | 17,764 MiB | 20,804 MiB | +3,040 MiB |
+
+Both A-B-B-A pairs matched all short trace cases. The combined runner
+matched all 496 held-out and boundary steps, passed 32K retrieval and
+the four-slot wave, and returned the expected native tool call. It used
+49,152 KV tokens, four slots, and the same 22 GiB cap. The default budget
+is zero. These are private development observations with peer GPUs active.
+
+## Prefix admission under pressure
+
+On a deliberately small 16,384-token pool, an 8K primer shared a
+16-token head with a subsequent cold request. The old scheduler could
+not reclaim any idle tail with that head retained. Both requests expired
+with HTTP 429 in both control loads. Trimming only the cached tail freed
+the required space while leaving live page references intact. Both
+candidate loads served both requests; the returning request reused
+8,144 tokens and reached first visible output in 299-320 ms. The baseline
+did not complete, so there is no latency ratio.
+
+Nsight Systems put eager unpacking at 47.2% of GPU kernel time in the
+decode-heavy capture, including the initial 2K prefill. In a separate
+8K Marlin capture, projection and attention accounted for 73.2% and
+19.9%, respectively. These profiles identify where to investigate; the
+instrumented times are excluded from the paired timing tables.
 
 Raw inputs, traces, build digests, device samples, and comparison JSON
 are under `.work/runs/20261125-marlin-parity/`.

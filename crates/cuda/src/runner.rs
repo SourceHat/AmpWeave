@@ -13,6 +13,7 @@ use meshify_core::{
 type Plane = CudaSlice<u16>;
 
 enum Projection {
+    AwqDense(Plane),
     Awq {
         w: CudaSlice<u32>,
         z: CudaSlice<u32>,
@@ -41,7 +42,13 @@ enum Scratch {
 }
 
 impl Projection {
-    fn load(gpu: &Gpu, snapshot: &Snapshot, name: &str, marlin: bool) -> Result<Self> {
+    fn load(
+        gpu: &Gpu,
+        snapshot: &Snapshot,
+        name: &str,
+        marlin: bool,
+        resident: Option<&mut usize>,
+    ) -> Result<Self> {
         let read = |suffix| snapshot.read_tensor(&format!("{name}.{suffix}"));
         Ok(match snapshot.layout {
             Layout::Awq if marlin => {
@@ -56,12 +63,32 @@ impl Projection {
                 ))?;
                 Self::Marlin { w, z, s }
             }
-            Layout::Awq => Self::Awq {
-                w: gpu.upload(&words32(read("qweight")?))?,
-                z: gpu.upload(&words32(read("qzeros")?))?,
-                s: gpu.upload(&words16(read("scales")?))?,
-                fp16_scale: snapshot.tensors[&format!("{name}.scales")].dtype == Dtype::F16,
-            },
+            Layout::Awq => {
+                let w = gpu.upload(&words32(read("qweight")?))?;
+                let z = gpu.upload(&words32(read("qzeros")?))?;
+                let s = gpu.upload(&words16(read("scales")?))?;
+                let scale = &snapshot.tensors[&format!("{name}.scales")];
+                let fp16_scale = scale.dtype == Dtype::F16;
+                if let Some(remaining) = resident {
+                    let (k, n) = (scale.shape[0] * 128, scale.shape[1]);
+                    let packed_bytes = 4 * (w.len() + z.len()) + 2 * s.len();
+                    let extra = (2 * k * n)
+                        .checked_sub(packed_bytes)
+                        .context("invalid resident AWQ weight size")?;
+                    if extra <= *remaining {
+                        let mut dense = gpu.zeros(k * n)?;
+                        gpu.dequant_awq(&w, &z, &s, &mut dense, (k, n), fp16_scale)?;
+                        *remaining -= extra;
+                        return Ok(Self::AwqDense(dense));
+                    }
+                }
+                Self::Awq {
+                    w,
+                    z,
+                    s,
+                    fp16_scale,
+                }
+            }
             Layout::Exl3 => {
                 ensure!(
                     !snapshot.tensors.contains_key(&format!("{name}.mcg"))
@@ -86,6 +113,9 @@ impl Projection {
         scratch: &mut Scratch,
         (m, k, n): (usize, usize, usize),
     ) -> Result<()> {
+        if let Self::AwqDense(dense) = self {
+            return gpu.gemm(x, dense, out, (m, k, n), false, false);
+        }
         let (fp16, dense) = match (self, scratch) {
             (
                 Self::Awq {
@@ -180,12 +210,18 @@ impl Eager {
         slots: usize,
         row_chunk: usize,
         limit_bytes: u64,
+        awq_resident_mib: u32,
         marlin: bool,
         gpu_greedy: bool,
     ) -> Result<Self> {
         let m = &snapshot.config;
         let fp16 = snapshot.layout == Layout::Exl3;
         ensure!(!marlin || !fp16, "Marlin requires the AWQ snapshot");
+        ensure!(
+            awq_resident_mib <= 3072
+                && (awq_resident_mib == 0 || (!fp16 && !marlin && m.hidden_size == 5120)),
+            "resident weights require 14B AWQ eager and at most 3072 MiB of headroom"
+        );
         ensure!(
             page == if fp16 { 256 } else { 16 }
                 && pool > 0
@@ -212,9 +248,10 @@ impl Eager {
             + 2 * (rows * (h * 3 + q * 2 + kv * 2 + ff * 2) + slots * h)
             + 4 * slots * m.vocab_size;
         let kv_bytes = pool * m.kv_bytes_per_token();
+        let resident_budget = awq_resident_mib as usize * 1024 * 1024;
         let provisioned = snapshot
             .stored_bytes()
-            .checked_add((scratch + kv_bytes) as u64)
+            .checked_add((scratch + kv_bytes + resident_budget) as u64)
             .context("device memory estimate overflow")?;
         let (free, _) = gpu.memory()?;
         ensure!(
@@ -239,14 +276,18 @@ impl Eager {
         let head = if m.tie_word_embeddings {
             Head::Tied
         } else if fp16 {
-            Head::Exl3(Projection::load(&gpu, &snapshot, "lm_head", false)?)
+            Head::Exl3(Projection::load(&gpu, &snapshot, "lm_head", false, None)?)
         } else {
             Head::Dense(float("lm_head.weight")?)
         };
         let mut layers = Vec::with_capacity(m.num_hidden_layers);
+        let mut remaining = resident_budget;
         for i in 0..m.num_hidden_layers {
             let prefix = format!("model.layers.{i}");
-            let proj = |key| Projection::load(&gpu, &snapshot, &format!("{prefix}.{key}"), marlin);
+            let mut proj = |key: &str| {
+                let budget = (remaining > 0 && key.starts_with("mlp.")).then_some(&mut remaining);
+                Projection::load(&gpu, &snapshot, &format!("{prefix}.{key}"), marlin, budget)
+            };
             layers.push(Layer {
                 input_norm: float(&format!("{prefix}.input_layernorm.weight"))?,
                 post_norm: float(&format!("{prefix}.post_attention_layernorm.weight"))?,
@@ -262,6 +303,12 @@ impl Eager {
                 keys: gpu.zeros(pool * kv)?,
                 values: gpu.zeros(pool * kv)?,
             });
+        }
+        if resident_budget > 0 {
+            eprintln!(
+                "Resident AWQ projections use {} additional MiB",
+                (resident_budget - remaining) / (1024 * 1024)
+            );
         }
         let dims = PageDims {
             page_size: page,

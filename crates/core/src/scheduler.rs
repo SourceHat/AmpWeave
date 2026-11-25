@@ -93,7 +93,7 @@ pub struct Pending {
 
 struct Prefix {
     scope: [u8; 32],
-    tokens: Arc<[u32]>,
+    tokens: Vec<u32>,
     pages: Vec<Page>,
 }
 
@@ -230,15 +230,34 @@ impl Scheduler {
         }
     }
 
-    fn evict_idle(&mut self) -> bool {
-        let Some(index) = self
-            .prefixes
-            .iter()
-            .position(|item| item.pages.iter().all(|&p| self.pool.get(p).live == 0))
-        else {
+    fn evict_idle_tail(&mut self, needed: usize) -> bool {
+        let Some(index) = self.prefixes.iter().position(|item| {
+            item.pages
+                .last()
+                .is_some_and(|&p| self.pool.get(p).live == 0)
+        }) else {
             return false;
         };
-        self.remove_prefix(index);
+        let prefix = &mut self.prefixes[index];
+        // A live request may own the head while the suffix is safe to reclaim.
+        while self.pool.free.len() < needed {
+            let Some(&page) = prefix.pages.last() else {
+                break;
+            };
+            if self.pool.get(page).live != 0 {
+                break;
+            }
+            prefix.pages.pop();
+            self.pool.release(page, true);
+        }
+        if prefix.pages.is_empty() {
+            self.prefixes.remove(index);
+        } else {
+            prefix.tokens.truncate(prefix.pages.len() * self.page_size);
+            if prefix.tokens.capacity() / 2 > prefix.tokens.len() {
+                prefix.tokens.shrink_to_fit();
+            }
+        }
         true
     }
 
@@ -276,7 +295,7 @@ impl Scheduler {
             }
             let needed =
                 (req.prompt.len() + req.max_output as usize).div_ceil(self.page_size) - pages.len();
-            while self.pool.free.len() < needed && self.evict_idle() {}
+            while self.pool.free.len() < needed && self.evict_idle_tail(needed) {}
             if self.pool.free.len() < needed {
                 for page in pages {
                     self.pool.release(page, false);
@@ -401,7 +420,7 @@ impl Scheduler {
                 if n > 0 {
                     prefixes.push(Prefix {
                         scope: slot.request.scope,
-                        tokens: Arc::from(&slot.request.prompt[..n * self.page_size]),
+                        tokens: slot.request.prompt[..n * self.page_size].to_vec(),
                         pages: slot.pages[..n].to_vec(),
                     });
                 }
@@ -543,11 +562,44 @@ mod tests {
         s.finish(1);
         let turn = s.next_turn(at)?;
         assert_eq!(turn.admitted[0].id, 2);
-        assert_eq!(s.count(), (0, 1, 2));
+        assert_eq!(s.count(), (0, 1, 0));
+        assert_eq!(s.prefixes[0].pages.len(), 2);
         s.completed(turn.batch.unwrap())?;
         s.finish(2);
         s.submit(request(4, 16, 2, 0, at)).unwrap();
         assert_eq!(s.next_turn(at + QUEUE_LIMIT)?.expired, [4]);
+        Ok(())
+    }
+
+    #[test]
+    fn reclaims_an_idle_tail_while_reusing_the_prefix_head() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Scheduler::new(16, 112, 2, 112)?;
+        s.submit(request(1, 96, 1, 0, now)).unwrap();
+        let batch = s.next_turn(now)?.batch.unwrap();
+        let original = batch.items[0].pages.clone();
+        s.completed(batch)?;
+        s.finish(1);
+
+        let mut branch = request(2, 48, 1, 0, now);
+        branch.prompt = (0..16).chain(1000..1032).collect();
+        s.submit(branch).unwrap();
+        let turn = s.next_turn(now)?;
+        assert_eq!(turn.admitted[0].cached_tokens, 16);
+        let batch = turn.batch.unwrap();
+        assert_eq!(batch.items[0].pages[0], original[0]);
+        assert!(
+            batch.items[0].pages[1..]
+                .iter()
+                .all(|page| !original[..4].contains(page))
+        );
+        s.completed(batch)?;
+        s.finish(2);
+
+        s.submit(request(3, 65, 1, 0, now)).unwrap();
+        let turn = s.next_turn(now)?;
+        assert_eq!(turn.admitted[0].cached_tokens, 64);
+        assert_eq!(&turn.batch.unwrap().items[0].pages[..4], &original[..4]);
         Ok(())
     }
 }
