@@ -93,6 +93,12 @@ enum Command {
         out: PathBuf,
         #[arg(long, default_value_t = 512)]
         idle_chunk: usize,
+        #[arg(
+            long,
+            default_value_t = 1,
+            help = "Trace this many requests in lockstep (requires --fixed above one)"
+        )]
+        decode_width: usize,
         #[arg(long, value_enum, default_value = "eager")]
         projection: Projection,
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=3072),
@@ -262,6 +268,7 @@ async fn main() -> Result<()> {
             cases,
             out,
             idle_chunk,
+            decode_width,
             projection,
             awq_resident_mib,
             gpu_greedy,
@@ -288,6 +295,10 @@ async fn main() -> Result<()> {
                 } else {
                     (32768, 49152, 4, 22528u64)
                 };
+                ensure!(
+                    (1..=slots).contains(&decode_width) && (decode_width == 1 || fixed),
+                    "decode width exceeds profile slots or requires --fixed"
+                );
                 let page = if snapshot.layout == Layout::Awq {
                     16
                 } else {
@@ -308,7 +319,15 @@ async fn main() -> Result<()> {
                     gpu_greedy,
                 )?;
                 model.warmup()?;
-                trace::run(&mut model, &mut scheduler, &cases, &out, &eos, fixed)?;
+                trace::run(
+                    &mut model,
+                    &mut scheduler,
+                    &cases,
+                    &out,
+                    &eos,
+                    fixed,
+                    decode_width,
+                )?;
             }
             #[cfg(not(feature = "native"))]
             {
@@ -319,6 +338,7 @@ async fn main() -> Result<()> {
                     cases,
                     out,
                     idle_chunk,
+                    decode_width,
                     projection,
                     awq_resident_mib,
                     gpu_greedy,

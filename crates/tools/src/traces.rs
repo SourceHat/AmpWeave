@@ -21,6 +21,7 @@ struct Step {
     id: u32,
     margin: Option<f64>,
     elapsed_ms: f64,
+    batch_rows: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +33,7 @@ struct Trace {
     prefill_ms: f64,
     first_eos: Option<u64>,
     steps: Vec<Step>,
+    decode_width: Option<usize>,
 }
 
 fn read(path: &Path) -> Result<Vec<Trace>> {
@@ -49,6 +51,19 @@ fn read(path: &Path) -> Result<Vec<Trace>> {
             ensure!(
                 trace.prefill_ms > 0. && trace.steps.iter().all(|step| step.elapsed_ms > 0.),
                 "{}: invalid timing for {}",
+                path.display(),
+                trace.id
+            );
+            let width = trace.decode_width.unwrap_or(1);
+            ensure!(
+                (1..=4).contains(&width)
+                    && (width == 1
+                        || trace
+                            .steps
+                            .iter()
+                            .skip(1)
+                            .all(|step| step.batch_rows == Some(width))),
+                "{}: {} has inconsistent decode width",
                 path.display(),
                 trace.id
             );
@@ -89,6 +104,12 @@ pub fn compare(args: &Compare) -> Result<()> {
             "{}: input length differs",
             left.id
         );
+        let decode_width = left.decode_width.unwrap_or(1);
+        ensure!(
+            decode_width == right.decode_width.unwrap_or(1),
+            "{}: trace decode widths differ",
+            left.id
+        );
         for (name, a, b) in [
             ("input_sha256", &left.input_sha256, &right.input_sha256),
             (
@@ -124,6 +145,7 @@ pub fn compare(args: &Compare) -> Result<()> {
         all_match &= greedy_match;
         cases.push(json!({
             "id": left.id,
+            "decode_width": decode_width,
             "greedy_match": greedy_match,
             "first_difference": first,
             "baseline_steps": left.steps.len(),

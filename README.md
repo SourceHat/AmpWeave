@@ -73,6 +73,11 @@ respective decode and cold prefill gains in a private trace check. Keep
 `trace` records actual token IDs from a JSONL file of `id`, `input_ids`, and
 `steps`; `--fixed` keeps stepping after EOS for internal decode comparisons.
 Use `--idle-chunk` on both the trace and server to test the same prefill shape.
+For fixed-width decode, use `trace --fixed --decode-width 2` or `4`.
+Each group of that many fixture lines needs the same output step count.
+The trace fills every prompt before issuing the first decode batch and
+records the actual number of rows at every step. Use HTTP replay for
+natural arrivals and stopping.
 Use `meshify-replay trace-cases --model-dir PATH --out PATH MANIFEST...`
 to export verified prompt IDs from replay fixtures.
 
