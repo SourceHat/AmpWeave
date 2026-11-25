@@ -1,5 +1,6 @@
 #include "abi.h"
 #include "quant/reconstruct.cuh"
+#include "quant/reconstruct_dot.cuh"
 #include <algorithm>
 
 #define CEIL_DIVIDE(x, size) (((x) + (size) - 1) / (size))
@@ -35,6 +36,33 @@ extern "C" int meshify_exl3_gemv(cudaStream_t stream, const uint16_t* x, const u
     void* args[] = {&input, &packed, &output, &rows, &k, &n, &locks, &scales_u, &had, &scales_v};
     return cudaLaunchCooperativeKernel(gemv_kernel(), std::min(n / GEMV_COLUMNS, max_blocks),
                                        GEMV_THREADS, args, 0, stream);
+}
+
+__global__ __launch_bounds__(RH_THREADS)
+void mlp_dot_tile(const half* input, const uint16_t* packed, const half* su,
+                  const half* sv, float* partial, int n) {
+    reconstruct_had_dot_tile<4, 0>(input, packed, su, sv, n / 16, partial);
+}
+
+__global__ void mlp_dot_finish(const float* partial, half* out, int splits, int n) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    float value = 0.f;
+    for (int i = 0; i < splits; ++i) value += partial[size_t(i) * n + col];
+    out[col] = __float2half_rn(value);
+}
+
+extern "C" int meshify_exl3_mlp_dot(cudaStream_t stream, const uint16_t* input, const uint16_t* packed,
+    const uint16_t* su, const uint16_t* sv, uint16_t* out, float* partial, int k, int n) {
+    if (!stream || !input || !packed || !su || !sv || !out || !partial ||
+        k < 128 || n < 128 || k % 128 || n % 128 || k / 128 > 65535)
+        return cudaErrorInvalidValue;
+    mlp_dot_tile<<<dim3(n / 128, k / 128), RH_THREADS, 0, stream>>>(
+        reinterpret_cast<const half*>(input), packed, reinterpret_cast<const half*>(su),
+        reinterpret_cast<const half*>(sv), partial, n);
+    auto err = cudaPeekAtLastError();
+    if (err != cudaSuccess) return err;
+    mlp_dot_finish<<<n / 128, 128, 0, stream>>>(partial, reinterpret_cast<half*>(out), k / 128, n);
+    return cudaPeekAtLastError();
 }
 
 template<int bits, int cb>

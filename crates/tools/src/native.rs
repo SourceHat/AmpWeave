@@ -85,6 +85,79 @@ fn span<'a>(text: &'a str, start: &str, end: &str, inclusive: bool) -> Result<&'
     Ok(&tail[..stop + if inclusive { end.len() } else { 0 }])
 }
 
+fn exl3_dot_tile(source: &str) -> Result<String> {
+    let tile = span(
+        source,
+        "void reconstruct_had_tile\n(",
+        "// Batched variant: blockIdx.z selects the matrix from per-matrix",
+        false,
+    )?;
+    let transform = span(
+        tile,
+        "    constexpr int packed_size",
+        "        *((half4*) (g_unpacked + (size_t) (kb * 128 + R) * row_len + nb * 128 + lane_id * 4)) = v;",
+        false,
+    )?;
+    let row_loop = "    #pragma unroll\n    for (int rr = 0; rr < ROWS_PW; ++rr)";
+    ensure!(
+        transform.matches(row_loop).count() == 1,
+        "unexpected EXL3 row transform"
+    );
+    let mut dot = String::from(
+        r#"// Derived from ExLlamaV3 reconstruct.cu (MIT). Meshify dot product epilogue.
+template <int K, int cb, bool HALF = false>
+__device__ __forceinline__ void reconstruct_had_dot_tile(
+    const half* __restrict__ input,
+    const uint16_t* __restrict__ g_packed,
+    const half* __restrict__ suh,
+    const half* __restrict__ svh,
+    int packed_blocks_n,
+    float* __restrict__ partial)
+{
+    constexpr int packed_n_offset = 0;
+"#,
+    );
+    dot.push_str(&transform.replacen(
+        row_loop,
+        &format!("    float dot[4] = {{}};\n{row_loop}"),
+        1,
+    ));
+    dot.push_str(
+        r#"        const float a = __half2float(input[kb * 128 + R]);
+        dot[0] = __fmaf_rn(a, __low2float(v.x), dot[0]);
+        dot[1] = __fmaf_rn(a, __high2float(v.x), dot[1]);
+        dot[2] = __fmaf_rn(a, __low2float(v.y), dot[2]);
+        dot[3] = __fmaf_rn(a, __high2float(v.y), dot[3]);
+    }
+    // The tile is dead after the row transform. Reuse its 32-bit slots
+    // for float sums without converting them to FP16 or aliasing types.
+    __syncthreads();
+    #pragma unroll
+    for (int col = 0; col < 4; ++col)
+    {
+        const uint32_t bits = __float_as_uint(dot[col]);
+        stile[warp_id * 128 + lane_id * 4 + col] =
+            __halves2half2(__ushort_as_half(uint16_t(bits)), __ushort_as_half(uint16_t(bits >> 16)));
+    }
+    __syncthreads();
+    if (t < 128)
+    {
+        float sum = 0.f;
+        #pragma unroll
+        for (int warp = 0; warp < RH_THREADS / 32; ++warp)
+        {
+            const half2 bits = stile[warp * 128 + t];
+            sum += __uint_as_float(uint32_t(__half_as_ushort(__low2half(bits))) |
+                                   (uint32_t(__half_as_ushort(__high2half(bits))) << 16));
+        }
+        partial[(size_t) kb * row_len + nb * 128 + t] = sum;
+    }
+}
+"#,
+    );
+    Ok(dot)
+}
+
 pub fn prepare(args: &Prepare) -> Result<()> {
     let upstream = if args.upstream == Path::new(".work/upstream") {
         root().join(&args.upstream)
@@ -243,6 +316,10 @@ pub fn prepare(args: &Prepare) -> Result<()> {
             )?,
         )
         .as_bytes(),
+    )?;
+    write(
+        "exl3/quant/reconstruct_dot.cuh",
+        exl3_dot_tile(&reconstruct)?.as_bytes(),
     )?;
     write("revisions.txt", revisions.as_bytes())?;
 

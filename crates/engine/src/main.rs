@@ -22,6 +22,8 @@ enum Projection {
     Marlin,
     /// EXL3 single-row attention GEMV on SM80.
     Exl3Attention,
+    /// EXL3 single-row attention and original-basis MLP on SM80.
+    Exl3SingleRow,
 }
 
 #[cfg(feature = "native")]
@@ -32,6 +34,7 @@ impl Projection {
             Self::Eager | Self::EagerFp32 => ProjectionMode::Eager,
             Self::Marlin => ProjectionMode::Marlin,
             Self::Exl3Attention => ProjectionMode::Exl3Attention,
+            Self::Exl3SingleRow => ProjectionMode::Exl3SingleRow,
         }
     }
 

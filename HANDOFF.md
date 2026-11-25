@@ -74,6 +74,11 @@ checks and the same serving smoke. Decode improved in both pairs; cold
 prefill remained within drift. The fused MLP and fully fused paths failed
 greedy parity. Use `profiles/exl3-attention-kernels.csv` as the starting
 point for work on reconstruction.
+The original-basis MLP dot path and 1,024-row idle prefill passed their
+individual trace checks and kept both gains in the combined EXL3 trace.
+See `exl3-single-row-holdout/`, `prefill-chunk-confirm-exl3/`, and
+`exl3-stack/`. Read the local `NEXT.md` and worker receipts before
+starting another GPU load.
 
 The public gates remain open: qualified wins over all three incumbents on the
 64 GiB CMP and the RTX 5090, plus separate qualification of the 48 GiB CMP

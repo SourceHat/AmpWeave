@@ -25,6 +25,11 @@ for the local verification receipts.
   two internal pairs and saved 384 MiB at the sampled peak. The
   opt-in single-row attention GEMV raised C1 decode another 15-17% in
   two development pairs and matched the held-out and serving checks.
+  Using reconstructed MLP tiles directly in single-row projections
+  raised decode another 33% in two integrated pairs and passed
+  held-out output and serving checks. An idle chunk of
+  1,024 rows raised 8K prefill 30-32% and the combined trace kept both
+  gains. The mixed-load comparison of the combined runner is open.
   The direct Tabby comparison remains open.
 - The 4B runner completed exact retrieval at its 8,192-token boundary and
   the two-request smoke. The 14B AWQ Marlin runner with device greedy

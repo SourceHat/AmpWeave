@@ -17,6 +17,7 @@ pub enum ProjectionMode {
     Eager,
     Marlin,
     Exl3Attention,
+    Exl3SingleRow,
 }
 
 enum Projection {
@@ -55,6 +56,7 @@ enum Scratch {
 struct Exl3Gemv {
     rotated: Plane,
     max_blocks: i32,
+    mlp_partial: Option<CudaSlice<f32>>,
 }
 
 impl Projection {
@@ -156,21 +158,25 @@ impl Projection {
                 },
                 Scratch::Dense { weights, gemv },
             ) => {
-                if *attention
-                    && m == 1
+                if m == 1
                     && *bits == 4
                     && let Some(gemv) = gemv
                 {
-                    return gpu.exl3_gemv(
-                        x,
-                        w,
-                        su,
-                        sv,
-                        out,
-                        &mut gemv.rotated,
-                        (k, n),
-                        gemv.max_blocks,
-                    );
+                    if *attention {
+                        return gpu.exl3_gemv(
+                            x,
+                            w,
+                            su,
+                            sv,
+                            out,
+                            &mut gemv.rotated,
+                            (k, n),
+                            gemv.max_blocks,
+                        );
+                    }
+                    if let Some(partial) = &mut gemv.mlp_partial {
+                        return gpu.exl3_mlp_dot(x, w, su, sv, out, partial, (k, n));
+                    }
                 }
                 gpu.exl3_reconstruct(w, su, sv, weights, (k, n, *bits))?;
                 (true, weights)
@@ -255,7 +261,8 @@ impl Eager {
         let m = &snapshot.config;
         let fp16 = snapshot.layout == Layout::Exl3;
         let marlin = matches!(mode, ProjectionMode::Marlin);
-        let exl3_attention = matches!(mode, ProjectionMode::Exl3Attention);
+        let exl3_mlp = matches!(mode, ProjectionMode::Exl3SingleRow);
+        let exl3_attention = exl3_mlp || matches!(mode, ProjectionMode::Exl3Attention);
         ensure!(!marlin || !fp16, "Marlin requires the AWQ snapshot");
         ensure!(
             fp16 || !exl3_attention,
@@ -283,10 +290,11 @@ impl Eager {
             m.kv_width(),
         );
         let dense = h * ff.max(q).max(kv);
+        let mlp_partial = if exl3_mlp { dense / 128 } else { 0 };
         let linear_scratch = if marlin {
             4 * gpu.sm_count * (64 * 256 + 1) + dense / 2
         } else {
-            2 * (dense + if exl3_attention { h.max(q) } else { 0 })
+            2 * (dense + if exl3_attention { h.max(q) } else { 0 }) + 4 * mlp_partial
         };
         let gemv_grid = exl3_attention
             .then(|| gpu.exl3_gemv_grid_limit())
@@ -409,6 +417,9 @@ impl Eager {
                             Ok(Exl3Gemv {
                                 rotated: gpu.zeros(h.max(q))?,
                                 max_blocks,
+                                mlp_partial: (mlp_partial > 0)
+                                    .then(|| gpu.zeros(mlp_partial))
+                                    .transpose()?,
                             })
                         })
                         .transpose()?,

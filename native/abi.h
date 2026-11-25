@@ -40,6 +40,9 @@ int meshify_exl3_gemv_blocks_per_sm(int* blocks);
 int meshify_exl3_gemv(cudaStream_t, const uint16_t* x, const uint16_t* packed,
                      const uint16_t* su, const uint16_t* sv, uint16_t* out,
                      uint16_t* rotated, int k, int n, int max_blocks);
+int meshify_exl3_mlp_dot(cudaStream_t, const uint16_t* x, const uint16_t* packed,
+                        const uint16_t* su, const uint16_t* sv, uint16_t* out,
+                        float* partial, int k, int n);
 
 int meshify_blas_create(cudaStream_t, void**);
 int meshify_blas_destroy(void*);

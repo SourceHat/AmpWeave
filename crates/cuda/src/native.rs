@@ -82,6 +82,17 @@ unsafe extern "C" {
         n: i32,
         max_blocks: i32,
     ) -> i32;
+    fn meshify_exl3_mlp_dot(
+        stream: Ptr,
+        x: *const u16,
+        packed: *const u16,
+        su: *const u16,
+        sv: *const u16,
+        out: *mut u16,
+        partial: *mut f32,
+        k: i32,
+        n: i32,
+    ) -> i32;
     fn meshify_blas_create(stream: Ptr, out: *mut Ptr) -> i32;
     fn meshify_blas_destroy(blas: Ptr) -> i32;
     fn meshify_blas_full_reduce(blas: Ptr, enabled: i32) -> i32;
@@ -713,6 +724,44 @@ impl Gpu {
                 )
             },
             "EXL3 attention GEMV",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exl3_mlp_dot(
+        &self,
+        x: &CudaSlice<u16>,
+        packed: &CudaSlice<u16>,
+        su: &CudaSlice<u16>,
+        sv: &CudaSlice<u16>,
+        out: &mut CudaSlice<u16>,
+        partial: &mut CudaSlice<f32>,
+        (k, n): (usize, usize),
+    ) -> Result<()> {
+        check_exl3(k, n, 4, packed.len())?;
+        ensure!(
+            x.len() >= k
+                && su.len() == k
+                && sv.len() == n
+                && out.len() >= n
+                && partial.len() >= (k / 128) * n,
+            "EXL3 MLP dot buffer shape mismatch"
+        );
+        status(
+            unsafe {
+                meshify_exl3_mlp_dot(
+                    self.raw(),
+                    self.read(x).cast(),
+                    self.read(packed).cast(),
+                    self.read(su).cast(),
+                    self.read(sv).cast(),
+                    self.write(out).cast(),
+                    self.write(partial).cast(),
+                    k.try_into()?,
+                    n.try_into()?,
+                )
+            },
+            "EXL3 original-basis MLP dot",
         )
     }
 

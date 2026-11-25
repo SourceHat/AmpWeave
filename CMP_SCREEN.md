@@ -162,3 +162,49 @@ receipts are in `exl3-attention-integrated-pairs/` and `exl3-attention-http/`;
 see also `exl3-attention-extra-parity.json` in the same run root. The
 instrumented short trace put original-basis reconstruction at 47.7% of GPU
 kernel time.
+
+## EXL3 original-basis MLP
+
+The single-row MLP path uses reconstructed FP16 weights in the same thread
+block that produced them. Only FP32 partial sums go through device memory.
+The integrated runner changed 2K C1 decode from 13.14-13.19 to 17.51-17.59
+tok/s (+33.4% and +33.2%) over the fused attention path in five-wave
+A-B-B-A pairs. Decode control drift was 0.4%. Sampled peak stayed at
+about 17.1 GiB; cold 8K prefill changed by +1.9% and +3.3%.
+All 784 held-out steps matched, along with the response hashes and
+stopping reasons in retrieval, the four-slot wave, and native tools.
+Receipts are in `exl3-single-row-confirm/`, `exl3-single-row-holdout/`,
+and `exl3-single-row-http/`. The earlier prototype results are in
+`exl3-mlp-dot-pairs/`.
+
+## EXL3 idle prefill shape
+
+Both arms used fused attention, four slots, 49,152 FP16 KV tokens and a
+256-row mixed chunk on the same CMP. Raising only the idle chunk kept
+the results below the 22 GiB cap:
+
+| EXL3 internal trace | 512 rows | 1,024 rows | Change, pair 1 / pair 2 |
+| --- | ---: | ---: | ---: |
+| 8K cold computed prefill, tok/s | 2,211-2,251 | 2,924-2,930 | +30.2% / +32.2% |
+| 16K cold computed prefill, tok/s | 1,750-1,915 | 2,265-2,276 | +18.9% / +29.4% |
+| 2K C1 steady decode, tok/s | 12.88-13.36 | 12.99-13.06 | -2.2% / +0.8% |
+| Sampled peak VRAM | 17,542 MiB | 17,606 MiB | +64 MiB |
+
+Each pair matched all 960 generated steps, including the chunk boundary
+cases. Each load had five 8K prompts and one 16K prompt. The lower sample
+count at 16K and 8.6% incumbent drift make that estimate less precise.
+The 896-row EXL3 route and both larger AWQ sizes changed held-out greedy
+output. Keep the default chunk at 512. The 1,024-row EXL3 results are from
+`prefill-chunk-confirm-exl3/`.
+
+The combined `--projection exl3-single-row --idle-chunk 1024` path matched
+all 960 steps against both individual paths. It measured 17.43 tok/s on
+2K C1 decode and 2,921 tok/s on cold 8K prefill. Decode stayed within
+0.5% of the decode-only build and prefill within 0.1% of the prefill-only
+build. The combined build sampled 17,606 MiB. These are trace results;
+the same-card mixed replay is a separate check. See `exl3-stack/`.
+
+An AWQ packed dot prototype retained the same BF16 unpacking but changed
+the order of reduction. It reached roughly 49 tok/s on 2K C1, and changed
+held-out prose at output 62. The prototype stays out of serving. See
+`awq-packed-dot-first/A1-vs-B1.json`.

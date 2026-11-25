@@ -18,7 +18,7 @@ The server needs Linux x86-64, a compatible NVIDIA driver and CUDA 13.1 cuBLAS.
 Rust handles serving, model loading, scheduling, and setup. CMake and nvcc
 compile the CUDA kernels from pinned sources staged with Git. The native
 build and serving binary have no Python or PyTorch dependency.
-If an older staging directory lacks the EXL3 GEMV headers, stage to a fresh
+If an older staging directory lacks the EXL3 projection headers, stage to a fresh
 path with `prepare-native --out PATH` and point `MESHIFY_NATIVE_DEPS` at it
 for the build.
 
@@ -64,7 +64,12 @@ card. The runner checks that the requested headroom fits the same VRAM
 cap. The option defaults to zero.
 `--projection exl3-attention` selects the experimental EXL3 attention GEMV
 on SM80. It runs on the four-bit attention projections for one-row batches.
-Larger batches and the MLP use the eager kernels. The default is eager.
+`--projection exl3-single-row` also uses the reconstructed FP16 MLP tiles
+directly for a one-row projection. Both modes fall back to eager for
+larger batches. The default is eager.
+On the 64 GiB CMP, the single-row path and `--idle-chunk 1024` kept their
+respective decode and cold prefill gains in a private trace check. Keep
+`--mixed-chunk 256` for that trial.
 `trace` records actual token IDs from a JSONL file of `id`, `input_ids`, and
 `steps`; `--fixed` keeps stepping after EOS for internal decode comparisons.
 Use `--idle-chunk` on both the trace and server to test the same prefill shape.
