@@ -507,6 +507,29 @@ At the final shape, median device time was 0.217 ms eager versus
 0.206 ms replayed, excluding staging. This validates an operator,
 not an end-to-end decode gain. See `exl3-graph-attention/`.
 
+### Full C1 decode graph
+
+The standalone full graph captured embeddings, all decoder layers, the
+output head and GPU greedy selection. Each comparison started from a
+fresh eager prefill and fed back the same dynamic eager token IDs.
+Timing includes the checked metadata uploads and token readback.
+
+| Prompt tokens | CMP 0 graph vs eager controls | CMP 1 graph vs eager controls |
+| --- | ---: | ---: |
+| 2,047 | 2.09% less time per step | 1.88% less |
+| 2,048 | 1.30% less | 1.54% less |
+| 2,049 | 1.44% less | 0.97% less |
+| 8,192 | 1.61% less | 1.25% less |
+
+All 256 captured decode choices and stopping positions agreed with
+eager. The eight extra checks beyond the capture limit used eager and
+agreed as well. Capture plus upload took 3.4-3.9 ms; both cards sampled
+17,644 MiB, including 38 MiB of graph allocation. Staging without
+capture did not materially improve timing. The median reduction was
+1.52% and 1.39% across the tested shapes; keep this experimental and
+test a two-decoder graph separately. All results are unscored.
+Receipts: `exl3-c1-full-graph/`.
+
 ### Wide prefill coverage at 0.125 requests/s
 
 The opt-in path activated in 8 of 183 batches that contained
@@ -514,6 +537,11 @@ two decode rows plus prefill (8 of 507 total prefill batches).
 At 0.125 requests/s, all 23 requests completed, with five full
 warm hits and two partial hits. Warm p95 first-token time was
 7.94 s and client p95 time per output token was 116.6 ms. The
-workload still misses the latency gates. A cooled same-card
-control is collecting receipts. Both loads are diagnostic
-while peers are active. See `exl3-wide-mixed-coverage-*/`.
+workload still misses the latency gates. The cooled same-card
+control also completed 23/23, with all responses, stop reasons
+and cache counts matching the candidate. Both sampled 17,606 MiB
+and had the same goodput, 0.0278 requests/s. Client p95 time per
+output token was 116.8 versus 116.6 ms; warm p95 first-token
+time was 7.97 versus 7.94 s. Leave the option off by default.
+Both loads are unscored peer-present diagnostics.
+See `exl3-wide-mixed-coverage-*/`.
