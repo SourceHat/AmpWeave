@@ -1,7 +1,7 @@
 # Native dependency provenance
 
 The engine source and artifacts are private. The engine license is pending.
-The script `scripts/prepare-native.py` stages sources by Git object ID and
+The Rust command `meshify-tools prepare-native` stages sources by Git object ID and
 preserves upstream license and notice files in `.work/native-input/licenses`.
 
 | Component | Pin | Source used | License |

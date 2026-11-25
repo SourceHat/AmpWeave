@@ -6,6 +6,16 @@ See [CMP results](CMP_SCREEN.md) for the measured table and [session
 handoff](HANDOFF.md) for the restart point. The raw receipts are in
 `.work/runs/20261125-cmp0`.
 
+The repository's build and benchmark tools are now Rust. The native inputs
+staged by `meshify-tools` matched the previous pinned tree byte for byte,
+including its notices. The rebuilt server passed the Qwen3-4B projection,
+paged attention, and 8K retrieval checks on a 64 GiB CMP. The compact
+checkpoint seal matched the previous seal, and all three comparator
+dependency receipts matched. A live vLLM diagnostic matched reference
+prompt IDs, passed the code and tool requests, rejected scored replay
+with peer GPUs active, and shut down cleanly. See `.work/rust-tools-verify`
+for the local verification receipts.
+
 - Real 4B AWQ, 14B AWQ and EXL3 projection and FlashInfer attention probes
   passed on the 74-SM 64 GiB CMP at 250 W. Device calibration measured about
   1.59 TB/s of copy read plus write traffic and 172 TFLOP/s of BF16 GEMM.

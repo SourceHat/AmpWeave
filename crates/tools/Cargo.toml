@@ -1,0 +1,20 @@
+[package]
+name = "meshify-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+libc.workspace = true
+meshify-core = { path = "../core" }
+meshify-replay = { path = "../replay" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

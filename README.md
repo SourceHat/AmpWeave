@@ -8,19 +8,28 @@ verified behavior, [CMP results](CMP_SCREEN.md) for measured figures, and the
 
 ```sh
 cargo test --workspace --locked
-python3 scripts/prepare-native.py
+cargo run --release --locked -p meshify-tools -- prepare-native
 cargo build --release --workspace --features meshify-engine/native --locked
 export LD_LIBRARY_PATH="/usr/local/cuda-13.1/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 target/release/meshify-engine doctor
 ```
 
 The server needs Linux x86-64, a compatible NVIDIA driver and CUDA 13.1 cuBLAS.
-The build stages pinned source with Git and Python; the serving binary links
-the kernels and does not run Python or depend on PyTorch.
+Rust handles serving, model loading, scheduling, and setup. CMake and nvcc
+compile the CUDA kernels from pinned sources staged with Git. The native
+build and serving binary have no Python or PyTorch dependency.
 
 The working model data is under `.work/models`, with checksum seals under
-`.work/seals`. To reproduce a seal on another host, use
-`python3 scripts/seal-snapshot.py awq14 --download --dir .work/models/awq14 --out .work/seals/awq14.json`.
+`.work/seals`. To verify a public checkpoint against its pinned Hub revision
+and seal it, run:
+
+```sh
+target/release/meshify-tools seal-snapshot awq14 --download \
+  --dir .work/models/awq14 --out .work/seals/awq14.json
+```
+
+Omit `--download` for a complete local snapshot. Downloads fill missing files
+and verify their checksums before placing them in the snapshot directory.
 Use `inspect-model --model-dir ... --snapshot-lock ...` to verify the seal and
 every tensor shape before loading a model.
 
@@ -71,19 +80,23 @@ length; a different template cannot enter a locked timing comparison.
 
 The first comparator launch files are `.work/staged/vllm/launch.json`,
 `.work/staged/sglang/launch.json`, and `.work/staged/tabby/launch.json`.
-Use `scripts/incumbent.py stage --help` to
+Use `target/release/meshify-tools comparator stage --help` to
 make a new immutable launch for each independent load or tuning candidate.
-`launch --launch PATH --released-gpu UUID` verifies the artifact and installed
-package receipts, confirms the GPU is idle, and samples memory and board
-power. It does not control mining or serving. Inspect the server state and
-provide its observed allocation and SM count to `seal --evidence PATH` before
-timing. The evidence JSON holds `gpu_uuid`, `sm_count`, `context`, `slots`,
-`kv_tokens`, `kv_dtype`, `page_tokens`, and `peak_limit_mib`; read back these
-values rather than copying the requested budget. Keep the final memory and
-power receipt with the run.
+`comparator package-receipt --python VENV/bin/python` records the installed
+wheel metadata without running the interpreter. `comparator launch --launch
+PATH --released-gpu UUID` verifies the artifact and package receipts, confirms
+the GPU is idle, and samples memory and board power. The external comparator
+servers run in their own Python environments. Inspect the server state and
+provide its observed allocation and SM count to `comparator seal --evidence
+PATH` before timing. The evidence JSON holds `gpu_uuid`, `sm_count`,
+`context`, `slots`, `kv_tokens`, `kv_dtype`, `page_tokens`, and
+`peak_limit_mib`. Keep the final memory and power receipt with the run.
 
-On this host the SGLang Marlin JIT needs `stage --cuda-glibc-shim`, which
-applies a build flag only to the staged launch. `scripts/replay-sweep.py`
+On this host the SGLang Marlin JIT needs `comparator stage --cuda-glibc-shim`,
+which applies a build flag only to the staged launch. `meshify-tools sweep`
 checks for other GPU processes every five seconds and stops the replay when
-isolation changes. Its explicit `--diagnostic-peers` mode writes unscored
-smoke receipts so those runs cannot be used for a matched claim.
+isolation changes. Its `--diagnostic-peers` mode writes unscored smoke
+receipts. Use `meshify-tools verify-reference --endpoint URL --model NAME`
+with a local comparator that exposes `/tokenize` to check prompt IDs, and
+`meshify-tools compare-traces BASELINE CANDIDATE` to find the first differing
+greedy token in a pair of engine traces.

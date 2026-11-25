@@ -1,8 +1,8 @@
 # Session handoff - 2026-11-25
 
-The user wrapped up the Meshify Engine session. No benchmark or serving
-process from this project is running. The checkout is private and has no
-commits yet. The project license is still undecided. Start with
+The development results below are from the first CMP session. The checkout
+is hosted privately at `SourceHat/meshify-engine`. The project license is
+still undecided. Start with
 [status](STATUS.md), [CMP results](CMP_SCREEN.md), the [approved
 plan](APPROVED_PLAN.md), and the exact pins in
 [`configs/pins.json`](configs/pins.json).
@@ -51,7 +51,7 @@ this machine's `.work/` tree; preserve it for the local restart.
    pages. Keep the two weight tiers separate.
 3. Use the observed warm misses to guide prefix retention work, and use the
    first divergent output IDs to investigate Marlin parity. On this host
-   stage SGLang with `--cuda-glibc-shim`. The sweep script aborts scored runs
+   stage SGLang with `--cuda-glibc-shim`. `meshify-tools sweep` aborts scored runs
    if other GPUs become active; `--diagnostic-peers` produces unscored receipts.
 
 The public gates remain open: qualified wins over all three incumbents on the
