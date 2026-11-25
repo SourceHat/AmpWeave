@@ -76,6 +76,12 @@ pub struct Times {
 }
 
 #[derive(Default)]
+pub(crate) struct ForwardMetrics {
+    pub(crate) batches: AtomicU64,
+    pub(crate) us: AtomicU64,
+}
+
+#[derive(Default)]
 pub struct Metrics {
     pub ready: AtomicBool,
     pub requests: AtomicU64,
@@ -91,6 +97,18 @@ pub struct Metrics {
     pub delivery_wait_us: AtomicU64,
     pub cached: AtomicU64,
     pub computed: AtomicU64,
+    pub(crate) forward: [[ForwardMetrics; 5]; 2],
+}
+
+impl Metrics {
+    fn record_forward(&self, batch: &Batch, us: u64) {
+        let width = batch.items.iter().filter(|item| !item.prefill).count();
+        let prefill = width != batch.items.len();
+        if let Some(metric) = self.forward[usize::from(prefill)].get(width) {
+            metric.batches.fetch_add(1, Relaxed);
+            metric.us.fetch_add(us, Relaxed);
+        }
+    }
 }
 
 struct Running<'a> {
@@ -352,9 +370,10 @@ pub fn run(
             result.len() == n,
             "execution returned the wrong number of logits"
         );
+        let us = elapsed.as_micros() as u64;
+        metrics.record_forward(&batch, us);
         for work in &batch.items {
             let state = requests.get_mut(&work.id).context("missing live request")?;
-            let us = elapsed.as_micros() as u64;
             if work.prefill {
                 state.timing.prefill_ms += elapsed.as_secs_f64() * 1000.;
                 metrics.prefill_us.fetch_add(us, Relaxed);

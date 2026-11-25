@@ -52,6 +52,9 @@ The API serves chat over JSON or SSE. The rendered completion route accepts
 canonical prompt text for comparator runs. `/readyz` turns green after a real
 model warmup; requests above the context limit return 400. A non-loopback
 interface requires an API token from the named environment variable.
+`/metrics` counts forward batches and their elapsed microseconds by decode
+width and whether prefill was present. These times include driver and
+transfer overhead, and count each batch once.
 The default AWQ projection is the eager reference. The private
 `--projection marlin` candidate is faster but has not cleared exact token
 parity. `--projection eager-fp32` is a diagnostic eager route that requests

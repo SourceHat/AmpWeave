@@ -208,3 +208,20 @@ An AWQ packed dot prototype retained the same BF16 unpacking but changed
 the order of reduction. It reached roughly 49 tok/s on 2K C1, and changed
 held-out prose at output 62. The prototype stays out of serving. See
 `awq-packed-dot-first/A1-vs-B1.json`.
+
+On the same forced history, eager favored token 1986 over 10234 by
+0.00970 in logit score. The packed attention-only and MLP-only variants
+both favored 10234. Eager with full precision cuBLAS reductions during
+prefill alone also flipped the choice; changing only the decode
+reductions kept all 63 greedy IDs. This isolates a sensitivity in the
+reference prefill without qualifying either packed path. See
+`awq-token62/` and `awq-token62-phases/`.
+
+The 30-request EXL3 replay at 0.25 requests/s completed 21 requests in
+both arms and rejected nine with HTTP 429. Applying the single-row MLP
+and larger idle prefill left p95 client time per output token at about
+148 ms. Nsight profiles with two and four code requests attributed
+56.3% and 52.5% of GPU kernel time to original-basis reconstruction.
+Those captures included prefill and code generation; they are
+diagnostics, not steady decode timing. See `exl3-stack-mixed-{control,candidate}/`
+and `exl3-multirow-profiles/`.

@@ -159,6 +159,20 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
     ] {
         let _ = writeln!(&mut out, "meshify_{name} {}", number.load(Relaxed));
     }
+    for (prefill, widths) in [false, true].into_iter().zip(&m.forward) {
+        for (width, counter) in widths.iter().enumerate() {
+            if !prefill && width == 0 {
+                continue;
+            }
+            for (name, number) in [("batches", &counter.batches), ("us", &counter.us)] {
+                let _ = writeln!(
+                    &mut out,
+                    "meshify_forward_{name}_total{{prefill=\"{prefill}\",decode_width=\"{width}\"}} {}",
+                    number.load(Relaxed)
+                );
+            }
+        }
+    }
     ([("content-type", "text/plain; version=0.0.4")], out).into_response()
 }
 
