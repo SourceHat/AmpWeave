@@ -129,6 +129,9 @@ inside a top-level `blocks` array. Each point is ordered A-B-B-A at one rate,
 each block shares the rate grid, and run paths are relative to the design file.
 The report preserves the curves, passing and failing rates, and paired
 effects. Primary evidence still needs feature, fit, secondary and soak receipts.
+Both commands require `isolation.json` from a completed `meshify-tools sweep`
+case. The evidence binds the samples to `lock.json` and `requests.jsonl`.
+Older locked receipts and standalone replays can still be read with `report`.
 Each latency class includes the number of cache samples and hits, plus
 total and maximum cached prompt tokens. A mixed run cannot pass if a
 completed cold-class request lacks cache telemetry or reused 16 or more
@@ -153,10 +156,13 @@ PATH` before timing. The evidence JSON holds `gpu_uuid`, `sm_count`,
 `peak_limit_mib`. Keep the final memory and power receipt with the run.
 
 On this host the SGLang Marlin JIT needs `comparator stage --cuda-glibc-shim`,
-which applies a build flag only to the staged launch. `meshify-tools sweep`
-checks for other GPU processes every five seconds and stops the replay when
-isolation changes. Its `--diagnostic-peers` mode writes unscored smoke
-receipts. Use `meshify-tools verify-reference --endpoint URL --model NAME`
+which applies a build flag only to the staged launch. For scored sweeps,
+`meshify-tools sweep` checks for one stable compute process on the selected
+GPU and none on other cards. It samples board power and VRAM before and
+after each replay and every five seconds during it. Evidence records the
+sample count and sampled VRAM peak after the replay and final checks pass.
+`--diagnostic-peers` and native tool checks write unscored smoke receipts.
+Use `meshify-tools verify-reference --endpoint URL --model NAME`
 with a local comparator that exposes `/tokenize` to check prompt IDs, and
 `meshify-tools compare-traces BASELINE CANDIDATE` to find the first differing
 greedy token in a pair of engine traces.

@@ -109,7 +109,7 @@ pub fn evaluate(path: &Path) -> Result<Review> {
             for (i, dir) in paths.iter().enumerate() {
                 let dir = parent.join(dir).canonicalize()?;
                 ensure!(visited.insert(dir.clone()), "the same run appears twice");
-                let (run, rows) = report::load(&dir)?;
+                let (run, rows) = report::load_isolated(&dir)?;
                 let locked = run
                     .lock
                     .as_ref()

@@ -1,11 +1,13 @@
 use crate::{
     fixtures::{Class, Split, Suite},
+    receipt::{ArmLock, create_json},
     run::{Observation, RunReceipt},
 };
 use anyhow::{Context, Result, ensure};
+use meshify_core::sha256_file;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -103,6 +105,64 @@ pub fn load(dir: &Path) -> Result<(RunReceipt, Vec<Observation>)> {
         arm.validate()?;
     }
     Ok((lock, rows))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Isolation {
+    schema: u32,
+    gpu_samples: usize,
+    sampled_peak_mib: u64,
+    lock_sha256: String,
+    requests_sha256: String,
+}
+
+fn check_observations(lock: &ArmLock, samples: usize, peak: u64) -> Result<()> {
+    ensure!(samples >= 2, "missing before or after GPU sample");
+    ensure!(
+        peak <= u64::from(lock.allocation.peak_limit_mib),
+        "observed VRAM above the arm cap"
+    );
+    Ok(())
+}
+
+pub fn record_isolation(dir: &Path, lock: &ArmLock, samples: usize, peak: u64) -> Result<()> {
+    check_observations(lock, samples, peak)?;
+    create_json(
+        &dir.join("isolation.json"),
+        &Isolation {
+            schema: 1,
+            gpu_samples: samples,
+            sampled_peak_mib: peak,
+            lock_sha256: sha256_file(&dir.join("lock.json"))?,
+            requests_sha256: sha256_file(&dir.join("requests.jsonl"))?,
+        },
+    )
+}
+
+pub fn load_isolated(dir: &Path) -> Result<(RunReceipt, Vec<Observation>)> {
+    let (run, rows) = load(dir)?;
+    let lock = run
+        .lock
+        .as_ref()
+        .context("scored comparison requires an arm lock")?;
+    let evidence: Isolation =
+        serde_json::from_reader(File::open(dir.join("isolation.json")).with_context(|| {
+            format!(
+                "scored comparison requires completed sweep isolation evidence in {}",
+                dir.display()
+            )
+        })?)?;
+    ensure!(
+        evidence.schema == 1,
+        "unsupported isolation evidence schema"
+    );
+    check_observations(lock, evidence.gpu_samples, evidence.sampled_peak_mib)?;
+    ensure!(
+        evidence.lock_sha256 == sha256_file(&dir.join("lock.json"))?
+            && evidence.requests_sha256 == sha256_file(&dir.join("requests.jsonl"))?,
+        "isolation evidence does not match the run files"
+    );
+    Ok((run, rows))
 }
 
 pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
@@ -286,9 +346,9 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::{fs, io::Write};
 
-    #[test]
-    fn mixed_pass_requires_observed_cold_prompts() -> Result<()> {
+    fn mixed_fixture() -> Result<(RunReceipt, Vec<Observation>)> {
         let receipt: RunReceipt = serde_json::from_value(json!({
             "schema": 1, "started_unix_ms": 0, "manifest_sha256": "", "replay_artifact_sha256": "",
             "engine_label": "test", "model": "test", "route": "rendered", "endpoint": "",
@@ -299,7 +359,7 @@ mod tests {
                 "offer_window_ms": 4000, "offered_rps": 1.0,
             }
         }))?;
-        let mut rows = [Class::Cold2k, Class::Cold8k, Class::Cold16k, Class::Warm]
+        let rows = [Class::Cold2k, Class::Cold8k, Class::Cold16k, Class::Warm]
             .into_iter()
             .enumerate()
             .map(|(i, class)| {
@@ -312,6 +372,12 @@ mod tests {
                 }))
             })
             .collect::<serde_json::Result<Vec<_>>>()?;
+        Ok((receipt, rows))
+    }
+
+    #[test]
+    fn mixed_pass_requires_observed_cold_prompts() -> Result<()> {
+        let (receipt, mut rows) = mixed_fixture()?;
         let control = summarize(&receipt, &rows);
         assert!(control.mixed_slo_pass);
         assert_eq!(control.goodput_rps, Some(1.0));
@@ -332,6 +398,124 @@ mod tests {
         let unknown = summarize(&receipt, &rows);
         assert!(!unknown.mixed_slo_pass);
         assert_eq!(unknown.classes[&Class::Cold8k].cache_samples, 0);
+        Ok(())
+    }
+
+    fn locked_run(dir: &Path, rate: usize) -> Result<ArmLock> {
+        let (mut receipt, rows) = mixed_fixture()?;
+        let lock: ArmLock = serde_json::from_value(json!({
+            "schema": 1, "lane": "awq", "engine": "meshify", "version": "test",
+            "source_revision": "a".repeat(40), "artifact_sha256": "a".repeat(64),
+            "dependencies_sha256": "b".repeat(64), "launch_config_sha256": "c".repeat(64),
+            "allocation_evidence_sha256": "d".repeat(64), "launch_argv": ["meshify-engine"],
+            "pack": {
+                "repo": "Qwen/Qwen3-14B-AWQ", "revision": "31c69efc29464b6bb0aee1398b5a7b50a99340c3",
+                "files_sha256": "e".repeat(64),
+            },
+            "device": {"uuid": "GPU-test", "name": "CMP", "driver": "test", "sm_count": 74,
+                       "memory_mib": 65536, "power_limit_w": 180.0},
+            "allocation": {"context": 32768, "slots": 4, "kv_tokens": 49152,
+                           "kv_dtype": "bf16", "page_tokens": 16, "peak_limit_mib": 22528},
+        }))?;
+        receipt.manifest_sha256 = rate.to_string();
+        receipt.header.offered_rps = Some(rate as f64);
+        receipt.header.offer_window_ms = 4000 / rate as u64;
+        receipt.lock = Some(lock.clone());
+        fs::create_dir(dir)?;
+        create_json(&dir.join("lock.json"), &receipt)?;
+        let mut requests = File::create_new(dir.join("requests.jsonl"))?;
+        for row in rows {
+            serde_json::to_writer(&mut requests, &row)?;
+            writeln!(requests)?;
+        }
+        Ok(lock)
+    }
+
+    #[test]
+    fn scoring_requires_completed_isolation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let design = temp.path().join("design.json");
+        let paths: Vec<_> = (0..8).map(|i| temp.path().join(i.to_string())).collect();
+        create_json(
+            &design,
+            &json!({"blocks": [{"session": "test", "points": paths.chunks(4).collect::<Vec<_>>()}]}),
+        )?;
+        let arms = paths
+            .iter()
+            .enumerate()
+            .map(|(i, dir)| locked_run(dir, 1 + i / 4))
+            .collect::<Result<Vec<_>>>()?;
+        let (run, rows) = load(&paths[0])?;
+        assert!(summarize(&run, &rows).mixed_slo_pass);
+        assert!(
+            matched(&paths[..4])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("isolation evidence")
+        );
+        assert!(
+            crate::boundary::evaluate(&design)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("isolation evidence")
+        );
+
+        for (dir, arm) in paths.iter().zip(&arms) {
+            record_isolation(dir, arm, 2, u64::from(arm.allocation.peak_limit_mib))?;
+        }
+        assert_eq!(matched(&paths[..4])?.median_gain_pct, 0.);
+        crate::boundary::evaluate(&design)?;
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_evidence_rejects_invalid_samples_and_edited_receipts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("run");
+        let arm = locked_run(&dir, 1)?;
+        let evidence_path = dir.join("isolation.json");
+        let peak = u64::from(arm.allocation.peak_limit_mib);
+        assert!(record_isolation(&dir, &arm, 1, peak).is_err());
+        assert!(record_isolation(&dir, &arm, 2, peak + 1).is_err());
+        assert!(!evidence_path.exists());
+
+        record_isolation(&dir, &arm, 2, peak)?;
+        load_isolated(&dir)?;
+        for name in ["lock.json", "requests.jsonl"] {
+            let path = dir.join(name);
+            let original = fs::read(&path)?;
+            let mut changed = original.clone();
+            changed.insert(changed.len() - 1, b' ');
+            fs::write(&path, changed)?;
+            load(&dir)?;
+            assert!(
+                load_isolated(&dir)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not match")
+            );
+            fs::write(&path, original)?;
+        }
+        let mut evidence: Isolation = serde_json::from_reader(File::open(&evidence_path)?)?;
+        evidence.gpu_samples = 1;
+        fs::write(&evidence_path, serde_json::to_vec(&evidence)?)?;
+        assert!(
+            load_isolated(&dir)
+                .unwrap_err()
+                .to_string()
+                .contains("GPU sample")
+        );
+        evidence.gpu_samples = 2;
+        evidence.sampled_peak_mib = peak + 1;
+        fs::write(&evidence_path, serde_json::to_vec(&evidence)?)?;
+        assert!(
+            load_isolated(&dir)
+                .unwrap_err()
+                .to_string()
+                .contains("above the arm cap")
+        );
         Ok(())
     }
 }
@@ -368,7 +552,7 @@ pub fn matched(paths: &[PathBuf]) -> Result<MatchedComparison> {
                 run_ids.insert(path.canonicalize()?),
                 "duplicate run directory"
             );
-            let (run, rows) = load(path)?;
+            let (run, rows) = load_isolated(path)?;
             let arm = run
                 .lock
                 .as_ref()

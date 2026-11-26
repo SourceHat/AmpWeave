@@ -107,14 +107,16 @@ pub async fn sweep(args: &Sweep) -> Result<()> {
         cases.push((path, stem, suite));
     }
     // Check once before creating the receipt directory, then preserve process identity.
-    let (_, pids) = gpu::observe(&lock.device, None, args.diagnostic_peers)?;
+    let (_, pids) = gpu::observe(&lock, None, args.diagnostic_peers)?;
     fs::DirBuilder::new().mode(0o700).create(&args.out)?;
     if args.diagnostic_peers {
         create_json(&args.out.join("diagnostic-allocation.json"), &lock)?;
     }
     for (path, stem, suite) in cases {
         let out = args.out.join(stem);
-        let (before, _) = gpu::observe(&lock.device, Some(&pids), args.diagnostic_peers)?;
+        let (before, _) = gpu::observe(&lock, Some(&pids), args.diagnostic_peers)?;
+        let mut peak = before.used_mib;
+        let mut samples = 1;
         create_json(&args.out.join(format!("{stem}.before.json")), &before)?;
         metrics(
             &client,
@@ -165,14 +167,22 @@ pub async fn sweep(args: &Sweep) -> Result<()> {
                 break;
             }
             if last_observed.elapsed() >= Duration::from_secs(5) {
-                if let Err(error) = gpu::observe(&lock.device, Some(&pids), args.diagnostic_peers) {
-                    child.stop().await?;
-                    return Err(error).context("sweep lost GPU isolation");
+                match gpu::observe(&lock, Some(&pids), args.diagnostic_peers) {
+                    Ok((sample, _)) => {
+                        samples += 1;
+                        peak = peak.max(sample.used_mib);
+                    }
+                    Err(error) => {
+                        child.stop().await?;
+                        return Err(error).context("sweep lost GPU isolation");
+                    }
                 }
                 last_observed = tokio::time::Instant::now();
             }
         }
-        let (after, _) = gpu::observe(&lock.device, Some(&pids), args.diagnostic_peers)?;
+        let (after, _) = gpu::observe(&lock, Some(&pids), args.diagnostic_peers)?;
+        samples += 1;
+        peak = peak.max(after.used_mib);
         create_json(&args.out.join(format!("{stem}.after.json")), &after)?;
         metrics(
             &client,
@@ -183,6 +193,14 @@ pub async fn sweep(args: &Sweep) -> Result<()> {
         let (receipt, rows) = report::load(&out)?;
         let report = report::summarize(&receipt, &rows);
         create_json(&out.join("report.json"), &report)?;
+        if suite != Suite::Tool && !args.diagnostic_peers {
+            let completed_lock = receipt
+                .lock
+                .as_ref()
+                .context("scored sweep lost its arm lock")?;
+            ensure!(&lock == completed_lock, "arm lock changed during sweep");
+            report::record_isolation(&out, completed_lock, samples, peak)?;
+        }
         let outcome = if suite == Suite::Mixed {
             format!("mixed SLO={}", report.mixed_slo_pass)
         } else {

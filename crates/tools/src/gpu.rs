@@ -1,6 +1,6 @@
 use crate::command_output;
 use anyhow::{Context, Result, bail, ensure};
-use meshify_replay::receipt::Device;
+use meshify_replay::receipt::ArmLock;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -76,22 +76,25 @@ pub struct Observation {
     at_unix: f64,
     gpu: Vec<String>,
     apps: Vec<Vec<String>>,
+    pub used_mib: u64,
 }
 
 pub fn observe(
-    expected: &Device,
+    lock: &ArmLock,
     previous: Option<&BTreeSet<u32>>,
     diagnostic: bool,
 ) -> Result<(Observation, BTreeSet<u32>)> {
+    let expected = &lock.device;
     let apps = applications()?;
     let pids = apps
         .iter()
         .filter(|row| row[0] == expected.uuid)
         .map(|row| row[1].parse())
         .collect::<Result<BTreeSet<u32>, _>>()?;
+    ensure!(!pids.is_empty(), "benchmark GPU process is absent");
     ensure!(
-        !pids.is_empty() && (diagnostic || apps.iter().all(|row| row[0] == expected.uuid)),
-        "benchmark server is absent or another GPU is active"
+        diagnostic || (pids.len() == 1 && apps.iter().all(|row| row[0] == expected.uuid)),
+        "another GPU compute process is active"
     );
     ensure!(
         previous.is_none_or(|old| old == &pids),
@@ -109,11 +112,20 @@ pub fn observe(
             == expected.power_limit_w,
         "GPU board power limit changed"
     );
+    let used_mib = row
+        .get(2)
+        .context("GPU memory usage missing")?
+        .parse::<u64>()?;
+    ensure!(
+        used_mib <= u64::from(lock.allocation.peak_limit_mib),
+        "GPU sampled above the arm VRAM cap"
+    );
     Ok((
         Observation {
             at_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64(),
             gpu: row,
             apps,
+            used_mib,
         },
         pids,
     ))
