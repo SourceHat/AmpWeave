@@ -6,9 +6,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
+    mem::size_of,
     path::{Component, Path, PathBuf},
     thread,
 };
+use zerocopy::{FromBytes, IntoBytes};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,6 +133,26 @@ pub struct Tensor {
     pub shape: Vec<usize>,
     offset: u64,
     bytes: u64,
+}
+
+impl Tensor {
+    fn reader(&self, dir: &Path) -> Result<File> {
+        let mut file = File::open(local_file(dir, &self.shard)?)?;
+        file.seek(SeekFrom::Start(self.offset))?;
+        Ok(file)
+    }
+
+    fn read_words<T: Default + Clone + FromBytes + IntoBytes>(&self, dir: &Path) -> Result<Vec<T>> {
+        let width = size_of::<T>() as u64;
+        ensure!(
+            self.dtype.bytes() == width,
+            "tensor word width does not match dtype"
+        );
+        let mut file = self.reader(dir)?;
+        let mut words = vec![T::default(); (self.bytes / width).try_into()?];
+        file.read_exact(words.as_mut_slice().as_mut_bytes())?;
+        Ok(words)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -396,16 +418,34 @@ impl Snapshot {
         Ok(())
     }
 
-    pub fn read_tensor(&self, name: &str) -> Result<Vec<u8>> {
-        let t = self
-            .tensors
+    fn tensor(&self, name: &str) -> Result<&Tensor> {
+        self.tensors
             .get(name)
-            .with_context(|| format!("missing tensor {name}"))?;
-        let mut f = File::open(local_file(&self.dir, &t.shard)?)?;
-        f.seek(SeekFrom::Start(t.offset))?;
+            .with_context(|| format!("missing tensor {name}"))
+    }
+
+    pub fn read_tensor(&self, name: &str) -> Result<Vec<u8>> {
+        let t = self.tensor(name)?;
+        let mut f = t.reader(&self.dir)?;
         let mut buf = vec![0; t.bytes.try_into()?];
         f.read_exact(&mut buf)?;
         Ok(buf)
+    }
+
+    pub fn read_tensor_u16(&self, name: &str) -> Result<Vec<u16>> {
+        let mut words = self.tensor(name)?.read_words::<u16>(&self.dir)?;
+        if cfg!(target_endian = "big") {
+            words.iter_mut().for_each(|w| *w = u16::from_le(*w));
+        }
+        Ok(words)
+    }
+
+    pub fn read_tensor_u32(&self, name: &str) -> Result<Vec<u32>> {
+        let mut words = self.tensor(name)?.read_words::<u32>(&self.dir)?;
+        if cfg!(target_endian = "big") {
+            words.iter_mut().for_each(|w| *w = u32::from_le(*w));
+        }
+        Ok(words)
     }
 
     fn check_expected(&self) -> Result<()> {
@@ -487,6 +527,36 @@ impl Snapshot {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typed_reads_preserve_bits_and_require_the_expected_word_width() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shard = "fixture.safetensors";
+        let path = dir.path().join(shard);
+        fs::write(&path, [99, 0x34, 0x12, 0xcd, 0xab, 0x78, 0x56, 0x34, 0x92])?;
+        let first = Tensor {
+            shard: shard.into(),
+            dtype: Dtype::F16,
+            shape: vec![2],
+            offset: 1,
+            bytes: 4,
+        };
+        let second = Tensor {
+            shard: shard.into(),
+            dtype: Dtype::I32,
+            shape: vec![1],
+            offset: 5,
+            bytes: 4,
+        };
+        let words = first.read_words::<u16>(dir.path())?;
+        assert!(words.into_iter().map(u16::from_le).eq([0x1234, 0xabcd]));
+        let words = second.read_words::<u32>(dir.path())?;
+        assert!(words.into_iter().map(u32::from_le).eq([0x9234_5678]));
+        assert!(first.read_words::<u32>(dir.path()).is_err());
+        fs::OpenOptions::new().write(true).open(path)?.set_len(8)?;
+        assert!(second.read_words::<u32>(dir.path()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn seal_rejects_same_size_edits_to_either_shard() -> Result<()> {

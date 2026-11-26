@@ -1,6 +1,6 @@
 use crate::{
     native::{Gpu, PageDims, PagePlan, Sequence},
-    probes::{marlin_scales, marlin_zeros, words16, words32},
+    probes::{marlin_scales, marlin_zeros},
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::CudaSlice;
@@ -70,24 +70,22 @@ impl Projection {
         mode: ProjectionMode,
         resident: Option<&mut usize>,
     ) -> Result<Self> {
-        let read = |suffix| snapshot.read_tensor(&format!("{name}.{suffix}"));
+        let read16 = |suffix| snapshot.read_tensor_u16(&format!("{name}.{suffix}"));
+        let read32 = |suffix| snapshot.read_tensor_u32(&format!("{name}.{suffix}"));
         Ok(match snapshot.layout {
             Layout::Awq if matches!(mode, ProjectionMode::Marlin) => {
                 let scale_tensor = &snapshot.tensors[&format!("{name}.scales")];
                 let (k, n) = (scale_tensor.shape[0] * 128, scale_tensor.shape[1]);
-                let original = gpu.upload(&words32(read("qweight")?))?;
+                let original = gpu.upload(&read32("qweight")?)?;
                 let w = gpu.marlin_repack(&original, k, n)?;
-                let z = gpu.upload(&marlin_zeros(&words32(read("qzeros")?)))?;
-                let s = gpu.upload(&marlin_scales(
-                    &words16(read("scales")?),
-                    scale_tensor.dtype,
-                ))?;
+                let z = gpu.upload(&marlin_zeros(&read32("qzeros")?))?;
+                let s = gpu.upload(&marlin_scales(&read16("scales")?, scale_tensor.dtype))?;
                 Self::Marlin { w, z, s }
             }
             Layout::Awq => {
-                let w = gpu.upload(&words32(read("qweight")?))?;
-                let z = gpu.upload(&words32(read("qzeros")?))?;
-                let s = gpu.upload(&words16(read("scales")?))?;
+                let w = gpu.upload(&read32("qweight")?)?;
+                let z = gpu.upload(&read32("qzeros")?)?;
+                let s = gpu.upload(&read16("scales")?)?;
                 let scale = &snapshot.tensors[&format!("{name}.scales")];
                 let fp16_scale = scale.dtype == Dtype::F16;
                 if let Some(remaining) = resident {
@@ -117,9 +115,9 @@ impl Projection {
                     "unsupported EXL3 codebook"
                 );
                 Self::Exl3 {
-                    w: gpu.upload(&words16(read("trellis")?))?,
-                    su: gpu.upload(&words16(read("suh")?))?,
-                    sv: gpu.upload(&words16(read("svh")?))?,
+                    w: gpu.upload(&read16("trellis")?)?,
+                    su: gpu.upload(&read16("suh")?)?,
+                    sv: gpu.upload(&read16("svh")?)?,
                     bits: snapshot.tensors[&format!("{name}.trellis")].shape[2] / 16,
                     attention: name.contains(".self_attn."),
                 }
@@ -351,7 +349,7 @@ impl Eager {
             "eager weights, KV and workspace exceed configured memory budget"
         );
         let float = |key: &str| -> Result<Plane> {
-            let mut data = words16(snapshot.read_tensor(key)?);
+            let mut data = snapshot.read_tensor_u16(key)?;
             match (snapshot.tensors[key].dtype, fp16) {
                 (Dtype::Bf16, true) => data
                     .iter_mut()

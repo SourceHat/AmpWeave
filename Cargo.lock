@@ -1011,6 +1011,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokenizers",
+ "zerocopy",
 ]
 
 [[package]]

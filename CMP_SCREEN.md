@@ -33,6 +33,23 @@ the result to justify concurrent reads. The final code leaves
 that pack serial and verifies the same seal. No GPU warmup or
 serving latency is included. Receipts: `snapshot-verify-parallel/`.
 
+## Tensor reads before CUDA upload
+
+The loader reads packed weights into their final 16-bit or 32-bit
+host buffers. It keeps the same validated offsets, dtypes and
+little-endian bits and avoids allocating a second full buffer.
+
+| 14B checkpoint slice | Original read and copy | Direct typed read | Peak host RSS |
+| --- | ---: | ---: | ---: |
+| AWQ, cached | 1.35 s | 0.70 s | 2.90 -> 1.45 GiB |
+| EXL3, disk reads | 3.79 s | 3.08 s | 2.90 -> 1.45 GiB |
+
+Each A-B-B-A bracket read 26 tensors, including the embedding and
+layer zero. Disk input matched within each bracket: zero for AWQ
+and the same nonzero block count for EXL3. All 1,682,712,064 words
+matched the original reads. These timings exclude checkpoint hashing,
+GPU upload and warmup. Receipts: `typed-tensor-load/`.
+
 ## Sampled token selection on CPU
 
 The GPU owner thread now ranks logits with a stable radix sort and

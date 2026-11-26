@@ -8,18 +8,6 @@ const Q_PROJ: &str = "model.layers.0.self_attn.q_proj";
 const AWQ_UNDO: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
 const MARLIN_INTERLEAVE: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
 
-pub(crate) fn words16(raw: Vec<u8>) -> Vec<u16> {
-    raw.chunks_exact(2)
-        .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
-        .collect()
-}
-
-pub(crate) fn words32(raw: Vec<u8>) -> Vec<u32> {
-    raw.chunks_exact(4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-        .collect()
-}
-
 // vLLM marlin_utils.py scale and zero-point layouts (Apache-2.0).
 pub(crate) fn scale_order(index: usize) -> usize {
     index / 64 * 64 + index % 8 * 8 + (index % 64) / 8
@@ -121,10 +109,10 @@ pub fn awq_rows(gpu: &Gpu, pack: &Snapshot, m: usize, weight: Option<&str>) -> R
         .checked_mul(8)
         .context("projection width overflow")?;
     let sw = format!("{weight}.scales");
-    let scales = words16(pack.read_tensor(&sw)?);
-    let zeros = words32(pack.read_tensor(&format!("{weight}.qzeros"))?);
+    let scales = pack.read_tensor_u16(&sw)?;
+    let zeros = pack.read_tensor_u32(&format!("{weight}.qzeros"))?;
     let scale_dtype = pack.tensors[&sw].dtype;
-    let packed = words32(pack.read_tensor(&qw)?);
+    let packed = pack.read_tensor_u32(&qw)?;
     let w = gpu.upload(&packed)?;
     let s = gpu.upload(&scales)?;
     let z = gpu.upload(&zeros)?;
@@ -207,9 +195,9 @@ pub fn exl3(gpu: &Gpu, pack: &Snapshot) -> Result<Accuracy> {
     ensure!(pack.layout == Layout::Exl3, "expected EXL3");
     let k = pack.config.hidden_size;
     let n = pack.config.q_width();
-    let su = words16(pack.read_tensor(&format!("{Q_PROJ}.suh"))?);
-    let sv = words16(pack.read_tensor(&format!("{Q_PROJ}.svh"))?);
-    let p = gpu.upload(&words16(pack.read_tensor(&format!("{Q_PROJ}.trellis"))?))?;
+    let su = pack.read_tensor_u16(&format!("{Q_PROJ}.suh"))?;
+    let sv = pack.read_tensor_u16(&format!("{Q_PROJ}.svh"))?;
+    let p = gpu.upload(&pack.read_tensor_u16(&format!("{Q_PROJ}.trellis"))?)?;
     let s_u = gpu.upload(&su)?;
     let s_v = gpu.upload(&sv)?;
     let input = (0..k)
