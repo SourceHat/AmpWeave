@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use meshify_core::chat::ChatTokenizer;
 use meshify_replay::{
-    fixtures::{Generate, Manifest, Split, Suite, generate},
+    fixtures::{Generate, Manifest, Split, Suite, generate, verify_manifests},
     receipt::ArmLock,
     report,
     run::{ClientConfig, Route, replay},
@@ -11,6 +11,7 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{BufWriter, Write},
+    num::NonZeroUsize,
     path::PathBuf,
     time::Duration,
 };
@@ -89,8 +90,11 @@ enum Command {
     Verify {
         #[arg(long)]
         model_dir: PathBuf,
+        #[arg(long, required = true)]
+        manifest: Vec<PathBuf>,
+        /// Reject cold prompts sharing this many leading tokens with another prompt.
         #[arg(long)]
-        manifest: PathBuf,
+        cold_prefix_limit: Option<NonZeroUsize>,
     },
     /// Export the checked input IDs from workload manifests for engine traces.
     TraceCases {
@@ -184,10 +188,14 @@ async fn main() -> Result<()> {
         Command::Verify {
             model_dir,
             manifest,
+            cold_prefix_limit,
         } => {
-            let manifest = Manifest::read(&manifest)?;
-            manifest.verify_prompts(&ChatTokenizer::load(&model_dir)?)?;
-            println!("verified {} requests", manifest.fixtures.len());
+            let requests = verify_manifests(
+                &ChatTokenizer::load(&model_dir)?,
+                &manifest,
+                cold_prefix_limit,
+            )?;
+            println!("verified {requests} requests");
         }
         Command::TraceCases {
             model_dir,

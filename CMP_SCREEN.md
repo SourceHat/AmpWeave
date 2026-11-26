@@ -1122,5 +1122,27 @@ history exceeds 8,192 tokens. The archived fixed replay's
 The live report requires the extension to run in each candidate
 wave, no extension in the controls, exact replies and stop
 reasons, and zero cold 16K prefix reuse. The launcher checks
-the GPU lease and matched power throughout. The instrumented
-build and offline checks passed; live results are still pending.
+the GPU lease and matched power throughout.
+
+The first live control reused 1,792 tokens from a preceding prose
+request and stopped before loading the candidate. Changing one
+synthetic system nonce in each 16K prompt kept the rendered
+lengths and reduced the maximum shared prefix to five tokens.
+The retry ran three waves per load. Every 16K request reported
+zero cached tokens, and all nine matched replies, token counts
+and stop reasons agreed across the three loads.
+
+| Live measurement | 8K guard, A1 / A2 | 16K guard, B1 |
+| --- | ---: | ---: |
+| Median cold 16K first token | 10.503 / 10.499 s | 9.673 s |
+| Median wave p95 client time per token | 117.54 / 117.95 ms | 111.03 ms |
+| Median wave p95 visible stream gap | 199.89 / 199.72 ms | 166.48 ms |
+| Median wave mean forward time, prefill with two decoders | 163.19 / 163.76 ms | 150.07 ms |
+| Added wide batches per wave | 0 / 0 | 32 |
+
+Both controls put the first-token gain at 7.9%. All loads sampled
+20,678 MiB on CMP 0 at the same 250 W limit. Other GPUs were active,
+there was one candidate load, and client time per token still
+exceeded the 80 ms target. Keep this as an unscored lead and leave
+the defaults unchanged. Receipts: `exl3-wide-history-live-v4/code-first/`
+and `exl3-wide-history-cold-retry/`.

@@ -11,7 +11,8 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader, BufWriter, Write},
-    path::Path,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
 };
 
 pub const SCHEMA: u32 = 1;
@@ -209,6 +210,14 @@ impl Manifest {
     }
 
     pub fn verify_prompts(&self, chat: &ChatTokenizer) -> Result<()> {
+        self.verify_prompts_with(chat, |_, _, _| Ok(()))
+    }
+
+    fn verify_prompts_with(
+        &self,
+        chat: &ChatTokenizer,
+        mut visit: impl FnMut(&str, bool, &[u32]) -> Result<()>,
+    ) -> Result<()> {
         ensure!(
             chat.tokenizer_sha256 == self.header.tokenizer_sha256
                 && chat.template_sha256 == self.header.template_sha256,
@@ -217,6 +226,7 @@ impl Manifest {
         let mut primers = HashMap::new();
         for primer in &self.header.primers {
             let (_, ids) = primer.prompt.checked_render(chat)?;
+            visit(&primer.id, false, &ids)?;
             primers.insert(primer.id.as_str(), ids);
         }
         for row in &self.fixtures {
@@ -231,9 +241,61 @@ impl Manifest {
                     row.id,
                 );
             }
+            let cold = matches!(row.class, Class::Cold2k | Class::Cold8k | Class::Cold16k);
+            visit(&row.id, cold, &ids)?;
         }
         Ok(())
     }
+}
+
+struct ColdPrefixes {
+    limit: NonZeroUsize,
+    seen: HashMap<Vec<u32>, (String, bool)>,
+}
+
+impl ColdPrefixes {
+    fn observe(&mut self, path: &Path, id: &str, cold: bool, ids: &[u32]) -> Result<()> {
+        let Some(prefix) = ids.get(..self.limit.get()) else {
+            return Ok(());
+        };
+        if let Some((first, first_cold)) = self.seen.get(prefix) {
+            ensure!(
+                !cold && !*first_cold,
+                "cold prefix collision: {} ({id}) and {first} share at least {} leading tokens",
+                path.display(),
+                self.limit
+            );
+        } else {
+            self.seen.insert(
+                prefix.to_vec(),
+                (format!("{} ({id})", path.display()), cold),
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn verify_manifests(
+    chat: &ChatTokenizer,
+    paths: &[PathBuf],
+    cold_prefix_limit: Option<NonZeroUsize>,
+) -> Result<usize> {
+    let mut audit = cold_prefix_limit.map(|limit| ColdPrefixes {
+        limit,
+        seen: HashMap::new(),
+    });
+    let mut requests = 0;
+    for path in paths {
+        let manifest = Manifest::read(path).with_context(|| format!("read {}", path.display()))?;
+        manifest.verify_prompts_with(chat, |id, cold, ids| {
+            if let Some(audit) = &mut audit {
+                audit.observe(path, id, cold, ids)?;
+            }
+            Ok(())
+        })?;
+        requests += manifest.fixtures.len();
+    }
+    Ok(requests)
 }
 
 pub struct Generate {
@@ -644,7 +706,27 @@ fn returning(
 
 #[cfg(test)]
 mod tests {
-    use super::body_with_fit;
+    use super::{ColdPrefixes, body_with_fit};
+    use std::{num::NonZeroUsize, path::Path};
+
+    #[test]
+    fn prefix_audit_preserves_warm_reuse_but_rejects_cold_collisions_in_either_order() {
+        let a = Path::new("a.jsonl");
+        let b = Path::new("b.jsonl");
+        let mut audit = ColdPrefixes {
+            limit: NonZeroUsize::new(3).unwrap(),
+            seen: Default::default(),
+        };
+        audit.observe(a, "primer", false, &[1, 2, 3, 4]).unwrap();
+        audit.observe(b, "return", false, &[1, 2, 3, 5]).unwrap();
+        audit.observe(b, "short", true, &[1, 2]).unwrap();
+        audit.observe(b, "distinct cold", true, &[1, 2, 4]).unwrap();
+
+        let collision = audit.observe(b, "cold", true, &[1, 2, 3]).unwrap_err();
+        assert!(collision.to_string().contains("a.jsonl (primer)"));
+        let collision = audit.observe(a, "decode", false, &[1, 2, 4]).unwrap_err();
+        assert!(collision.to_string().contains("b.jsonl (distinct cold)"));
+    }
 
     #[test]
     fn fits_prompt_when_first_pad_word_splits_a_boundary_token() {

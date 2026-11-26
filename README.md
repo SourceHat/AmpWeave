@@ -115,6 +115,13 @@ target/release/meshify-replay generate --model-dir .work/models/awq14 \
 target/release/meshify-replay verify --model-dir .work/models/awq14 --manifest .work/fixtures/awq-dev-0125.jsonl
 ```
 
+Before loading a card, use `verify --cold-prefix-limit 256` to catch
+full-page prefix overlap in cold EXL3 fixtures. Repeat `--manifest` for
+every wave that will share a server load. The check rejects a cold 2K,
+8K or 16K prompt if it shares the specified number of leading token IDs
+with any supplied prompt or primer. Intentional warm reuse still passes.
+Check actual cache usage in the replay receipt as well.
+
 `replay` accepts `--arm-lock` for comparator work, `--rendered` for the shared
 completion route, and `--smoke` for protocol-only tests. It never counts SSE
 chunks as tokens. The records contain actual usage counts, client arrival and
