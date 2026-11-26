@@ -107,6 +107,9 @@ enum Command {
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=3072),
               help = "Extra MiB for resident BF16 MLP weights on 14B AWQ eager")]
         awq_resident_mib: u32,
+        #[arg(long, default_value_t = 0, value_parser = parse_exl3_resident_mib,
+              help = "Net MiB for resident FP16 MLP weights on 14B EXL3 multi-row (0, 3072 or 4096)")]
+        exl3_resident_mib: u32,
         #[arg(long)]
         gpu_greedy: bool,
         #[arg(long)]
@@ -134,6 +137,9 @@ enum Command {
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=3072),
               help = "Extra MiB for resident BF16 MLP weights on 14B AWQ eager")]
         awq_resident_mib: u32,
+        #[arg(long, default_value_t = 0, value_parser = parse_exl3_resident_mib,
+              help = "Net MiB for resident FP16 MLP weights on 14B EXL3 multi-row (0, 3072 or 4096)")]
+        exl3_resident_mib: u32,
         #[arg(long)]
         gpu_greedy: bool,
         /// Opt in to wider EXL3 prefill tiles for the validated mixed batch.
@@ -144,6 +150,13 @@ enum Command {
         #[arg(long, default_value = "MESHIFY_API_TOKEN")]
         api_token_env: String,
     },
+}
+
+fn parse_exl3_resident_mib(value: &str) -> Result<u32, &'static str> {
+    match value.parse() {
+        Ok(mib @ (0 | 3072 | 4096)) => Ok(mib),
+        _ => Err("expected 0, 3072 or 4096 MiB"),
+    }
 }
 
 fn check_pin(seal: &SnapshotSeal) -> Result<()> {
@@ -277,6 +290,7 @@ async fn main() -> Result<()> {
             decode_width,
             projection,
             awq_resident_mib,
+            exl3_resident_mib,
             gpu_greedy,
             fixed,
         } => {
@@ -319,6 +333,7 @@ async fn main() -> Result<()> {
                     idle_chunk.max(256),
                     cap * 1024 * 1024,
                     awq_resident_mib,
+                    exl3_resident_mib,
                     projection.mode(),
                     gpu_greedy,
                     false,
@@ -338,6 +353,7 @@ async fn main() -> Result<()> {
                     decode_width,
                     projection,
                     awq_resident_mib,
+                    exl3_resident_mib,
                     gpu_greedy,
                     fixed,
                 );
@@ -355,6 +371,7 @@ async fn main() -> Result<()> {
             mixed_chunk,
             projection,
             awq_resident_mib,
+            exl3_resident_mib,
             gpu_greedy,
             exl3_wide_prefill,
             bind,
@@ -403,6 +420,7 @@ async fn main() -> Result<()> {
                 mixed_chunk,
                 projection,
                 awq_resident_mib,
+                exl3_resident_mib,
                 gpu_greedy,
                 exl3_wide_prefill,
                 bind,
@@ -419,6 +437,7 @@ async fn main() -> Result<()> {
                     limit_mib,
                     projection,
                     awq_resident_mib,
+                    exl3_resident_mib,
                     gpu_greedy,
                     exl3_wide_prefill,
                 );
@@ -464,6 +483,7 @@ async fn serve(
     mixed_chunk: usize,
     projection: Projection,
     awq_resident_mib: u32,
+    exl3_resident_mib: u32,
     gpu_greedy: bool,
     exl3_wide_prefill: bool,
     bind: SocketAddr,
@@ -525,6 +545,7 @@ async fn serve(
                     idle_chunk.max(mixed_chunk),
                     limit_mib * 1024 * 1024,
                     awq_resident_mib,
+                    exl3_resident_mib,
                     projection.mode(),
                     gpu_greedy,
                     exl3_wide_prefill,

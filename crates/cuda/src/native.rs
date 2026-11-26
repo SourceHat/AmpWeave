@@ -106,6 +106,16 @@ unsafe extern "C" {
         k: i32,
         n: i32,
     ) -> i32;
+    fn meshify_exl3_resident_mlp(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        partial: Ptr,
+        m: i32,
+        k: i32,
+        n: i32,
+    ) -> i32;
     fn meshify_blas_create(stream: Ptr, out: *mut Ptr) -> i32;
     fn meshify_blas_destroy(blas: Ptr) -> i32;
     fn meshify_blas_full_reduce(blas: Ptr, enabled: i32) -> i32;
@@ -267,6 +277,19 @@ impl Gpu {
 
     pub fn memory(&self) -> Result<(usize, usize)> {
         Ok(self.ctx.mem_get_info()?)
+    }
+
+    pub(crate) fn supports_exl3_mlp_residency(&self) -> Result<bool> {
+        use sys::CUdevice_attribute as Attr;
+        Ok(self.sm_count == 74
+            && self
+                .ctx
+                .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?
+                == 8
+            && self
+                .ctx
+                .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?
+                == 0)
     }
 
     pub fn synchronize(&self) -> Result<()> {
@@ -815,6 +838,39 @@ impl Gpu {
                 )
             },
             "EXL3 concurrent MLP dot",
+        )
+    }
+
+    pub(crate) fn exl3_resident_mlp(
+        &self,
+        x: &CudaSlice<u16>,
+        weights: &CudaSlice<u16>,
+        out: &mut CudaSlice<u16>,
+        partial: &mut CudaSlice<f32>,
+        (m, k, n): (usize, usize, usize),
+    ) -> Result<()> {
+        spans((m, k, n), x.len(), weights.len(), out.len())?;
+        ensure!(
+            (1..=4).contains(&m)
+                && k.is_multiple_of(128)
+                && n.is_multiple_of(128)
+                && partial.len() >= m * (k / 128) * n,
+            "invalid EXL3 resident MLP buffers"
+        );
+        status(
+            unsafe {
+                meshify_exl3_resident_mlp(
+                    self.raw(),
+                    self.read(x),
+                    self.read(weights),
+                    self.write(out),
+                    self.write(partial),
+                    m.try_into()?,
+                    k.try_into()?,
+                    n.try_into()?,
+                )
+            },
+            "EXL3 resident MLP dot",
         )
     }
 

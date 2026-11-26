@@ -83,6 +83,12 @@ larger batches. The default is eager.
 `--projection exl3-multi-row` extends the MLP path to decode batches of
 two through four requests on SM80. Batches that contain prefill keep the
 existing projection path.
+The private `--exl3-resident-mib 3072` and `4096` settings keep some
+reconstructed FP16 MLP weights on the device and release their packed
+copies. The budget counts the net extra memory, and the startup check
+includes it alongside the existing KV pool and workspace. These settings
+require the 14B EXL3 multi-row profile with four slots and ordinary
+attention on a 74-SM SM80 device. The default is zero.
 With that mode and `--mixed-chunk 256`, `serve --exl3-wide-prefill`
 opts into a wider attention tile for a batch with two decode tokens and
 one 256-token prefill chunk. Every history must be at or below 8,192
