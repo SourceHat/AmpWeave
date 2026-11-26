@@ -671,6 +671,18 @@ per warp lane and obtaining its adjacent word with a shuffle took
 Keep the result as a possible addition to a larger improvement.
 Neither path has been integrated. Receipts: `exl3-reconstruct-io/`.
 
+The same async copy is built as an isolated packed decode operator
+for widths 2 through 4. In the archived two-decoder profile,
+packed MLP dot kernels took 44.4 ms of the 67.8 ms forward.
+This probe changes the initial tile copy only and keeps the
+FP32 accumulation and FP16 conversion in the same order.
+The SM80 and SM120 cubins use the same registers and shared
+memory as their controls. Compare gate, up and down on three
+input seeds, with bit checks for every partial and output and
+timing bracketed by controls. Build and offline checks passed.
+Runtime parity and speed are pending.
+Receipts: `exl3-dot-stage-preflight/`.
+
 ### EXL3 resident weights for batched decode
 
 Reading a resident FP16 matrix preserves the packed dot kernel's
