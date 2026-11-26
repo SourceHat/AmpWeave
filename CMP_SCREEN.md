@@ -716,8 +716,13 @@ The SM80 and SM120 cubins use the same registers and shared
 memory as their controls. Compare gate, up and down on three
 input seeds, with bit checks for every partial and output and
 timing bracketed by controls. Build and offline checks passed.
-Runtime parity and speed are pending.
-Receipts: `exl3-dot-stage-preflight/`.
+
+The layer-0 C2 run matched all 12,533,760 partials and 239,616
+outputs bit for bit. Up and down each saved less than 0.7% against
+both controls. Gate took 0.418 ms between controls of 0.464 and
+0.376 ms, leaving no repeatable gain. Keep the existing copy path.
+Receipts: `exl3-dot-stage-preflight/` and
+`exl3-dot-stage/cmp0-524ad78f-layer0-c2/`.
 
 ### EXL3 resident weights for batched decode
 
@@ -1181,3 +1186,15 @@ there was one candidate load, and client time per token still
 exceeded the 80 ms target. Keep this as an unscored lead and leave
 the defaults unchanged. Receipts: `exl3-wide-history-live-v4/code-first/`
 and `exl3-wide-history-cold-retry/`.
+
+The longer development fixture returned 96 tokens in every arm,
+covering both near-tie positions. All three replies, stop reasons
+and token counts matched both controls. The above-8K path ran
+0/32/0 times with no cold reuse. The 16K first token arrived at
+10.439/10.489 s in the controls and 9.614 s in the candidate.
+All three loads sampled 20,678 MiB at 250 W. This is an unscored
+development check. The first attempt's launcher looked for the
+wrong fixture filename after its valid control; the retry fixed
+receipt collection and kept the fixture and engine unchanged.
+Receipts: `exl3-wide-history-near-tie-v2/code-first/` and
+`exl3-wide-history-near-tie-v3/code-first/`.
