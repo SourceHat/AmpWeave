@@ -293,9 +293,22 @@ impl Eager {
             "EXL3 attention GEMV requires the EXL3 snapshot"
         );
         ensure!(
-            awq_resident_mib <= 3072
+            awq_resident_mib <= 4096
                 && (awq_resident_mib == 0 || (!fp16 && !marlin && m.hidden_size == 5120)),
-            "resident weights require 14B AWQ eager and at most 3072 MiB of headroom"
+            "resident weights require 14B AWQ eager and at most 4096 MiB of headroom"
+        );
+        ensure!(
+            awq_resident_mib <= 3072
+                || (awq_resident_mib == 4096
+                    && gpu.sm_count == 74
+                    && gpu.compute_capability()? == (8, 0)
+                    && gpu_greedy
+                    && page == 16
+                    && pool == 49_152
+                    && slots == 4
+                    && row_chunk == 512
+                    && limit_bytes == 22 << 30),
+            "4096 MiB AWQ residency requires 74 SMs on SM80, GPU greedy, four slots, 49152 KV tokens, and 512-row scratch under 22 GiB"
         );
         ensure!(
             page == if fp16 { 256 } else { 16 }

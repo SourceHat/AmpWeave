@@ -269,6 +269,15 @@ impl Gpu {
         Ok(self.ctx.mem_get_info()?)
     }
 
+    pub(crate) fn compute_capability(&self) -> Result<(i32, i32)> {
+        Ok((
+            self.ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
+            self.ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
+        ))
+    }
+
     pub fn synchronize(&self) -> Result<()> {
         Ok(self.stream.synchronize()?)
     }
