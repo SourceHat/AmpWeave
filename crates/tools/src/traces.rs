@@ -14,6 +14,9 @@ use std::{
 pub struct Compare {
     baseline: PathBuf,
     candidate: PathBuf,
+    /// Require the same ordered requests in every batched decode wave.
+    #[arg(long)]
+    match_waves: bool,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +86,53 @@ fn decode(trace: &Trace) -> Option<f64> {
         *right
     };
     Some(1000. / median)
+}
+
+fn wave_rate(rows: &[Trace]) -> Result<f64> {
+    let first = &rows[0];
+    fn times(row: &Trace) -> impl Iterator<Item = f64> + '_ {
+        row.steps.iter().skip(1).map(|step| step.elapsed_ms)
+    }
+    ensure!(
+        rows.iter().all(|row| times(row).eq(times(first))),
+        "{}: requests do not share the same decode turns",
+        first.id
+    );
+    Ok(
+        decode(first).context("a batched decode wave needs at least two steps")?
+            * rows.len() as f64,
+    )
+}
+
+fn matched_waves(base: &[Trace], candidate: &[Trace]) -> Result<Vec<serde_json::Value>> {
+    let width = base.first().and_then(|row| row.decode_width).unwrap_or(1);
+    ensure!(
+        (2..=4).contains(&width)
+            && base.len() == candidate.len()
+            && base.len().is_multiple_of(width)
+            && base
+                .iter()
+                .chain(candidate)
+                .all(|row| row.decode_width == Some(width)),
+        "matched waves require two to four requests per batch at one fixed width"
+    );
+    base.chunks_exact(width)
+        .zip(candidate.chunks_exact(width))
+        .map(|(left, right)| {
+            let ids: Vec<_> = left.iter().map(|row| &row.id).collect();
+            ensure!(
+                ids.iter().copied().eq(right.iter().map(|row| &row.id)),
+                "{}: ordered wave requests differ",
+                ids[0]
+            );
+            Ok(json!({
+                "ids": ids,
+                "decode_width": width,
+                "baseline_aggregate_tok_s": wave_rate(left)?,
+                "candidate_aggregate_tok_s": wave_rate(right)?,
+            }))
+        })
+        .collect()
 }
 
 pub fn compare(args: &Compare) -> Result<()> {
@@ -158,12 +208,50 @@ pub fn compare(args: &Compare) -> Result<()> {
             "candidate_decode_tok_s": decode(right),
         }));
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "all_greedy_match": all_match,
-            "cases": cases,
-        }))?
-    );
+    let mut report = json!({"all_greedy_match": all_match, "cases": cases});
+    if args.match_waves {
+        report["waves"] = json!(matched_waves(&base, &candidate)?);
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_rate_requires_identical_ordered_waves_and_shared_turns() -> Result<()> {
+        fn trace(id: &str, decode_ms: f64) -> Trace {
+            Trace {
+                id: id.into(),
+                input_tokens: 2048,
+                input_sha256: None,
+                forced_ids_sha256: None,
+                prefill_ms: 400.,
+                first_eos: None,
+                steps: [400., decode_ms, decode_ms]
+                    .into_iter()
+                    .map(|elapsed_ms| Step {
+                        id: 0,
+                        margin: None,
+                        elapsed_ms,
+                        batch_rows: Some(2),
+                    })
+                    .collect(),
+                decode_width: Some(2),
+            }
+        }
+        let base = [trace("code", 50.), trace("prose", 50.)];
+        let mut candidate = [trace("code", 40.), trace("prose", 40.)];
+        let measures = matched_waves(&base, &candidate)?;
+        assert_eq!(measures[0]["baseline_aggregate_tok_s"], 40.);
+        assert_eq!(measures[0]["candidate_aggregate_tok_s"], 50.);
+        candidate.swap(0, 1);
+        assert!(matched_waves(&base, &candidate).is_err());
+        candidate.swap(0, 1);
+        candidate[1].steps[2].elapsed_ms = 41.;
+        assert!(matched_waves(&base, &candidate).is_err());
+        Ok(())
+    }
 }

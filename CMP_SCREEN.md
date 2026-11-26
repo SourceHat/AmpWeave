@@ -148,8 +148,27 @@ and 49,152 KV tokens at 250 W.
 
 Control drift was at most 0.34%. Peer GPUs were active and there
 was one candidate load. Keep this as an unscored decode lead for
-held-out confirmation. The serving budget stays capped at 3,072 MiB.
+held-out confirmation.
 Receipt: `awq-resident-budget-screen/cmp0-d8d56150/`.
+
+An independent cooled A-B-B-A confirmed the C1 decode gain. Each load
+ran five fresh short traces per class, held-out 192-step code and
+prose, cold 8K/16K and six chunk boundaries. The 856 greedy choices
+and stopping positions matched in each pair. Control drift stayed
+below 0.11%; candidate peak was 21,796 MiB in both loads.
+
+| Median fixed trace | 3 GiB, A1 / A2 | 4 GiB, B1 / B2 | Paired gain |
+| --- | ---: | ---: | ---: |
+| Short code decode | 21.16 / 21.17 tok/s | 21.88 / 21.87 tok/s | 3.39% / 3.30% |
+| Short prose decode | 21.15 / 21.16 tok/s | 21.83 / 21.86 tok/s | 3.25% / 3.29% |
+| Held-out code decode | 21.02 / 21.03 tok/s | 21.73 / 21.72 tok/s | 3.38% / 3.28% |
+| Held-out prose decode | 21.00 / 21.02 tok/s | 21.73 / 21.71 tok/s | 3.45% / 3.27% |
+
+Computed 8K and 16K prefill improved by 0.85-1.15%. Peer GPUs
+were active, so these remain unscored fixed traces. Test at four
+concurrent requests before offering 4 GiB for serving; the serving
+cap remains 3,072 MiB.
+Receipt: `awq-resident-budget-confirm/cmp0-d8d56150/`.
 
 ## Prefix admission under pressure
 
