@@ -133,15 +133,23 @@ the four-slot wave, and returned the expected native tool call. It used
 49,152 KV tokens, four slots, and the same 22 GiB cap. The default budget
 is zero. These are private development observations with peer GPUs active.
 
-The next isolated AWQ trace compares 3,072 and 4,096 MiB on
-this same eager path. The sealed model accounts for 24 versus
-32 resident MLP matrices and 3,020 versus 4,027 MiB of net
-residency. At 4,096 MiB, the loader's estimated allocation plus
-its 384 MiB reserve is 21,908 MiB, leaving about 620 MiB under
-the 22 GiB cap. Adding the eight matrices to the archived peak
-projects 21,811 MiB; actual peak and throughput still need a GPU
-run. The isolated binary and short trace checks passed on CPU.
-The serving budget stays capped at 3,072 MiB.
+The isolated C1 A-B-A trace increased the budget from 3,072 to
+4,096 MiB on the same eager path, keeping 32 MLP matrices instead
+of 24. The candidate matched all 216 greedy choices and stopping
+positions against each control. All three loads kept four slots
+and 49,152 KV tokens at 250 W.
+
+| Median of three fixed traces per class | 3 GiB, A1 / A2 | 4 GiB, B1 | Gain against A1 / A2 |
+| --- | ---: | ---: | ---: |
+| 2K code steady decode | 21.22 / 21.20 tok/s | 21.93 tok/s | 3.38% / 3.45% |
+| 2K prose steady decode | 21.21 / 21.14 tok/s | 21.87 tok/s | 3.12% / 3.48% |
+| 8K computed prefill | 3,132 / 3,128 tok/s | 3,162 tok/s | 0.95% / 1.09% |
+| Sampled peak VRAM | 20,804 / 20,804 MiB | 21,796 MiB | 732 MiB below cap |
+
+Control drift was at most 0.34%. Peer GPUs were active and there
+was one candidate load. Keep this as an unscored decode lead for
+held-out confirmation. The serving budget stays capped at 3,072 MiB.
+Receipt: `awq-resident-budget-screen/cmp0-d8d56150/`.
 
 ## Prefix admission under pressure
 
@@ -1093,6 +1101,15 @@ Peak was 21,670 MiB before reload and 21,668 MiB after reload,
 both at 250 W. This was a feature check with peer GPUs active.
 Receipt: `cmp0-e3e96bb1-resident-features/`.
 
+The forward port at `555263a` also passed the full lifecycle
+check at 4 GiB, after matching all 900 checked C1/C4 greedy
+choices against the prototype. The two decoders finished after
+the mixed prefill disconnect, the six feature requests passed,
+and both the retry and reload returned HARBOR with no cached
+tokens. Sampled peaks were again 21,670 / 21,668 MiB at 250 W.
+The option remains off by default on the private branch.
+Receipt: `cmp0-d8d56150-resident-integration-features/`.
+
 ### cuBLAS algorithm for the EXL3 down projection
 
 A Rust diagnostic called the CUDA 13.1 cuBLASLt heuristic for actual
@@ -1118,16 +1135,22 @@ not evidence for it. Skip the live test: the mixed gain fell below
 2% against both controls. No serving setting has changed.
 Receipts: `exl3-lt-trial/` and `exl3-lt-route-fixed/card0-16k/`.
 
-The async packed-weight staging and down projection choices are
-now built together in an isolated fixed replay. The five loads
-compare the unchanged runner, staging only, cuBLASLt only, both,
-and a second control. Both changes are limited to a 256-token
-prefill with two decoders on the existing 24-matrix, 49,152-token
-recipe. The staging arm changes only four-bit matrices that
-still need reconstruction. The replay checks the same 274
-batches, 448 logit rows and 64 eligible batches in every load.
-The build and offline fixture checks passed. The combined GPU
-result is pending; this is a diagnostic with no default change.
+The async packed-weight staging and down projection ran alone
+and together between two controls on CMP 0. Both changes ran only
+with a 256-token prefill and two decoders on the same 24-matrix,
+49,152-token recipe. All 448 logit rows matched across 274 batches.
+
+| Median forward time, 64 eligible batches | A1 | Staging | Down | Both | A2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed C2 | 167.120 ms | 166.194 ms | 164.840 ms | 163.685 ms | 167.512 ms |
+
+The stack reduced median time by 2.06-2.28% versus controls
+and 0.70% versus down alone. It beat both controls in all 64
+matched batches and down alone in 60. All five arms sampled
+20,678 MiB. Neither change ran in the two pure prefill batches.
+Keep this as an unscored lead and compare the stack against the
+16K wide attention path on the same capture. Receipt:
+`exl3-mixed-kernel-stack/cmp0-524ad78f/`.
 
 ### Wider attention through 16K history
 
@@ -1198,3 +1221,21 @@ wrong fixture filename after its valid control; the retry fixed
 receipt collection and kept the fixture and engine unchanged.
 Receipts: `exl3-wide-history-near-tie-v2/code-first/` and
 `exl3-wide-history-near-tie-v3/code-first/`.
+
+Adding async reconstruction staging and cuBLASLt down to 16K
+wide attention matched all 448 checked logit rows across the
+same 274 fixed batches. The first control also matched the archived
+wide-only run. All 64 eligible batches used wide attention in every
+arm and both projection changes in the candidate. Each load peaked
+at 20,678 MiB at 250 W.
+
+| Median forward time | Wide only, A1 / A2 | Wide plus prefill stack | Reduction vs A1 / A2 |
+| --- | ---: | ---: | ---: |
+| Through 8K history, 32 mixed C2 batches | 139.352 / 139.880 ms | 135.417 ms | 2.82% / 3.19% |
+| Over 8K through 16K, 32 mixed C2 batches | 159.612 / 159.567 ms | 154.857 ms | 2.98% / 2.95% |
+
+The stack beat both controls in all 64 eligible batches. Control
+drift was at most 0.38%; decode and mixed C1 varied by less than
+0.4%. Neither projection change ran in pure prefill. Keep this as
+an unscored lead for a held-out live comparison against wide only.
+Receipt: `exl3-wide-kernel-stack/cmp0-d8d56150/`.
