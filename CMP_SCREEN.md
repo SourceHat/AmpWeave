@@ -82,6 +82,16 @@ the four-slot wave, and returned the expected native tool call. It used
 49,152 KV tokens, four slots, and the same 22 GiB cap. The default budget
 is zero. These are private development observations with peer GPUs active.
 
+The next isolated AWQ trace compares 3,072 and 4,096 MiB on
+this same eager path. The sealed model accounts for 24 versus
+32 resident MLP matrices and 3,020 versus 4,027 MiB of net
+residency. At 4,096 MiB, the loader's estimated allocation plus
+its 384 MiB reserve is 21,908 MiB, leaving about 620 MiB under
+the 22 GiB cap. Adding the eight matrices to the archived peak
+projects 21,811 MiB; actual peak and throughput still need a GPU
+run. The isolated binary and short trace checks passed on CPU.
+The serving budget stays capped at 3,072 MiB.
+
 ## Prefix admission under pressure
 
 On a deliberately small 16,384-token pool, an 8K primer shared a
