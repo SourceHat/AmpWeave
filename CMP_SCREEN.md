@@ -952,6 +952,17 @@ not evidence for it. Skip the live test: the mixed gain fell below
 2% against both controls. No serving setting has changed.
 Receipts: `exl3-lt-trial/` and `exl3-lt-route-fixed/card0-16k/`.
 
+The async packed-weight staging and down projection choices are
+now built together in an isolated fixed replay. The five loads
+compare the unchanged runner, staging only, cuBLASLt only, both,
+and a second control. Both changes are limited to a 256-token
+prefill with two decoders on the existing 24-matrix, 49,152-token
+recipe. The staging arm changes only four-bit matrices that
+still need reconstruction. The replay checks the same 274
+batches, 448 logit rows and 64 eligible batches in every load.
+The build and offline fixture checks passed. The combined GPU
+result is pending; this is a diagnostic with no default change.
+
 ### Wider attention through 16K history
 
 The same EXL3 attention worklist ran with an 8,192-token history
