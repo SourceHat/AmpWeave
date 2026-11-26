@@ -894,6 +894,14 @@ These are peer-present screens; the candidate has one load per
 width. Receipts: `exl3-dense-budget-short-card1-c1/` and
 `exl3-dense-budget-short-card0-c4/`.
 
+The C1 A-B-B-A confirmation used five short waves for each of code
+and prose, two independent 192-step traces and a cold 8K check. Both
+pairs matched all 712 choices and stopping positions. Short decode
+gained 3.37%/3.93%, and the 192-step holdout gained 4.06%/4.35%.
+Computed prefill stayed within 1.3%; control drift was under 0.5%
+for decode. These loads sampled 20,676 versus 21,668 MiB with other
+GPUs active. Receipt: `exl3-dense-budget-confirm-card1-c1/`.
+
 ### cuBLAS algorithm for the EXL3 down projection
 
 A Rust diagnostic called the CUDA 13.1 cuBLASLt heuristic for actual
@@ -909,6 +917,29 @@ zero extra workspace matched all 7,925,760 checked values across the
 two cards. The faster of the two control medians was 0.510/0.506 ms;
 the candidate took 0.410/0.406 ms, about 20% less in both cases. An
 alternate exact tile was slightly slower. As this only measures one
-projection, the full batch replay is testing the measured choice only
-for the two-decoder/256-prefill shape and comparing every logit row.
-No serving setting has changed. Receipts: `exl3-lt-trial/`.
+projection, the full replay enabled the choice only for the
+two-decoder/256-prefill shape. The cooled A-B-A loads matched all
+448 logit rows across 274 batches. Only the 64 eligible candidate
+batches activated, all at the same 20,678 MiB peak. Their median
+time was 165.67/167.00 -> 163.84 ms, 1.1-1.9% lower. The two
+pure prefill batches never used the route, so their variation is
+not evidence for it. Skip the live test: the mixed gain fell below
+2% against both controls. No serving setting has changed.
+Receipts: `exl3-lt-trial/` and `exl3-lt-route-fixed/card0-16k/`.
+
+### Wider attention through 16K history
+
+The same EXL3 attention worklist ran with an 8,192-token history
+limit in both controls and 16,384 in the candidate. It used tile 16
+for the two decoder rows and tile 64 for the 256 prefill rows. The
+32 newly routed batches fell from 184.97/186.07 to 159.77 ms, a
+13.6-14.1% reduction. The 32 batches through 8K and decode-only
+batches stayed within 0.7%. All arms sampled 20,678 MiB with the
+same four slots and 49,152 FP16 KV tokens.
+
+All 448 selected greedy IDs agreed across the fixed replay. The
+logit fingerprints differed for 192 scored rows, all in the 16K
+request; both concurrently decoding requests stayed bit exact.
+Checked CPU tests cover the 8K and 16K boundaries and page writes.
+This supports a held-out live screen, with no change to defaults.
+Unscored receipt: `exl3-wide-history-fixed/card0-16k/`.
