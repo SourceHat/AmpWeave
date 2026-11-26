@@ -161,6 +161,9 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
     ] {
         let _ = writeln!(&mut out, "meshify_{name} {}", number.load(Relaxed));
     }
+    for (state, pages) in m.kv_pages() {
+        let _ = writeln!(&mut out, "meshify_kv_pages{{state=\"{state}\"}} {pages}");
+    }
     for (prefill, widths) in [false, true].into_iter().zip(&m.forward) {
         for (width, counter) in widths.iter().enumerate() {
             if !prefill && width == 0 {

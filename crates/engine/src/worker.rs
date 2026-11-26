@@ -2,7 +2,7 @@ use crate::protocol::{Options, StopFilter, parse_tools};
 use anyhow::{Context, Result, ensure};
 use meshify_core::{
     chat::{ChatTokenizer, QwenDecodeStream, ToolCall},
-    scheduler::{Batch, Pending, Reject, RequestId, Scheduler, ScoreRow},
+    scheduler::{Batch, KvPageCounts, Pending, Reject, RequestId, Scheduler, ScoreRow},
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -109,11 +109,28 @@ pub struct Metrics {
     pub delivery_wait_us: AtomicU64,
     pub cached: AtomicU64,
     pub computed: AtomicU64,
+    kv_pages: AtomicU64,
     pub(crate) wide_prefill_batches: AtomicU64,
     pub(crate) forward: [[ForwardMetrics; 5]; 2],
 }
 
 impl Metrics {
+    fn record_kv_pages(&self, pages: KvPageCounts) {
+        // The scheduler allows at most 4096 pages. Store all three counts in one snapshot.
+        let word =
+            (pages.live as u64) | ((pages.idle_cached as u64) << 16) | ((pages.free as u64) << 32);
+        self.kv_pages.store(word, Relaxed);
+    }
+
+    pub(crate) fn kv_pages(&self) -> [(&'static str, u64); 3] {
+        let word = self.kv_pages.load(Relaxed);
+        [
+            ("live", word & 0xffff),
+            ("idle_cached", (word >> 16) & 0xffff),
+            ("free", word >> 32),
+        ]
+    }
+
     fn record_forward(&self, batch: &Batch, us: u64) {
         let width = batch.items.iter().filter(|item| !item.prefill).count();
         let prefill = width != batch.items.len();
@@ -347,6 +364,7 @@ pub fn run(
         let (queued, active, _) = scheduler.count();
         metrics.queued.store(queued as u64, Relaxed);
         metrics.active.store(active as u64, Relaxed);
+        metrics.record_kv_pages(scheduler.kv_page_counts());
         let Some(batch) = turn.batch else {
             if draining {
                 return Ok(());

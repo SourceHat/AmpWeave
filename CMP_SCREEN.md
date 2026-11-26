@@ -800,6 +800,22 @@ from admission to the first prefill forward and the gaps between
 its prefill forwards. Older receipts report these fields as
 unavailable. The isolated repeat is built; it has no live results.
 
+On held-out seed 77143, the first two cold 16K requests and the
+next cold 8K request together reserved 65 + 65 + 33 physical pages
+at epoch 115. With 192 pages in the pool, only 29 could hold idle
+prefixes, fewer than the 32 for one full warm prefix. This bound
+holds for that set of live reservations regardless of trim order.
+Later, another cold admission had to reclaim nine idle pages;
+the surviving primer was the only idle tail in that trace.
+Waiting for the first cold request to finish would have delayed
+the earlier 8K admission by roughly 13 s on the recorded timeline,
+past its 8 s first-token limit. Changing idle eviction alone
+cannot keep both full primers under that overlap. The server now
+reports the live, idle-cached and free page counts from one
+scheduler turn, and the scheduler uses the live count for its
+capacity check. No new GPU timings. The calculation is in
+`kv-page-pressure-audit-77143.json`.
+
 ### Single-request resident EXL3 dot
 
 The layer-0 operator compares C1 resident weights against the

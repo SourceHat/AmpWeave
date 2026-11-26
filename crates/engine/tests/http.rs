@@ -125,6 +125,26 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
         .expect("usage timing frame");
     let first_wait = usage["timings"]["first_prefill_wait_ms"].as_f64().unwrap();
     assert!(usage["timings"]["prefill_wait_ms"].as_f64().unwrap() >= first_wait);
+    let metrics = client
+        .get(format!("{base}/metrics"))
+        .bearer_auth("fixture-key")
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let pages = ["live", "idle_cached", "free"]
+        .into_iter()
+        .map(|state| {
+            let label = format!("meshify_kv_pages{{state=\"{state}\"}} ");
+            metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(&label))
+                .expect("KV page state gauge")
+                .parse::<usize>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(pages.into_iter().sum::<usize>(), 256 / 16);
 
     let mut over = body.clone();
     over["max_completion_tokens"] = json!(160);

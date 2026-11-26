@@ -31,6 +31,13 @@ struct Ownership {
 struct Pool {
     pages: Vec<Ownership>,
     free: Vec<u32>,
+    live_pages: usize,
+}
+
+pub struct KvPageCounts {
+    pub live: usize,
+    pub idle_cached: usize,
+    pub free: usize,
 }
 
 impl Pool {
@@ -38,6 +45,7 @@ impl Pool {
         Self {
             pages: (0..n).map(|_| Ownership::default()).collect(),
             free: (0..n as u32).rev().collect(),
+            live_pages: 0,
         }
     }
 
@@ -46,6 +54,7 @@ impl Pool {
         let page = &mut self.pages[index as usize];
         assert_eq!(page.live + page.cached, 0);
         page.live = 1;
+        self.live_pages += 1;
         page.generation += 1;
         Page {
             index,
@@ -60,13 +69,15 @@ impl Pool {
     }
 
     fn can_reserve(&self, needed: usize) -> bool {
-        let missing = needed.saturating_sub(self.free.len());
-        self.pages
-            .iter()
-            .filter(|page| page.live == 0 && page.cached > 0)
-            .take(missing)
-            .count()
-            == missing
+        needed <= self.pages.len() - self.live_pages
+    }
+
+    fn page_counts(&self) -> KvPageCounts {
+        KvPageCounts {
+            live: self.live_pages,
+            idle_cached: self.pages.len() - self.live_pages - self.free.len(),
+            free: self.free.len(),
+        }
     }
 
     fn retain(&mut self, page: Page, cache: bool) {
@@ -75,6 +86,9 @@ impl Pool {
         if cache {
             entry.cached += 1;
         } else {
+            if entry.live == 0 {
+                self.live_pages += 1;
+            }
             entry.live += 1;
         }
     }
@@ -86,6 +100,9 @@ impl Pool {
             entry.cached -= 1;
         } else {
             entry.live -= 1;
+            if entry.live == 0 {
+                self.live_pages -= 1;
+            }
         }
         if entry.cached + entry.live == 0 {
             self.free.push(page.index);
@@ -232,6 +249,10 @@ impl Scheduler {
 
     pub fn count(&self) -> (usize, usize, usize) {
         (self.waiting.len(), self.live.len(), self.pool.free.len())
+    }
+
+    pub fn kv_page_counts(&self) -> KvPageCounts {
+        self.pool.page_counts()
     }
 
     fn remove_prefix(&mut self, index: usize) {
@@ -524,6 +545,46 @@ mod tests {
             scope: [scope; 32],
             received: at,
         }
+    }
+
+    #[test]
+    fn reservation_pressure_counts_physical_pages_once() {
+        let mut pool = Pool::new(3);
+        let shared = pool.take();
+        let exclusive = pool.take();
+        pool.retain(shared, true);
+        pool.retain(shared, true);
+        pool.retain(shared, false);
+
+        let KvPageCounts {
+            live,
+            idle_cached,
+            free,
+        } = pool.page_counts();
+        assert_eq!((live, idle_cached, free), (2, 0, 1));
+        assert!(!pool.can_reserve(2));
+        pool.release(shared, false);
+        assert!(!pool.can_reserve(2));
+
+        pool.release(shared, false);
+        let KvPageCounts {
+            live,
+            idle_cached,
+            free,
+        } = pool.page_counts();
+        assert_eq!((live, idle_cached, free), (1, 1, 1));
+        assert!(pool.can_reserve(2));
+        assert!(!pool.can_reserve(3));
+
+        pool.retain(shared, false);
+        assert!(!pool.can_reserve(2));
+        pool.release(shared, true);
+        pool.release(shared, true);
+        assert_eq!(pool.page_counts().live, 2);
+        pool.release(shared, false);
+        pool.release(exclusive, false);
+        assert_eq!(pool.page_counts().free, 3);
+        assert!(pool.can_reserve(3));
     }
 
     #[test]

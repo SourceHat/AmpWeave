@@ -60,6 +60,9 @@ its first prefill forward, and `prefill_wait_ms` including waits before
 later chunks. Both exclude time spent in the request's prefill forwards.
 The `meshify_prefill_wait_us_total` counter sums these waits across
 requests, so simultaneous waits count separately.
+`meshify_kv_pages` reports physical pages reserved by live requests,
+held only by idle cache entries, or completely free. Shared pages count
+once, and the three values come from the same scheduler turn.
 The default AWQ projection is the eager reference. The private
 `--projection marlin` candidate is faster but has not cleared exact token
 parity. `--projection eager-fp32` is a diagnostic eager route that requests
