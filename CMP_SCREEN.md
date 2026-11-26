@@ -356,6 +356,23 @@ configurations and schedules, not a paired speed comparison.
 An 80 ms forward mean does not establish a client p95 pass.
 Receipts: `forward-load-audit/`.
 
+A separate screen uses the exact 16K fixed batch capture with
+two decoders and 256-token prefill chunks. Holding both decoders
+active throughout the prefill window, adding enough decode-only
+steps to reach an 80 ms mean at the recorded costs would take
+29.7-29.9 s for the controls and 26.6 s with the wider 16K path.
+The latter would need about 23% less mixed forward time, or
+decode-only steps of at most 47.3 ms instead of 63.4 ms, to fit
+both limits at this overlap. Even the fastest observed decode-only
+step leaves the wide arm above 16 s in the model.
+
+The first 8K of the same capture also misses its 8 s budget in
+this model. The live replay can behave differently because a
+decoder may finish while prefill is underway, and the client
+TPOT covers the complete reply. These are conditional estimates
+for choosing a trial, with no new device timings.
+Receipt: `prefill-budget-screen/screen.json`.
+
 The scheduler now checks physical capacity before evicting cached pages.
 In a deliberately small 3,072-token pool, a queued request could not fit
 until another request finished. The old scheduler evicted a prefix on
