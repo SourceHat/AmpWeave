@@ -1,10 +1,13 @@
-use crate::protocol::{Options, StopFilter, parse_tools};
+use crate::{
+    protocol::{Options, StopFilter, parse_tools},
+    sampling::Sampler,
+};
 use anyhow::{Context, Result, ensure};
 use meshify_core::{
     chat::{ChatTokenizer, QwenDecodeStream, ToolCall},
     scheduler::{Batch, KvPageCounts, Pending, Reject, RequestId, Scheduler, ScoreRow},
 };
-use rand::{Rng, SeedableRng};
+use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
 use std::{
@@ -222,45 +225,6 @@ impl<'a> Running<'a> {
     }
 }
 
-fn sample(values: &[f32], options: &Options, rng: &mut ChaCha8Rng) -> Result<u32> {
-    ensure!(
-        !values.is_empty() && values.iter().all(|v| v.is_finite()),
-        "invalid logits"
-    );
-    let best = values
-        .iter()
-        .enumerate()
-        .reduce(|a, b| if a.1 >= b.1 { a } else { b })
-        .unwrap();
-    if options.temperature == 0. {
-        return Ok(best.0.try_into()?);
-    }
-    let mut order = (0..values.len()).collect::<Vec<_>>();
-    order.sort_unstable_by(|&a, &b| values[b].total_cmp(&values[a]).then(a.cmp(&b)));
-    let weights = order
-        .iter()
-        .map(|&i| ((values[i] - *best.1) as f64 / options.temperature).exp())
-        .collect::<Vec<_>>();
-    let target = weights.iter().sum::<f64>() * options.top_p;
-    let mut keep = 0.;
-    let mut span = 0;
-    for &w in &weights {
-        keep += w;
-        span += 1;
-        if keep >= target {
-            break;
-        }
-    }
-    let mut point = rng.random::<f64>() * keep;
-    for (&i, w) in order[..span].iter().zip(weights) {
-        point -= w;
-        if point < 0. {
-            return Ok(i.try_into()?);
-        }
-    }
-    Ok(order[span - 1].try_into()?)
-}
-
 fn accept<'a>(
     command: Command,
     chat: &'a ChatTokenizer,
@@ -305,6 +269,7 @@ pub fn run(
     metrics: Arc<Metrics>,
 ) -> Result<()> {
     let mut requests = BTreeMap::new();
+    let mut sampler = Sampler::default();
     let mut draining = false;
     loop {
         for _ in 0..64 {
@@ -439,7 +404,12 @@ pub fn run(
         for (id, row) in result {
             let state = requests.get_mut(&id).context("unknown logit row")?;
             let token = match row {
-                ScoreRow::Logits(values) => sample(&values, &state.options, &mut state.rng)?,
+                ScoreRow::Logits(values) => sampler.sample(
+                    &values,
+                    state.options.temperature,
+                    state.options.top_p,
+                    &mut state.rng,
+                )?,
                 ScoreRow::Greedy(token) => {
                     ensure!(
                         state.options.temperature == 0.,

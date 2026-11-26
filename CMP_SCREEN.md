@@ -33,6 +33,25 @@ the result to justify concurrent reads. The final code leaves
 that pack serial and verifies the same seal. No GPU warmup or
 serving latency is included. Receipts: `snapshot-verify-parallel/`.
 
+## Sampled token selection on CPU
+
+The GPU owner thread now ranks logits with a stable radix sort and
+reuses its buffers across requests. Logit order, ties by token ID,
+floating-point accumulation and seeded draws stay the same.
+
+| Synthetic 151,936-logit row | Original sampler | New sampler | CPU time reduction |
+| --- | ---: | ---: | ---: |
+| Peaked | 8.50 ms | 3.39 ms | 60.1% |
+| Spread, top-p 1.0 | 8.60 ms | 3.85 ms | 55.2% |
+| Many ties | 8.02 ms | 3.51 ms | 56.3% |
+
+Each row uses two controls and two candidates in A-B-B-A order on
+one pinned CPU, with 192 decisions per wave. All 1,152 candidate
+choices matched the original sampler and control drift was below
+0.5%. This measures only CPU sampling, with no GPU forward, logit
+transfer, or streaming. Greedy mode uses the same path as before.
+Receipts and benchmark source: `sampling-sort/`.
+
 ## Exact AWQ eager unpacking
 
 The eager reference now unpacks eight adjacent AWQ values per thread and
