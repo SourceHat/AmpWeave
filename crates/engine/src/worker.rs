@@ -79,6 +79,9 @@ pub struct Done {
 #[derive(Debug, Default, Serialize)]
 pub struct Times {
     pub queue_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_prefill_wait_ms: Option<f64>,
+    pub prefill_wait_ms: f64,
     pub prefill_ms: f64,
     pub decode_ms: f64,
 }
@@ -99,6 +102,7 @@ pub struct Metrics {
     pub active: AtomicU64,
     pub tokenization_us: AtomicU64,
     pub queue_us: AtomicU64,
+    pub prefill_wait_us: AtomicU64,
     pub prefill_us: AtomicU64,
     pub decode_us: AtomicU64,
     pub delivery_events: AtomicU64,
@@ -124,6 +128,7 @@ struct Running<'a> {
     admitted: Option<oneshot::Sender<std::result::Result<(), Reject>>>,
     output: mpsc::Sender<Frame>,
     seen: Instant,
+    prefill_ready_at: Option<Instant>,
     prompt: usize,
     cached: usize,
     decoder: QwenDecodeStream<'a>,
@@ -145,6 +150,7 @@ impl<'a> Running<'a> {
             admitted: Some(req.admitted),
             output: req.output,
             seen: req.queued_at,
+            prefill_ready_at: None,
             prompt: req.pending.prompt.len(),
             cached: 0,
             decoder: chat.decoder(),
@@ -322,7 +328,12 @@ pub fn run(
             let state = requests
                 .get_mut(&admission.id)
                 .context("missing admitted request")?;
-            state.timing.queue_ms = state.seen.elapsed().as_secs_f64() * 1000.;
+            let admitted_at = Instant::now();
+            state.timing.queue_ms = admitted_at
+                .saturating_duration_since(state.seen)
+                .as_secs_f64()
+                * 1000.;
+            state.prefill_ready_at = Some(admitted_at);
             state.cached = admission.cached_tokens;
             metrics
                 .queue_us
@@ -373,7 +384,8 @@ pub fn run(
                 return Err(error);
             }
         };
-        let elapsed = start.elapsed();
+        let finished = Instant::now();
+        let elapsed = finished.saturating_duration_since(start);
         let n = batch.items.iter().filter(|w| w.logits).count();
         ensure!(
             result.len() == n,
@@ -387,6 +399,17 @@ pub fn run(
         for work in &batch.items {
             let state = requests.get_mut(&work.id).context("missing live request")?;
             if work.prefill {
+                if let Some(ready_at) = state.prefill_ready_at {
+                    let waited = start.saturating_duration_since(ready_at);
+                    let wait_ms = waited.as_secs_f64() * 1000.;
+                    state.timing.first_prefill_wait_ms.get_or_insert(wait_ms);
+                    state.timing.prefill_wait_ms += wait_ms;
+                    metrics
+                        .prefill_wait_us
+                        .fetch_add(waited.as_micros() as u64, Relaxed);
+                }
+                // The final prefill chunk produces logits; it won't wait for another chunk.
+                state.prefill_ready_at = (!work.logits).then_some(finished);
                 state.timing.prefill_ms += elapsed.as_secs_f64() * 1000.;
                 metrics.prefill_us.fetch_add(us, Relaxed);
             } else {

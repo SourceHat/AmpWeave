@@ -73,6 +73,8 @@ pub struct Observation {
     pub output_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub server_queue_ms: Option<f64>,
+    pub server_first_prefill_wait_ms: Option<f64>,
+    pub server_prefill_wait_ms: Option<f64>,
     pub server_prefill_ms: Option<f64>,
     pub server_decode_ms: Option<f64>,
     pub correct: bool,
@@ -98,6 +100,8 @@ impl Observation {
             output_tokens: None,
             cached_tokens: None,
             server_queue_ms: None,
+            server_first_prefill_wait_ms: None,
+            server_prefill_wait_ms: None,
             server_prefill_ms: None,
             server_decode_ms: None,
             correct: false,
@@ -217,10 +221,15 @@ async fn stream(
                 .or(obs.cached_tokens);
         }
         if let Some(timing) = payload.get("timings") {
-            obs.server_queue_ms = timing["queue_ms"]
-                .as_f64()
-                .filter(|ms| ms.is_finite() && *ms >= 0.)
-                .or(obs.server_queue_ms);
+            let delay = |key: &str| {
+                timing[key]
+                    .as_f64()
+                    .filter(|ms| ms.is_finite() && *ms >= 0.)
+            };
+            obs.server_queue_ms = delay("queue_ms").or(obs.server_queue_ms);
+            obs.server_first_prefill_wait_ms =
+                delay("first_prefill_wait_ms").or(obs.server_first_prefill_wait_ms);
+            obs.server_prefill_wait_ms = delay("prefill_wait_ms").or(obs.server_prefill_wait_ms);
             obs.server_prefill_ms = timing["prefill_ms"].as_f64().or(obs.server_prefill_ms);
             obs.server_decode_ms = timing["decode_ms"].as_f64().or(obs.server_decode_ms);
         }
@@ -525,7 +534,7 @@ mod tests {
         let usage = if case == "bad_usage" {
             r#"data: {"choices":[],"usage":{"prompt_tokens":127,"completion_tokens":2}}"#
         } else if case == "text" {
-            r#"data: {"choices":[],"usage":{"prompt_tokens":128,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":64}},"timings":{"queue_ms":12.5}}"#
+            r#"data: {"choices":[],"usage":{"prompt_tokens":128,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":64}},"timings":{"queue_ms":12.5,"first_prefill_wait_ms":8.25,"prefill_wait_ms":25.5}}"#
         } else {
             r#"data: {"choices":[],"usage":{"prompt_tokens":128,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":64}}}"#
         };
@@ -639,6 +648,14 @@ mod tests {
                 );
                 assert_eq!(result.visible_events, if case == "tool" { 3 } else { 1 });
                 assert_eq!(result.server_queue_ms, (case == "text").then_some(12.5));
+                assert_eq!(
+                    result.server_first_prefill_wait_ms,
+                    (case == "text").then_some(8.25)
+                );
+                assert_eq!(
+                    result.server_prefill_wait_ms,
+                    (case == "text").then_some(25.5)
+                );
             }
         }
         let config = Arc::new(ClientConfig {

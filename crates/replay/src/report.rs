@@ -35,6 +35,10 @@ pub struct ClassStats {
     pub ttft_limit_ms: Option<f64>,
     pub server_queue_samples: usize,
     pub p95_server_queue_ms: Option<f64>,
+    pub server_first_prefill_wait_samples: usize,
+    pub p95_server_first_prefill_wait_ms: Option<f64>,
+    pub server_prefill_wait_samples: usize,
+    pub p95_server_prefill_wait_ms: Option<f64>,
     pub cache_samples: usize,
     pub cache_hits: usize,
     pub cached_prompt_tokens: u64,
@@ -46,6 +50,8 @@ struct ClassSamples {
     offered: usize,
     ttft_ms: Vec<f64>,
     server_queue_ms: Vec<f64>,
+    server_first_prefill_wait_ms: Vec<f64>,
+    server_prefill_wait_ms: Vec<f64>,
     cache_samples: usize,
     cache_hits: usize,
     cached_prompt_tokens: u64,
@@ -151,6 +157,12 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
         if let Some(ms) = row.server_queue_ms {
             cell.server_queue_ms.push(ms);
         }
+        if let Some(ms) = row.server_first_prefill_wait_ms {
+            cell.server_first_prefill_wait_ms.push(ms);
+        }
+        if let Some(ms) = row.server_prefill_wait_ms {
+            cell.server_prefill_wait_ms.push(ms);
+        }
         let output = row.output_tokens.unwrap_or(0);
         output_total += output;
         if let Some(dt) = row.tpot_ms().filter(|x| *x > 0.) {
@@ -203,6 +215,13 @@ pub fn summarize(receipt: &RunReceipt, rows: &[Observation]) -> Report {
                     ttft_limit_ms: class.ttft_slo_ms(),
                     server_queue_samples: samples.server_queue_ms.len(),
                     p95_server_queue_ms: quantile(samples.server_queue_ms, 0.95),
+                    server_first_prefill_wait_samples: samples.server_first_prefill_wait_ms.len(),
+                    p95_server_first_prefill_wait_ms: quantile(
+                        samples.server_first_prefill_wait_ms,
+                        0.95,
+                    ),
+                    server_prefill_wait_samples: samples.server_prefill_wait_ms.len(),
+                    p95_server_prefill_wait_ms: quantile(samples.server_prefill_wait_ms, 0.95),
                     cache_samples: samples.cache_samples,
                     cache_hits: samples.cache_hits,
                     cached_prompt_tokens: samples.cached_prompt_tokens,

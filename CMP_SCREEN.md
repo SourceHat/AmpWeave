@@ -791,6 +791,15 @@ Receipts: `exl3-kv-event-card1-96s-traced/`,
 receipts: `exl3-kv-warm-heldout-card1-seed77143-control/` and
 `exl3-kv-warm-first-card1-seed77143-retry-traced/`. All are unscored.
 
+The 88-second return on the short development replay had an
+8,192-token hit in both arms. Queue and prefill forwards account
+for 0.41 s of the control's 3.73 s to first output, leaving 3.31 s
+outside those counters. With priority, those same counters account
+for 0.45 s of 0.46 s. The engine and Rust replay now measure time
+from admission to the first prefill forward and the gaps between
+its prefill forwards. Older receipts report these fields as
+unavailable. The isolated repeat is built; it has no live results.
+
 ### Single-request resident EXL3 dot
 
 The layer-0 operator compares C1 resident weights against the

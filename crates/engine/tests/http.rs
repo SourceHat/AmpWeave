@@ -50,7 +50,8 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
         }))?,
     )?;
     let tokenizer = Arc::new(ChatTokenizer::load(dir.path())?);
-    let scheduler = Scheduler::new(16, 128, 2, 48)?;
+    let mut scheduler = Scheduler::new(16, 256, 2, 160)?;
+    scheduler.set_chunks(128, 128)?;
     let (tx, rx) = mpsc::channel(32);
     let metrics = Arc::new(Metrics::default());
     metrics.ready.store(true, Release);
@@ -61,7 +62,7 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
         tokenizer.clone(),
         tx.clone(),
         "fixture".into(),
-        48,
+        160,
         "mock",
         Some("fixture-key"),
         metrics,
@@ -94,8 +95,15 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
     assert_eq!(result["choices"][0]["finish_reason"], "stop");
     assert_eq!(result["usage"]["prompt_tokens"], 1);
     assert_eq!(result["usage"]["completion_tokens"], 3);
+    let first_wait = result["timings"]["first_prefill_wait_ms"].as_f64().unwrap();
+    assert!(first_wait >= 0.);
+    assert_eq!(
+        result["timings"]["prefill_wait_ms"].as_f64(),
+        Some(first_wait)
+    );
 
     let mut stream = body.clone();
+    stream["messages"][0]["content"] = json!(vec!["hello"; 129].join(" "));
     stream["stream"] = json!(true);
     stream["stream_options"] = json!({"include_usage":true});
     stream["stop"] = json!(" end");
@@ -108,9 +116,18 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
     assert!(sse.contains("\"content\":\"answer\"") && sse.ends_with("data: [DONE]\n\n"));
     assert!(!sse.contains("\"content\":\"end\""));
     assert!(sse.contains("\"completion_tokens\":2"));
+    assert!(sse.contains("\"prompt_tokens\":129"));
+    let usage = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|frame| frame.get("timings").is_some())
+        .expect("usage timing frame");
+    let first_wait = usage["timings"]["first_prefill_wait_ms"].as_f64().unwrap();
+    assert!(usage["timings"]["prefill_wait_ms"].as_f64().unwrap() >= first_wait);
 
     let mut over = body.clone();
-    over["max_completion_tokens"] = json!(48);
+    over["max_completion_tokens"] = json!(160);
     assert_eq!(make(&over).send().await?.status(), 400);
     over = body;
     over["logprobs"] = json!(true);

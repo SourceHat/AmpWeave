@@ -150,6 +150,7 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
         ("active", &m.active),
         ("tokenization_us_total", &m.tokenization_us),
         ("queue_us_total", &m.queue_us),
+        ("prefill_wait_us_total", &m.prefill_wait_us),
         ("prefill_us_total", &m.prefill_us),
         ("decode_us_total", &m.decode_us),
         ("delivery_events_total", &m.delivery_events),
