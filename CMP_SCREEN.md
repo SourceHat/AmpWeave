@@ -165,10 +165,27 @@ below 0.11%; candidate peak was 21,796 MiB in both loads.
 | Held-out prose decode | 21.00 / 21.02 tok/s | 21.73 / 21.71 tok/s | 3.45% / 3.27% |
 
 Computed 8K and 16K prefill improved by 0.85-1.15%. Peer GPUs
-were active, so these remain unscored fixed traces. Test at four
-concurrent requests before offering 4 GiB for serving; the serving
-cap remains 3,072 MiB.
+were active, so these remain unscored fixed traces.
 Receipt: `awq-resident-budget-confirm/cmp0-d8d56150/`.
+
+The four-request A-B-A used six short and two held-out 2K waves.
+The trace auditor verified ordered membership and shared decode
+turns. All 2,304 greedy choices and stopping positions matched
+against both controls. Both budgets used four slots, 49,152 KV
+tokens and 250 W; they peaked at 20,804/21,796 MiB.
+
+| Aggregate fixed decode | 3 GiB, A1 / A2 | 4 GiB, B1 | Gain vs A1 / A2 |
+| --- | ---: | ---: | ---: |
+| Short code | 85.00 / 84.96 tok/s | 87.89 tok/s | 3.39% / 3.45% |
+| Short prose | 84.74 / 84.78 tok/s | 87.69 tok/s | 3.48% / 3.43% |
+| Held-out code | 84.49 / 84.51 tok/s | 87.40 tok/s | 3.44% / 3.41% |
+| Held-out prose | 84.32 / 84.40 tok/s | 87.30 tok/s | 3.54% / 3.43% |
+
+Control drift stayed below 0.11%; median computed 2K prefill
+gained 1.11-1.16%. This run also had peer GPUs active and one
+candidate load. The private 4 GiB serving trial is ready for
+lifecycle checks. The main serving cap stays at 3,072 MiB.
+Receipt: `awq-resident-c4/cmp0-075cc4dd/`.
 
 ## Prefix admission under pressure
 
