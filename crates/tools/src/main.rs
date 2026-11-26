@@ -1,5 +1,6 @@
 mod comparator;
 mod fixed_replays;
+mod forward_load;
 mod gpu;
 mod native;
 mod process;
@@ -34,6 +35,7 @@ enum Tool {
     VerifyReference(replay::Reference),
     CompareTraces(traces::Compare),
     CompareFixedReplays(fixed_replays::Compare),
+    AuditForwards(forward_load::Audit),
 }
 
 #[tokio::main]
@@ -46,6 +48,7 @@ async fn main() -> Result<()> {
         Tool::VerifyReference(args) => replay::verify_reference(&args).await,
         Tool::CompareTraces(args) => traces::compare(&args),
         Tool::CompareFixedReplays(args) => fixed_replays::compare(&args),
+        Tool::AuditForwards(args) => forward_load::audit(&args),
     }
 }
 

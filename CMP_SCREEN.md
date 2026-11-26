@@ -340,6 +340,22 @@ accounted for 58 ms of kernel time, GEMM and its reductions for 69 ms,
 and paged attention for 26 ms. These are instrumented diagnostics.
 See `exl3-mixed-nvtx/range-kernels.csv` and `exl3-mixed-nvtx/range-gpu.csv`.
 
+The forward counters also bound what it would take to hit an 80 ms
+mean per decode row at the observed mix. In the earlier 0.125 req/s
+EXL3 control, the mean was 92.5 ms, 18.5% of decode rows shared a
+batch with prefill, and those mixed batches would need about 39%
+less time if everything else stayed fixed. Two-decoder batches
+averaged 72.9 ms alone and 170.3 ms with prefill, which occupied
+21.6% of their turns. Four-decoder batches with no prefill already
+averaged 81.9 ms in that run.
+
+The resident weight and exclusive reclaim run was closer to the
+modeled mean target: 81.0 ms and 13.6% mixed rows. It still had
+105.8 ms client p95 time per token. These are separate historical
+configurations and schedules, not a paired speed comparison.
+An 80 ms forward mean does not establish a client p95 pass.
+Receipts: `forward-load-audit/`.
+
 The scheduler now checks physical capacity before evicting cached pages.
 In a deliberately small 3,072-token pool, a queued request could not fit
 until another request finished. The old scheduler evicted a prefix on

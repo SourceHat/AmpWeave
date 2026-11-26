@@ -160,3 +160,6 @@ receipts. Use `meshify-tools verify-reference --endpoint URL --model NAME`
 with a local comparator that exposes `/tokenize` to check prompt IDs, and
 `meshify-tools compare-traces BASELINE CANDIDATE` to find the first differing
 greedy token in a pair of engine traces.
+`meshify-tools audit-forwards RUN_DIR` reads the two saved metrics
+snapshots and separates decode-only forward time from batches that
+also process prompts. Its fixed-mix estimate does not measure client p95.
