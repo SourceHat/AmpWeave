@@ -191,9 +191,35 @@ two decoders finished, then returned HARBOR from an uncached 8K
 retry. All six feature requests passed: 32,704-token retrieval,
 the four-slot wave, and a native tool call. A clean reload gave the
 same uncached reply. Both loads drained and sampled 21,796 MiB
-at 250 W, 732 MiB below the cap. The main serving cap remains 3 GiB;
-an independent C4 repeat is still pending.
+at 250 W, 732 MiB below the cap. The main serving cap remains 3 GiB.
 Receipt: `cmp0-075cc4dd-awq-resident-features/`.
+
+The independent C4 A-B-B-A then matched 2,816 greedy choices and
+stopping positions per pair. Both candidates gained at every decode
+cell, each with 21,796 MiB sampled peak at 250 W. Control drift
+was at most 0.38% and computed 2K prefill gained 0.61-1.04%.
+
+| Aggregate decode | 3 GiB, A1 / A2 | 4 GiB, B1 / B2 | Paired gain |
+| --- | ---: | ---: | ---: |
+| Short code | 85.00 / 84.68 tok/s | 87.77 / 87.58 tok/s | 3.26% / 3.42% |
+| Short prose | 84.77 / 84.52 tok/s | 87.49 / 87.35 tok/s | 3.21% / 3.35% |
+| Held-out code | 84.41 / 84.23 tok/s | 87.26 / 86.97 tok/s | 3.38% / 3.25% |
+| Held-out prose | 84.32 / 84.01 tok/s | 87.08 / 86.82 tok/s | 3.28% / 3.35% |
+
+These remain peer-present diagnostics. Carry the 4 GiB option to
+the private branch for parity with the current loader.
+Receipt: `awq-resident-c4-confirm/cmp0-fecfafa2/`.
+
+The guarded forward port at `5273d7b` on
+`perf/awq-resident-integration` keeps the typed loader and zero
+default. The native build includes SM80 and SM120, and all 28
+workspace tests passed. On the 74-SM SM80 CMP it matched 2,032
+archived choices and stops at 4 GiB and another 496 at 3 GiB.
+It repeated mixed cancellation, uncached 8K recovery, 32K retrieval,
+four slots, native tools, and clean reload. Both 4 GiB loads peaked
+at 21,796 MiB. These are correctness checks; main remains capped at
+3 GiB. Receipts: `awq-resident-integration-parity/cmp0-fecfafa2/`
+and `cmp0-fecfafa2-awq-integration-features/`.
 
 ## Prefix admission under pressure
 
@@ -1324,3 +1350,34 @@ the packed MLP dot kernel, which used 35.28 ms by itself. Use the
 profile to choose the next operator probe; these instrumented and
 peer-present times are unscored. Peak sampled 20,706 MiB.
 Receipt: `exl3-wide-stack-profile/cmp0-075cc4dd/final-review.json`.
+
+An offline audit of the same trace matched all 40 layers in each
+of the 64 mixed turns. The two largest GEMMs were gate and up:
+32.53 ms combined through 8K and 32.37 ms above 8K. Reconstructing
+their weights took another 24.43/24.30 ms. The down projection
+used its existing cuBLASLt route and took 17.61/17.53 ms in GEMM.
+This directs the next operator comparison at joining gate and up
+without changing their output. Receipt: `exl3-wide-stack-projection-audit/`.
+
+Two layer-0 operator screens followed the profile:
+
+| Change | Correctness | Timing against both controls |
+| --- | --- | --- |
+| Stage FP32 activations in the retired packed scratch, pure C2 | All 12,533,760 FP32 partials and 239,616 FP16 outputs matched | 0.53-0.65% faster against each projection's faster control |
+| Join the 258-row gate and up GEMMs | All 26,947,584 FP16 outputs matched | 0.888 ms vs 0.859/0.871 ms, 1.95-3.48% slower |
+
+The activation variant used the same registers and shared memory
+with no spills. The joined timing excluded weight packing,
+reconstruction, and gated activation. Neither cleared the
+operator screen. Keep the existing kernels. Unscored receipts:
+`exl3-activation-stage/cmp0-fecfafa2-layer0-c2/` and
+`exl3-gate-up-concat/cmp0-fecfafa2-layer0/`.
+
+In all 17 pure C2 turns of the archived profile, rebuilding Q and
+O weights took 9.15 ms per turn. A Q or O FP16 matrix needs 50 MiB
+with its packed copy retained for single-row decode. An extra GiB
+could hold 20 such matrices, avoiding an estimated 2.29 ms of
+reconstruction per turn. This estimate does not include the cost
+of giving up the extra MLP residents at a fixed budget. Compare
+the two selections at 4 GiB with exact outputs before serving.
+Receipt: `exl3-pure-c2-projection-audit/`.
