@@ -78,7 +78,9 @@ reconstructed FP16 MLP weights on the device and release their packed
 copies. The budget counts the net extra memory, and the startup check
 includes it alongside the existing KV pool and workspace. These settings
 require the 14B EXL3 multi-row profile with four slots and ordinary
-attention on a 74-SM SM80 device. The default is zero.
+attention on a 74-SM SM80 device. The default is zero. The metric
+`meshify_exl3_resident_prefill_batches_total` counts batches that used a
+resident matrix in prefill.
 With that mode and `--mixed-chunk 256`, `serve --exl3-wide-prefill`
 opts into a wider attention tile for a batch with two decode tokens and
 one 256-token prefill chunk. Every history must be at or below 8,192

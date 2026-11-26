@@ -157,6 +157,10 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
         ("cached_prompt_tokens_total", &m.cached),
         ("computed_prompt_tokens_total", &m.computed),
         ("exl3_wide_prefill_batches_total", &m.wide_prefill_batches),
+        (
+            "exl3_resident_prefill_batches_total",
+            &m.resident_prefill_batches,
+        ),
     ] {
         let _ = writeln!(&mut out, "meshify_{name} {}", number.load(Relaxed));
     }
