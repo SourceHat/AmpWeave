@@ -90,6 +90,12 @@ Each group of that many fixture lines needs the same output step count.
 The trace fills every prompt before issuing the first decode batch and
 records the actual number of rows at every step. Use HTTP replay for
 natural arrivals and stopping.
+
+For fixed batch replays, `meshify-tools compare-fixed-replays BASELINE CANDIDATE`
+checks that batch and score rows align, then reports changed logit fingerprints,
+greedy choices, runner-up IDs and the closest or most narrowed score gaps.
+Use receipts pinned to the same capture. This compares recorded top scores;
+it does not bound changes to the rest of the vocabulary.
 Use `meshify-replay trace-cases --model-dir PATH --out PATH MANIFEST...`
 to export verified prompt IDs from replay fixtures.
 

@@ -1,4 +1,5 @@
 mod comparator;
+mod fixed_replays;
 mod gpu;
 mod native;
 mod process;
@@ -32,6 +33,7 @@ enum Tool {
     Sweep(replay::Sweep),
     VerifyReference(replay::Reference),
     CompareTraces(traces::Compare),
+    CompareFixedReplays(fixed_replays::Compare),
 }
 
 #[tokio::main]
@@ -43,6 +45,7 @@ async fn main() -> Result<()> {
         Tool::Sweep(args) => replay::sweep(&args).await,
         Tool::VerifyReference(args) => replay::verify_reference(&args).await,
         Tool::CompareTraces(args) => traces::compare(&args),
+        Tool::CompareFixedReplays(args) => fixed_replays::compare(&args),
     }
 }
 

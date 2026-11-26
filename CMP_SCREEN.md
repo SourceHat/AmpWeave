@@ -943,3 +943,13 @@ request; both concurrently decoding requests stayed bit exact.
 Checked CPU tests cover the 8K and 16K boundaries and page writes.
 This supports a held-out live screen, with no change to defaults.
 Unscored receipt: `exl3-wide-history-fixed/card0-16k/`.
+
+Auditing the same fixed replay also matched every runner-up ID. On
+the 16K request, the largest relative gap narrowing occurred at
+output 34 (0.05296 to 0.01655). The closest changed row was output 84
+(0.00854 to 0.00980), where the gap widened. Both controls are bit
+exact. The short live fixture's eight-token cap cannot exercise
+those later positions; a separate 96-token development replay
+covers them without rerunning all 192 steps. This observation is
+about the recorded top scores, not a bound on every logit.
+Receipt: `exl3-wide-history-margin-audit/`.
