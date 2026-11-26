@@ -1255,6 +1255,29 @@ at 20,678 MiB at 250 W.
 
 The stack beat both controls in all 64 eligible batches. Control
 drift was at most 0.38%; decode and mixed C1 varied by less than
-0.4%. Neither projection change ran in pure prefill. Keep this as
-an unscored lead for a held-out live comparison against wide only.
+0.4%. Neither projection change ran in pure prefill.
 Receipt: `exl3-wide-kernel-stack/cmp0-d8d56150/`.
+
+A held-out live A-B-A then ran three waves per load. Every wave
+had 64 wide batches and 32 above 8K, with both projection changes
+active in all 64 candidate batches and none in the controls. All
+27 requests completed. The nine matched replies, stop reasons, and
+token counts were exact across loads, with zero cold prefix reuse.
+
+| Median across three live waves | Wide only, A1 / A2 | Wide plus prefill stack | Reduction vs A1 / A2 |
+| --- | ---: | ---: | ---: |
+| Cold 16K first token | 9.705 / 9.658 s | 9.378 s | 3.36% / 2.90% |
+| Mean forward time with two decoders and prefill | 150.50 / 150.69 ms | 146.29 ms | 2.80% / 2.92% |
+| Wave p95 client time per output token | 111.30 / 111.45 ms | 109.24 ms | 1.86% / 1.99% |
+| Wave p95 visible stream gap | 167.63 / 167.12 ms | 162.71 ms | 2.93% / 2.64% |
+
+All loads sampled 20,678 MiB at 250 W. This is an unscored TTFT
+lead with peer GPUs active and one candidate load. Client TPOT
+still misses the 80 ms target. Recalculating the fixed-overlap
+budget with the faster kernels still requires about 20% less
+mixed time, or pure C2 turns of at most 49.21 ms instead of 63.07
+ms, to meet both 80 ms mean during prefill and the 16 s deadline.
+This model does not predict client p95. Profile the remaining
+kernel costs before trying cadence alone.
+Receipts: `exl3-wide-kernel-stack-live/cmp0-075cc4dd/` and
+`prefill-budget-wide-stack/screen.json`.
