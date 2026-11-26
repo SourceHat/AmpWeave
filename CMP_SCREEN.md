@@ -1063,6 +1063,31 @@ the traced shapes. They do not qualify throughput or change the
 default. Receipts: `exl3-resident-product-parity/cmp0-c65a357d-c1/`
 and `exl3-resident-product-parity/cmp0-c65a357d-c4/`.
 
+The packaged C4 speed check then compared 24 and 32 resident
+matrices in four cooled loads on CMP 0. Each arm started at
+45 C with a 250 W limit; peaks were 20,678 and 21,670 MiB.
+All 2,816 greedy choices matched between the paired arms.
+
+| C4 fixed trace, median per request | 3 GiB, A1 / A2 | 4 GiB, B1 / B2 | Paired gain |
+| --- | ---: | ---: | ---: |
+| Short decode | 15.37 / 15.31 tok/s | 15.81 / 15.78 tok/s | 2.87% / 3.06% |
+| Held-out decode | 15.23 / 15.21 tok/s | 15.72 / 15.71 tok/s | 3.22% / 3.25% |
+
+Decode control drift was at most 0.35%; computed prefill was
+within 1.2%. This is an unscored fixed-shape check with peer
+GPUs active. It does not establish a mixed-load or comparator
+win. Receipt: `cmp0-f8402bce-resident-confirm-c4/`.
+
+At 4 GiB, the packaged server passed the lifecycle check on
+CMP 0. Cancelling prefill during a three-request batch let both
+decoders finish and left no active or queued work. An uncached 8K retry returned
+the expected answer. The server also passed 32,704-token retrieval,
+the four-slot wave and a native tool call. A clean reload returned
+the same 8K answer from a cold cache and shut down cleanly.
+Peak was 21,670 MiB before reload and 21,668 MiB after reload,
+both at 250 W. This was a feature check with peer GPUs active.
+Receipt: `cmp0-e3e96bb1-resident-features/`.
+
 ### cuBLAS algorithm for the EXL3 down projection
 
 A Rust diagnostic called the CUDA 13.1 cuBLASLt heuristic for actual
