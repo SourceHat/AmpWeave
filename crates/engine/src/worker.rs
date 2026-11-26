@@ -1,5 +1,5 @@
 use crate::{
-    protocol::{Options, StopFilter, parse_tools},
+    protocol::{Options, StopFilter, ToolStream, parse_tools},
     sampling::Sampler,
 };
 use anyhow::{Context, Result, ensure};
@@ -144,6 +144,11 @@ impl Metrics {
     }
 }
 
+enum ToolOutput {
+    Buffered(String),
+    Streaming(ToolStream),
+}
+
 struct Running<'a> {
     admitted: Option<oneshot::Sender<std::result::Result<(), Reject>>>,
     output: mpsc::Sender<Frame>,
@@ -154,7 +159,7 @@ struct Running<'a> {
     decoder: QwenDecodeStream<'a>,
     rng: ChaCha8Rng,
     stop: StopFilter,
-    tool_output: Option<String>,
+    tool_output: Option<ToolOutput>,
     options: Options,
     generated: u32,
     timing: Times,
@@ -165,7 +170,13 @@ impl<'a> Running<'a> {
         let mut options = req.options;
         let rng = ChaCha8Rng::seed_from_u64(options.seed.map_or_else(rand::random, |n| n as u64));
         let stop = StopFilter::new(std::mem::take(&mut options.stops));
-        let tool_output = (!options.tools.is_empty()).then(String::new);
+        let tool_output = (!options.tools.is_empty()).then(|| {
+            if options.stream {
+                ToolOutput::Streaming(ToolStream::default())
+            } else {
+                ToolOutput::Buffered(String::new())
+            }
+        });
         let state = Self {
             admitted: Some(req.admitted),
             output: req.output,
@@ -188,11 +199,15 @@ impl<'a> Running<'a> {
         if text.is_empty() {
             return true;
         }
-        if let Some(buf) = &mut self.tool_output {
-            buf.push_str(&text);
-            return true;
-        }
-        self.output.try_send(Frame::Text(text)).is_ok()
+        let visible = match &mut self.tool_output {
+            Some(ToolOutput::Buffered(buf)) => {
+                buf.push_str(&text);
+                return true;
+            }
+            Some(ToolOutput::Streaming(stream)) => stream.push(&text),
+            None => text,
+        };
+        visible.is_empty() || self.output.try_send(Frame::Text(visible)).is_ok()
     }
 
     fn done(mut self, id: RequestId, mut reason: &'static str) -> Result<bool> {
@@ -201,8 +216,11 @@ impl<'a> Running<'a> {
             return Ok(false);
         }
         let mut tools = vec![];
-        if let Some(text) = self.tool_output.take() {
-            let (visible, calls) = parse_tools(&text, &self.options.tools, id)?;
+        if let Some(output) = self.tool_output.take() {
+            let (visible, calls) = match output {
+                ToolOutput::Buffered(text) => parse_tools(&text, &self.options.tools, id)?,
+                ToolOutput::Streaming(stream) => stream.finish(&self.options.tools, id)?,
+            };
             if !self.send_text(visible) {
                 return Ok(false);
             }

@@ -267,12 +267,59 @@ impl StopFilter {
     }
 }
 
+const TOOL_OPEN: &str = "<tool_call>";
+
+#[derive(Default)]
+pub(crate) struct ToolStream {
+    pending: String,
+    space: usize,
+    raw_calls: Option<String>,
+}
+
+impl ToolStream {
+    pub(crate) fn push(&mut self, piece: &str) -> String {
+        if let Some(raw) = &mut self.raw_calls {
+            raw.push_str(piece);
+            return String::new();
+        }
+        self.pending.push_str(piece);
+        // Previously held text is whitespace followed by a possible opening tag.
+        let tail = &self.pending[self.space..];
+        if let Some(offset) = tail.find(TOOL_OPEN) {
+            let at = self.space + offset;
+            self.raw_calls = Some(self.pending.split_off(at));
+            self.pending.truncate(self.pending.trim_end().len());
+            return std::mem::take(&mut self.pending);
+        }
+        let tag = (1..TOOL_OPEN.len())
+            .rev()
+            .find(|&n| tail.ends_with(&TOOL_OPEN[..n]))
+            .unwrap_or(0);
+        let text_end = self.pending.len() - tag;
+        let ready = self.pending[self.space..text_end].trim_end().len();
+        if ready == 0 {
+            self.space = text_end;
+            return String::new();
+        }
+        let rest = self.pending.split_off(self.space + ready);
+        self.space = rest.len() - tag;
+        std::mem::replace(&mut self.pending, rest)
+    }
+
+    pub(crate) fn finish(self, tools: &[Value], id: u64) -> Result<(String, Vec<ToolCall>)> {
+        match self.raw_calls {
+            Some(raw) => parse_tools(&raw, tools, id),
+            None => Ok((self.pending, vec![])),
+        }
+    }
+}
+
 pub fn parse_tools(
     text: &str,
     tools: &[Value],
     request_id: u64,
 ) -> Result<(String, Vec<ToolCall>)> {
-    let Some((visible, mut rest)) = text.split_once("<tool_call>") else {
+    let Some((visible, mut rest)) = text.split_once(TOOL_OPEN) else {
         return Ok((text.to_owned(), vec![]));
     };
     let mut calls = Vec::new();
@@ -341,7 +388,7 @@ pub fn parse_tools(
             break;
         }
         rest = tail
-            .strip_prefix("<tool_call>")
+            .strip_prefix(TOOL_OPEN)
             .context("unexpected text after tool call")?;
     }
     Ok((visible.trim_end().to_owned(), calls))
@@ -389,5 +436,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn tool_stream_keeps_call_bytes_private_at_every_split() -> Result<()> {
+        let tools = [json!({"type":"function","function":{"name":"read"}})];
+        let raw_call = r#"<tool_call>{"name":"read","arguments":{"key":"x"}}</tool_call>"#;
+        let text = format!("Ready\n\u{3000}{raw_call}\n{raw_call}");
+        let (expected, calls) = parse_tools(&text, &tools, 4)?;
+        for (split, _) in text.char_indices() {
+            let mut stream = ToolStream::default();
+            let mut visible = stream.push(&text[..split]);
+            visible.push_str(&stream.push(&text[split..]));
+            assert_eq!(visible, expected);
+            let (rest, actual) = stream.finish(&tools, 4)?;
+            assert!(rest.is_empty());
+            assert_eq!(serde_json::to_value(actual)?, serde_json::to_value(&calls)?);
+        }
+        let mut stream = ToolStream::default();
+        assert_eq!(stream.push("Ready\n<tool_"), "Ready");
+        assert_eq!(stream.push("case>"), "\n<tool_case>");
+        assert_eq!(stream.push(" \n<tool_"), "");
+        let (tail, calls) = stream.finish(&tools, 4)?;
+        assert_eq!(tail, " \n<tool_");
+        assert!(calls.is_empty());
+
+        let mut stream = ToolStream::default();
+        assert_eq!(stream.push("Ready <tool_call>invalid"), "Ready");
+        assert!(stream.finish(&tools, 4).is_err());
+        Ok(())
     }
 }

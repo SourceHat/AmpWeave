@@ -125,6 +125,29 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
         .expect("usage timing frame");
     let first_wait = usage["timings"]["first_prefill_wait_ms"].as_f64().unwrap();
     assert!(usage["timings"]["prefill_wait_ms"].as_f64().unwrap() >= first_wait);
+
+    let mut with_tools = body.clone();
+    with_tools["stream"] = json!(true);
+    with_tools["tools"] = json!([{"type":"function","function":{"name":"read"}}]);
+    let sse = make(&with_tools)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let text: Vec<String> = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .filter_map(|frame| {
+            frame["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(text, ["answer", " end"]);
+    assert!(sse.ends_with("data: [DONE]\n\n"));
+
     let metrics = client
         .get(format!("{base}/metrics"))
         .bearer_auth("fixture-key")
