@@ -15,6 +15,23 @@ pub enum ScoreRow {
 pub const MAX_QUEUE: usize = 32;
 pub const QUEUE_LIMIT: Duration = Duration::from_secs(30);
 
+fn matching_prefix_pages(prompt: &[u32], cached: &[u32], page: usize) -> usize {
+    // A block contains only complete pages for both supported page sizes.
+    const BLOCK: usize = 1024;
+    let matched = prompt
+        .chunks_exact(BLOCK)
+        .zip(cached.chunks_exact(BLOCK))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    matched / page
+        + prompt[matched..]
+            .chunks_exact(page)
+            .zip(cached[matched..].chunks_exact(page))
+            .take_while(|(a, b)| a == b)
+            .count()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Page {
     index: u32,
@@ -300,18 +317,14 @@ impl Scheduler {
             };
             // The last prompt token must run to produce the first output logits.
             let last = req.prompt.len() - 1;
+            let first = req.prompt[0];
             let hit = self
                 .prefixes
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.scope == req.scope)
+                .filter(|(_, p)| p.scope == req.scope && p.tokens.first() == Some(&first))
                 .filter_map(|(index, p)| {
-                    let n = req.prompt[..last]
-                        .iter()
-                        .zip(p.tokens.iter())
-                        .take_while(|(a, b)| a == b)
-                        .count()
-                        / self.page_size;
+                    let n = matching_prefix_pages(&req.prompt[..last], &p.tokens, self.page_size);
                     (n > 0).then_some((n, index))
                 })
                 .max();
@@ -536,6 +549,23 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_comparison_never_reuses_a_partial_or_different_page() {
+        let prompt: Vec<u32> = (0..2304).collect();
+        for page in [16, 256] {
+            assert_eq!(matching_prefix_pages(&[], &prompt, page), 0);
+            assert_eq!(
+                matching_prefix_pages(&prompt[..1025], &prompt, page),
+                1024 / page
+            );
+            for i in [0, page - 1, page, page + 1, 1023, 1024, 1025] {
+                let mut cached = prompt.clone();
+                cached[i] = u32::MAX;
+                assert_eq!(matching_prefix_pages(&prompt, &cached, page), i / page);
+            }
+        }
+    }
 
     fn request(id: RequestId, n: usize, output: u32, scope: u8, at: Instant) -> Pending {
         Pending {

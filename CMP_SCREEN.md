@@ -124,6 +124,26 @@ decode-heavy capture, including the initial 2K prefill. In a separate
 19.9%, respectively. These profiles identify where to investigate; the
 instrumented times are excluded from the paired timing tables.
 
+### Prefix lookup on CPU
+
+The scheduler now skips prefixes whose first token differs and
+compares the remaining tokens in blocks of complete pages. The
+cache hit, tie order and physical page ownership stay the same.
+With 64 cached branches that share an 8K prefix, a CPU A-B-B-A
+microbenchmark measured the median time to admit a warm request:
+
+| Page tokens | Serial token comparison | Block comparison |
+| --- | ---: | ---: |
+| 16 | 150.7/151.0 us | 38.3/38.1 us |
+| 256 | 150.5/148.1 us | 36.2/36.6 us |
+
+Each cell has 1,000 samples per arm and the same cache hits. A
+plain page comparison slowed unrelated prompts, particularly for
+256-token pages. With the first-token filter, both cold medians
+improved and p95 stayed within 5% of the matched controls.
+These timings only cover the CPU scheduler, with no CUDA work.
+Receipts: `prefix-page-compare/`.
+
 ## Additional screens
 
 | Change | Observed result | Decision |
