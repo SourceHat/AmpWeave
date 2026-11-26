@@ -999,3 +999,12 @@ those later positions; a separate 96-token development replay
 covers them without rerunning all 192 steps. This observation is
 about the recorded top scores, not a bound on every logit.
 Receipt: `exl3-wide-history-margin-audit/`.
+
+The live screen now counts wide attention separately when a
+history exceeds 8,192 tokens. The archived fixed replay's
+32/64/32 wide batches split into 0/32/0 above that boundary.
+The live report requires the extension to run in each candidate
+wave, no extension in the controls, exact replies and stop
+reasons, and zero cold 16K prefix reuse. The launcher checks
+the GPU lease and matched power throughout. The instrumented
+build and offline checks passed; live results are still pending.
