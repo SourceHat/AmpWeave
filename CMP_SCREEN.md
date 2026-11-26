@@ -183,9 +183,17 @@ tokens and 250 W; they peaked at 20,804/21,796 MiB.
 
 Control drift stayed below 0.11%; median computed 2K prefill
 gained 1.11-1.16%. This run also had peer GPUs active and one
-candidate load. The private 4 GiB serving trial is ready for
-lifecycle checks. The main serving cap stays at 3,072 MiB.
+candidate load.
 Receipt: `awq-resident-c4/cmp0-075cc4dd/`.
+
+The isolated 4 GiB server passed mixed prefill cancellation while
+two decoders finished, then returned HARBOR from an uncached 8K
+retry. All six feature requests passed: 32,704-token retrieval,
+the four-slot wave, and a native tool call. A clean reload gave the
+same uncached reply. Both loads drained and sampled 21,796 MiB
+at 250 W, 732 MiB below the cap. The main serving cap remains 3 GiB;
+an independent C4 repeat is still pending.
+Receipt: `cmp0-075cc4dd-awq-resident-features/`.
 
 ## Prefix admission under pressure
 
