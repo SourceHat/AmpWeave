@@ -1053,6 +1053,16 @@ Computed prefill stayed within 1.3%; control drift was under 0.5%
 for decode. These loads sampled 20,676 versus 21,668 MiB with other
 GPUs active. Receipt: `exl3-dense-budget-confirm-card1-c1/`.
 
+The packaged residency option matched the prototype on CMP 0 at
+all three budgets: 132 greedy choices per budget with one request
+and 768 per budget with four. Within each pair, both builds also
+sampled the same peak VRAM. With four requests, peak was
+17,606 / 20,678 / 21,670 MiB at 0 / 3,072 / 4,096 MiB,
+respectively. These checks establish prototype-to-product parity on
+the traced shapes. They do not qualify throughput or change the
+default. Receipts: `exl3-resident-product-parity/cmp0-c65a357d-c1/`
+and `exl3-resident-product-parity/cmp0-c65a357d-c4/`.
+
 ### cuBLAS algorithm for the EXL3 down projection
 
 A Rust diagnostic called the CUDA 13.1 cuBLASLt heuristic for actual
