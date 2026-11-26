@@ -7,6 +7,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
+    thread,
 };
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
@@ -146,17 +147,68 @@ impl SnapshotSeal {
     }
 
     pub fn verify(&self, dir: &Path) -> Result<()> {
+        self.verify_with_split(dir, 256 << 20)
+    }
+
+    fn verify_with_split(&self, dir: &Path, parallel_min_bytes: u64) -> Result<()> {
         ensure!(
             self.schema == 1 && !self.repo.is_empty() && hexadecimal(&self.revision, 40),
             "invalid snapshot seal"
         );
+        let mut files = Vec::with_capacity(self.sha256.len());
         for (file, digest) in &self.sha256 {
             ensure!(hexadecimal(digest, 64), "invalid digest for {file}");
-            ensure!(
-                sha256_file(&local_file(dir, file)?)? == *digest,
-                "snapshot digest mismatch: {file}"
-            );
+            let (path, metadata) = local_file_metadata(dir, file)?;
+            files.push(SealFile {
+                name: file,
+                digest,
+                path,
+                bytes: metadata.len(),
+            });
         }
+
+        // Overlap comparable shards; a small tail cannot hide the cost of the largest read.
+        if let Some((index, largest)) = files.iter().enumerate().max_by_key(|(_, f)| f.bytes)
+            && files.iter().enumerate().any(|(i, f)| {
+                i != index && f.bytes >= parallel_min_bytes.max(largest.bytes.div_ceil(4))
+            })
+            && thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+        {
+            return thread::scope(|scope| {
+                let Ok(worker) =
+                    thread::Builder::new().spawn_scoped(scope, || files[index].verify())
+                else {
+                    return files.iter().try_for_each(SealFile::verify);
+                };
+                let local = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != index)
+                    .try_for_each(|(_, f)| f.verify());
+                let verified = worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("snapshot digest worker panicked"))?;
+                local.and(verified)
+            });
+        }
+        files.iter().try_for_each(SealFile::verify)
+    }
+}
+
+struct SealFile<'a> {
+    name: &'a str,
+    digest: &'a str,
+    path: PathBuf,
+    bytes: u64,
+}
+
+impl SealFile<'_> {
+    fn verify(&self) -> Result<()> {
+        ensure!(
+            sha256_file(&self.path)? == self.digest,
+            "snapshot digest mismatch: {}",
+            self.name
+        );
         Ok(())
     }
 }
@@ -175,6 +227,10 @@ pub struct Snapshot {
 }
 
 fn local_file(dir: &Path, file: &str) -> Result<PathBuf> {
+    Ok(local_file_metadata(dir, file)?.0)
+}
+
+fn local_file_metadata(dir: &Path, file: &str) -> Result<(PathBuf, fs::Metadata)> {
     let path = Path::new(file);
     ensure!(
         matches!(path.components().next(), Some(Component::Normal(_)))
@@ -182,12 +238,13 @@ fn local_file(dir: &Path, file: &str) -> Result<PathBuf> {
         "invalid snapshot filename"
     );
     let file = dir.join(path);
+    let metadata = fs::symlink_metadata(&file)?;
     ensure!(
-        fs::symlink_metadata(&file)?.file_type().is_file(),
+        metadata.file_type().is_file(),
         "expected regular snapshot file: {}",
         file.display()
     );
-    Ok(file)
+    Ok((file, metadata))
 }
 
 impl Snapshot {
@@ -430,6 +487,34 @@ impl Snapshot {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn seal_rejects_same_size_edits_to_either_shard() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shards: [(&str, &[u8]); 2] =
+            [("a.safetensors", b"short"), ("b.safetensors", b"longer")];
+        let seal = SnapshotSeal {
+            schema: 1,
+            repo: "fixture".into(),
+            revision: "a".repeat(40),
+            sha256: shards
+                .iter()
+                .map(|&(name, bytes)| (name.to_owned(), crate::sha256(bytes)))
+                .collect(),
+        };
+        for &(name, bytes) in &shards {
+            fs::write(dir.path().join(name), bytes)?;
+        }
+        seal.verify_with_split(dir.path(), 1)?;
+        for (name, bytes) in shards {
+            let path = dir.path().join(name);
+            fs::write(&path, vec![b'!'; bytes.len()])?;
+            let err = seal.verify_with_split(dir.path(), 1).unwrap_err();
+            assert_eq!(err.to_string(), format!("snapshot digest mismatch: {name}"));
+            fs::write(path, bytes)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_overlapping_shard_spans_before_reading_any_tensor() -> Result<()> {

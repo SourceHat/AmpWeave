@@ -35,6 +35,8 @@ Omit `--download` for a complete local snapshot. Downloads fill missing files
 and verify their checksums before placing them in the snapshot directory.
 Use `inspect-model --model-dir ... --snapshot-lock ...` to verify the seal and
 every tensor shape before loading a model.
+Verification can use one extra CPU thread when two large files have
+comparable sizes. The loader checks every digest before allocating GPU memory.
 
 Run GPU commands only on the UUID of a card explicitly released for testing.
 `calibrate --device UUID` measures copy bandwidth and BF16 GEMM.

@@ -18,6 +18,21 @@ Offered schedule: 0.125 requests/s, 180 seconds, 23 arrivals. All three miss the
 
 Internal traces used the same GPU 1 and fixed 192-step 2K code/prose inputs. Peer processes were recorded; this is not a release comparison. The compact 8K and the 14B 32K retrieval checks, as well as native tool and cancellation checks, are separately recorded under the run root.
 
+## Snapshot verification on CPU
+
+A warm-cache A-B-B-A check of `inspect-model` measured 4.55/4.54 s
+with serial verification and 2.31/2.31 s with one helper thread on
+the sealed 14B AWQ snapshot. This saves about 49% of the verification
+and inspection phase. All four outputs matched byte for byte and
+the timed arms did not read from disk. The compact AWQ snapshot
+stayed serial and measured 1.22-1.25 s across the same check.
+
+The initial EXL3 bracket read different amounts from disk, and
+its 8.17 GB and 0.58 GB shards were too different in size for
+the result to justify concurrent reads. The final code leaves
+that pack serial and verifies the same seal. No GPU warmup or
+serving latency is included. Receipts: `snapshot-verify-parallel/`.
+
 ## Exact AWQ eager unpacking
 
 The eager reference now unpacks eight adjacent AWQ values per thread and
