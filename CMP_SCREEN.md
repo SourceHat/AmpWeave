@@ -1298,3 +1298,21 @@ This model does not predict client p95. Profile the remaining
 kernel costs before trying cadence alone.
 Receipts: `exl3-wide-kernel-stack-live/cmp0-075cc4dd/` and
 `prefill-budget-wide-stack/screen.json`.
+
+The instrumented replay of this stack matched all 448 archived
+logit rows. Nsight recorded 32 mixed turns in each history band
+and 17 pure two-request decode turns. All values below are mean
+GPU times per turn. Kernel times are sums within each category.
+
+| Phase | Projected time | GEMM and reductions | Reconstruction | Paged attention | MLP dot |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed C2 through 8K | 137.02 ms | 65.27 ms | 48.54 ms | 12.80 ms | -- |
+| Mixed C2 over 8K | 157.18 ms | 64.96 ms | 48.30 ms | 33.54 ms | -- |
+| Pure C2 decode | 65.80 ms | 5.85 ms | 11.48 ms | 4.83 ms | 39.23 ms |
+
+GEMM and reconstruction remain the largest mixed costs. Most of
+the added cost above 8K is attention. The first pure C2 target is
+the packed MLP dot kernel, which used 35.28 ms by itself. Use the
+profile to choose the next operator probe; these instrumented and
+peer-present times are unscored. Peak sampled 20,706 MiB.
+Receipt: `exl3-wide-stack-profile/cmp0-075cc4dd/final-review.json`.
