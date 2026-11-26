@@ -47,6 +47,8 @@ int meshify_exl3_mlp_dot(cudaStream_t, const uint16_t* x, const uint16_t* packed
 int meshify_exl3_mlp_rows(cudaStream_t, const uint16_t* x, const uint16_t* packed,
                          const uint16_t* su, const uint16_t* sv, uint16_t* out,
                          float* partial, int m, int k, int n);
+int meshify_exl3_resident_mlp(cudaStream_t, const uint16_t* x, const uint16_t* weights,
+                             uint16_t* out, float* partial, int m, int k, int n);
 
 int meshify_blas_create(cudaStream_t, void**);
 int meshify_blas_destroy(void*);
