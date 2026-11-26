@@ -61,6 +61,7 @@ struct Exl3Gemv {
     mlp_partial: Option<CudaSlice<f32>>,
     multirow: bool,
     decode_only: bool,
+    used_resident_prefill: bool,
 }
 
 impl Projection {
@@ -172,7 +173,9 @@ impl Projection {
                     .context("missing EXL3 MLP partials")?;
                 return gpu.exl3_resident_mlp(x, dense, out, partial, (m, k, n));
             }
-            return gpu.gemm(x, dense, out, (m, k, n), true, false);
+            gpu.gemm(x, dense, out, (m, k, n), true, false)?;
+            gemv.used_resident_prefill = true;
+            return Ok(());
         }
         let (fp16, dense) = match (self, scratch) {
             (
@@ -518,6 +521,7 @@ impl Eager {
                                     .transpose()?,
                                 multirow,
                                 decode_only: false,
+                                used_resident_prefill: false,
                             })
                         })
                         .transpose()?,
@@ -582,6 +586,13 @@ impl Eager {
         self.used_wide_exl3_prefill
     }
 
+    pub fn used_resident_prefill(&self) -> bool {
+        matches!(
+            &self.scratch,
+            Scratch::Dense { gemv: Some(gemv), .. } if gemv.used_resident_prefill
+        )
+    }
+
     pub fn score(
         &mut self,
         batch: &Batch,
@@ -611,6 +622,7 @@ impl Eager {
         } = &mut self.scratch
         {
             gemv.decode_only = gemv.multirow && batch.items.iter().all(|item| !item.prefill);
+            gemv.used_resident_prefill = false;
         }
         ensure!(
             rows <= self.rows && sequences.len() <= self.slots,
