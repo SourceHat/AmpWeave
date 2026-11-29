@@ -288,7 +288,7 @@ impl Gpu {
         ))
     }
 
-    pub(crate) fn supports_exl3_mlp_residency(&self) -> Result<bool> {
+    pub fn supports_cmp_residency(&self) -> Result<bool> {
         Ok(self.sm_count == 74 && self.compute_capability()? == (8, 0))
     }
 

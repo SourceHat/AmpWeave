@@ -342,8 +342,7 @@ impl Eager {
         ensure!(
             awq_resident_mib <= 3072
                 || (awq_resident_mib == 4096
-                    && gpu.sm_count == 74
-                    && gpu.compute_capability()? == (8, 0)
+                    && gpu.supports_cmp_residency()?
                     && gpu_greedy
                     && page == 16
                     && pool == 49_152
@@ -360,7 +359,7 @@ impl Eager {
                     && slots == 4
                     && !wide_exl3_prefill
                     && (m.hidden_size, m.intermediate_size) == (5120, 17408)
-                    && gpu.supports_exl3_mlp_residency()?),
+                    && gpu.supports_cmp_residency()?),
             "EXL3 residency requires 3072 or 4096 MiB, 14B EXL3 multi-row, four slots, \
              ordinary attention and a 74-SM SM80 device"
         );

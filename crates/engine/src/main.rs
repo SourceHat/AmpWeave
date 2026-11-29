@@ -4,6 +4,9 @@ use meshify_core::model::{Snapshot, SnapshotSeal};
 use serde_json::json;
 use std::{net::SocketAddr, path::PathBuf};
 
+mod serve_profile;
+use serve_profile::ServeOptions;
+
 #[cfg(feature = "native")]
 mod trace;
 
@@ -14,7 +17,7 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Projection {
     Eager,
     /// AWQ eager diagnostic with FP32 cuBLAS reduction.
@@ -47,6 +50,15 @@ impl Projection {
         layout: meshify_core::model::Layout,
     ) -> Result<meshify_cuda::native::Gpu> {
         let gpu = meshify_cuda::native::Gpu::open_released(device)?;
+        self.configure_gpu(&gpu, layout)?;
+        Ok(gpu)
+    }
+
+    fn configure_gpu(
+        self,
+        gpu: &meshify_cuda::native::Gpu,
+        layout: meshify_core::model::Layout,
+    ) -> Result<()> {
         if matches!(self, Self::EagerFp32) {
             ensure!(
                 layout == meshify_core::model::Layout::Awq,
@@ -54,7 +66,7 @@ impl Projection {
             );
             gpu.full_precision_reduction(true)?;
         }
-        Ok(gpu)
+        Ok(())
     }
 }
 
@@ -128,23 +140,10 @@ enum Command {
         max_running: usize,
         #[arg(long)]
         kv_tokens: usize,
-        #[arg(long, default_value_t = 512)]
-        idle_chunk: usize,
         #[arg(long, default_value_t = 256)]
         mixed_chunk: usize,
-        #[arg(long, value_enum, default_value = "eager")]
-        projection: Projection,
-        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=4096),
-              help = "Extra MiB for resident BF16 MLP weights on 14B AWQ eager")]
-        awq_resident_mib: u32,
-        #[arg(long, default_value_t = 0, value_parser = parse_exl3_resident_mib,
-              help = "Net MiB for resident FP16 MLP weights on 14B EXL3 multi-row (0, 3072 or 4096)")]
-        exl3_resident_mib: u32,
-        #[arg(long)]
-        gpu_greedy: bool,
-        /// Opt in to wider EXL3 prefill tiles for the validated mixed batch.
-        #[arg(long)]
-        exl3_wide_prefill: bool,
+        #[command(flatten)]
+        options: ServeOptions,
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: SocketAddr,
         #[arg(long, default_value = "MESHIFY_API_TOKEN")]
@@ -393,13 +392,8 @@ async fn main() -> Result<()> {
             max_context,
             max_running,
             kv_tokens,
-            idle_chunk,
             mixed_chunk,
-            projection,
-            awq_resident_mib,
-            exl3_resident_mib,
-            gpu_greedy,
-            exl3_wide_prefill,
+            options,
             bind,
             api_token_env,
         } => {
@@ -409,24 +403,22 @@ async fn main() -> Result<()> {
                 "non-loopback serving requires an API token"
             );
             ensure!(
-                !exl3_wide_prefill
-                    || (matches!(projection, Projection::Exl3MultiRow)
+                !options.exl3_wide_prefill
+                    || (matches!(options.projection, Some(Projection::Exl3MultiRow))
                         && mixed_chunk == 256
                         && max_running >= 3),
                 "--exl3-wide-prefill requires exl3-multi-row, a 256-row mixed chunk and at least three slots"
             );
             let seal = SnapshotSeal::read(&snapshot_lock)?;
             check_pin(&seal)?;
+            let full =
+                serve_profile::full_geometry(max_context, max_running, kv_tokens, mixed_chunk);
             check_awq_residency(
-                awq_resident_mib,
+                options.awq_resident_mib.unwrap_or_default(),
                 &seal,
-                &projection,
-                gpu_greedy,
-                max_context == 32_768
-                    && max_running == 4
-                    && kv_tokens == 49_152
-                    && idle_chunk == 512
-                    && mixed_chunk == 256,
+                &options.projection.unwrap_or(Projection::Eager),
+                options.gpu_greedy,
+                full && options.idle_chunk.is_none_or(|rows| rows == 512),
             )?;
             let compact = seal.repo == "Qwen/Qwen3-4B-AWQ";
             let (context_limit, slot_limit, limit_mib) = if compact {
@@ -444,7 +436,7 @@ async fn main() -> Result<()> {
                     },
                 "profile exceeds its budget"
             );
-            meshify_cuda::check_released(&device)?;
+            let device_info = meshify_cuda::check_released(&device)?;
             #[cfg(feature = "native")]
             serve(
                 model_dir,
@@ -453,13 +445,9 @@ async fn main() -> Result<()> {
                 max_context,
                 max_running,
                 kv_tokens,
-                idle_chunk,
                 mixed_chunk,
-                projection,
-                awq_resident_mib,
-                exl3_resident_mib,
-                gpu_greedy,
-                exl3_wide_prefill,
+                options,
+                full && serve_profile::supports_board(&device_info),
                 bind,
                 token,
                 limit_mib,
@@ -467,17 +455,7 @@ async fn main() -> Result<()> {
             .await?;
             #[cfg(not(feature = "native"))]
             {
-                let _ = (
-                    model_dir,
-                    idle_chunk,
-                    mixed_chunk,
-                    limit_mib,
-                    projection,
-                    awq_resident_mib,
-                    exl3_resident_mib,
-                    gpu_greedy,
-                    exl3_wide_prefill,
-                );
+                let _ = (model_dir, limit_mib, device_info);
                 anyhow::bail!("serve requires --features native");
             }
         }
@@ -516,20 +494,16 @@ async fn serve(
     context: usize,
     slots: usize,
     pool: usize,
-    idle_chunk: usize,
     mixed_chunk: usize,
-    projection: Projection,
-    awq_resident_mib: u32,
-    exl3_resident_mib: u32,
-    gpu_greedy: bool,
-    exl3_wide_prefill: bool,
+    options: ServeOptions,
+    eligible_cmp_profile: bool,
     bind: SocketAddr,
     token: Option<String>,
     limit_mib: u64,
 ) -> Result<()> {
     use anyhow::Context;
     use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler, sha256};
-    use meshify_cuda::runner::Eager;
+    use meshify_cuda::{native::Gpu, runner::Eager};
     use meshify_engine::{
         http::Http,
         worker::{self, Metrics},
@@ -550,17 +524,18 @@ async fn serve(
         256
     };
     let mut scheduler = Scheduler::new(page, pool, slots, context)?;
-    scheduler.set_chunks(idle_chunk, mixed_chunk)?;
+    scheduler.set_chunks(options.idle_chunk.unwrap_or(512), mixed_chunk)?;
     let pack = sha256(&serde_json::to_vec(&seal)?);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .context("bind Meshify HTTP server")?;
     let metrics = Arc::new(Metrics::default());
     let (tx, rx) = mpsc::channel(32);
+    let repo = seal.repo;
     let http = Http::new(
         chat.clone(),
         tx.clone(),
-        seal.repo,
+        repo.clone(),
         context,
         &pack,
         token.as_deref(),
@@ -572,20 +547,26 @@ async fn serve(
         .name("meshify-cuda-owner".into())
         .spawn(move || {
             let result = (|| {
-                let gpu = projection.open_gpu(&device, verified.layout)?;
+                let gpu = Gpu::open_released(&device)?;
+                let selected =
+                    options.resolve(&repo, eligible_cmp_profile && gpu.supports_cmp_residency()?);
+                if selected.idle_chunk != options.idle_chunk.unwrap_or(512) {
+                    scheduler.set_chunks(selected.idle_chunk, mixed_chunk)?;
+                }
+                selected.projection.configure_gpu(&gpu, verified.layout)?;
                 let mut model = Eager::load(
                     gpu,
                     verified,
                     page,
                     pool,
                     slots,
-                    idle_chunk.max(mixed_chunk),
+                    selected.idle_chunk.max(mixed_chunk),
                     limit_mib * 1024 * 1024,
-                    awq_resident_mib,
-                    exl3_resident_mib,
-                    projection.mode(),
-                    gpu_greedy,
-                    exl3_wide_prefill,
+                    selected.awq_resident_mib,
+                    selected.exl3_resident_mib,
+                    selected.projection.mode(),
+                    selected.gpu_greedy,
+                    options.exl3_wide_prefill,
                 )?;
                 model.warmup()?;
                 m.ready.store(true, Release);
