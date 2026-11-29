@@ -13,7 +13,7 @@ endif()
 if(NOT EXISTS "${MESHIFY_NATIVE_DEPS}/revisions.txt")
     message(FATAL_ERROR "Run cargo run --release --locked -p meshify-tools -- prepare-native")
 endif()
-add_library(meshify_native STATIC awq.cu attention.cu exl3.cu eager.cu)
+add_library(meshify_native STATIC awq.cu attention.cu exl3.cu exl3_resident.cu eager.cu)
 set_target_properties(meshify_native PROPERTIES
     CUDA_ARCHITECTURES "80-real;120-real"
     CUDA_STANDARD 17

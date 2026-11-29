@@ -23,6 +23,7 @@ pub enum ProjectionMode {
 
 enum Projection {
     AwqDense(Plane),
+    Exl3Resident(Plane),
     Awq {
         w: CudaSlice<u32>,
         z: CudaSlice<u32>,
@@ -60,6 +61,7 @@ struct Exl3Gemv {
     mlp_partial: Option<CudaSlice<f32>>,
     multirow: bool,
     decode_only: bool,
+    used_resident_prefill: bool,
 }
 
 impl Projection {
@@ -114,11 +116,32 @@ impl Projection {
                         && !snapshot.tensors.contains_key(&format!("{name}.mul1")),
                     "unsupported EXL3 codebook"
                 );
+                let w = gpu.upload(&read16("trellis")?)?;
+                let su = gpu.upload(&read16("suh")?)?;
+                let sv = gpu.upload(&read16("svh")?)?;
+                let bits = snapshot.tensors[&format!("{name}.trellis")].shape[2] / 16;
+                if bits == 4
+                    && let Some(remaining) = resident
+                {
+                    let (k, n) = (su.len(), sv.len());
+                    let packed_bytes = 2 * (w.len() + su.len() + sv.len());
+                    let extra = (2 * k * n)
+                        .checked_sub(packed_bytes)
+                        .context("invalid EXL3 resident weight size")?;
+                    if extra <= *remaining {
+                        let mut dense = gpu.zeros(k * n)?;
+                        gpu.exl3_reconstruct(&w, &su, &sv, &mut dense, (k, n, bits))?;
+                        // Wait for the last read before releasing the packed tensors.
+                        gpu.synchronize()?;
+                        *remaining -= extra;
+                        return Ok(Self::Exl3Resident(dense));
+                    }
+                }
                 Self::Exl3 {
-                    w: gpu.upload(&read16("trellis")?)?,
-                    su: gpu.upload(&read16("suh")?)?,
-                    sv: gpu.upload(&read16("svh")?)?,
-                    bits: snapshot.tensors[&format!("{name}.trellis")].shape[2] / 16,
+                    w,
+                    su,
+                    sv,
+                    bits,
                     attention: name.contains(".self_attn."),
                 }
             }
@@ -135,6 +158,24 @@ impl Projection {
     ) -> Result<()> {
         if let Self::AwqDense(dense) = self {
             return gpu.gemm(x, dense, out, (m, k, n), false, false);
+        }
+        if let Self::Exl3Resident(dense) = self {
+            let Scratch::Dense {
+                gemv: Some(gemv), ..
+            } = scratch
+            else {
+                anyhow::bail!("resident EXL3 weights require MLP scratch");
+            };
+            if m == 1 || ((2..=4).contains(&m) && gemv.decode_only) {
+                let partial = gemv
+                    .mlp_partial
+                    .as_mut()
+                    .context("missing EXL3 MLP partials")?;
+                return gpu.exl3_resident_mlp(x, dense, out, partial, (m, k, n));
+            }
+            gpu.gemm(x, dense, out, (m, k, n), true, false)?;
+            gemv.used_resident_prefill = true;
+            return Ok(());
         }
         let (fp16, dense) = match (self, scratch) {
             (
@@ -267,6 +308,7 @@ impl Eager {
         row_chunk: usize,
         limit_bytes: u64,
         awq_resident_mib: u32,
+        exl3_resident_mib: u32,
         mode: ProjectionMode,
         gpu_greedy: bool,
         wide_exl3_prefill: bool,
@@ -311,6 +353,18 @@ impl Eager {
             "4096 MiB AWQ residency requires 74 SMs on SM80, GPU greedy, four slots, 49152 KV tokens, and 512-row scratch under 22 GiB"
         );
         ensure!(
+            exl3_resident_mib == 0
+                || (matches!(exl3_resident_mib, 3072 | 4096)
+                    && fp16
+                    && multirow
+                    && slots == 4
+                    && !wide_exl3_prefill
+                    && (m.hidden_size, m.intermediate_size) == (5120, 17408)
+                    && gpu.supports_exl3_mlp_residency()?),
+            "EXL3 residency requires 3072 or 4096 MiB, 14B EXL3 multi-row, four slots, \
+             ordinary attention and a 74-SM SM80 device"
+        );
+        ensure!(
             page == if fp16 { 256 } else { 16 }
                 && pool > 0
                 && pool.is_multiple_of(page)
@@ -351,7 +405,8 @@ impl Eager {
             + 2 * (rows * (h * 3 + q * 2 + kv * 2 + ff * 2) + slots * h)
             + 4 * slots * m.vocab_size;
         let kv_bytes = pool * m.kv_bytes_per_token();
-        let resident_budget = awq_resident_mib as usize * 1024 * 1024;
+        let resident_budget =
+            (awq_resident_mib as usize + exl3_resident_mib as usize) * 1024 * 1024;
         let provisioned = snapshot
             .stored_bytes()
             .checked_add((scratch + kv_bytes + resident_budget) as u64)
@@ -393,11 +448,16 @@ impl Eager {
         };
         let mut layers = Vec::with_capacity(m.num_hidden_layers);
         let mut remaining = resident_budget;
+        let mut exl3_resident_count = 0;
         for i in 0..m.num_hidden_layers {
             let prefix = format!("model.layers.{i}");
             let mut proj = |key: &str| {
                 let budget = (remaining > 0 && key.starts_with("mlp.")).then_some(&mut remaining);
-                Projection::load(&gpu, &snapshot, &format!("{prefix}.{key}"), mode, budget)
+                let projection =
+                    Projection::load(&gpu, &snapshot, &format!("{prefix}.{key}"), mode, budget)?;
+                exl3_resident_count +=
+                    usize::from(matches!(&projection, Projection::Exl3Resident(_)));
+                Ok::<_, anyhow::Error>(projection)
             };
             layers.push(Layer {
                 input_norm: float(&format!("{prefix}.input_layernorm.weight"))?,
@@ -415,7 +475,16 @@ impl Eager {
                 values: gpu.zeros(pool * kv)?,
             });
         }
-        if resident_budget > 0 {
+        if exl3_resident_mib > 0 {
+            ensure!(
+                exl3_resident_count > 0,
+                "no EXL3 MLP projections fit the residency budget"
+            );
+            eprintln!(
+                "Resident EXL3 projections: {exl3_resident_count}, {} net additional MiB",
+                (resident_budget - remaining) / (1024 * 1024)
+            );
+        } else if awq_resident_mib > 0 {
             eprintln!(
                 "Resident AWQ projections use {} additional MiB",
                 (resident_budget - remaining) / (1024 * 1024)
@@ -465,6 +534,7 @@ impl Eager {
                                     .transpose()?,
                                 multirow,
                                 decode_only: false,
+                                used_resident_prefill: false,
                             })
                         })
                         .transpose()?,
@@ -529,6 +599,13 @@ impl Eager {
         self.used_wide_exl3_prefill
     }
 
+    pub fn used_resident_prefill(&self) -> bool {
+        matches!(
+            &self.scratch,
+            Scratch::Dense { gemv: Some(gemv), .. } if gemv.used_resident_prefill
+        )
+    }
+
     pub fn score(
         &mut self,
         batch: &Batch,
@@ -558,6 +635,7 @@ impl Eager {
         } = &mut self.scratch
         {
             gemv.decode_only = gemv.multirow && batch.items.iter().all(|item| !item.prefill);
+            gemv.used_resident_prefill = false;
         }
         ensure!(
             rows <= self.rows && sequences.len() <= self.slots,

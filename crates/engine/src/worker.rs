@@ -34,6 +34,10 @@ pub trait Forward {
     fn used_wide_prefill(&self) -> bool {
         false
     }
+
+    fn used_resident_prefill(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "native")]
@@ -48,6 +52,10 @@ impl Forward for meshify_cuda::runner::Eager {
 
     fn used_wide_prefill(&self) -> bool {
         self.used_wide_prefill()
+    }
+
+    fn used_resident_prefill(&self) -> bool {
+        self.used_resident_prefill()
     }
 }
 
@@ -114,6 +122,7 @@ pub struct Metrics {
     pub computed: AtomicU64,
     kv_pages: AtomicU64,
     pub(crate) wide_prefill_batches: AtomicU64,
+    pub(crate) resident_prefill_batches: AtomicU64,
     pub(crate) forward: [[ForwardMetrics; 5]; 2],
 }
 
@@ -396,6 +405,9 @@ pub fn run(
         metrics.record_forward(&batch, us);
         if backend.used_wide_prefill() {
             metrics.wide_prefill_batches.fetch_add(1, Relaxed);
+        }
+        if backend.used_resident_prefill() {
+            metrics.resident_prefill_batches.fetch_add(1, Relaxed);
         }
         for work in &batch.items {
             let state = requests.get_mut(&work.id).context("missing live request")?;
