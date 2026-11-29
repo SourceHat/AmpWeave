@@ -104,7 +104,7 @@ enum Command {
         decode_width: usize,
         #[arg(long, value_enum, default_value = "eager")]
         projection: Projection,
-        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=3072),
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=4096),
               help = "Extra MiB for resident BF16 MLP weights on 14B AWQ eager")]
         awq_resident_mib: u32,
         #[arg(long)]
@@ -131,7 +131,7 @@ enum Command {
         mixed_chunk: usize,
         #[arg(long, value_enum, default_value = "eager")]
         projection: Projection,
-        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=3072),
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=4096),
               help = "Extra MiB for resident BF16 MLP weights on 14B AWQ eager")]
         awq_resident_mib: u32,
         #[arg(long)]
@@ -144,6 +144,25 @@ enum Command {
         #[arg(long, default_value = "MESHIFY_API_TOKEN")]
         api_token_env: String,
     },
+}
+
+fn check_awq_residency(
+    mib: u32,
+    seal: &SnapshotSeal,
+    projection: &Projection,
+    gpu_greedy: bool,
+    matched_geometry: bool,
+) -> Result<()> {
+    ensure!(
+        mib <= 3072
+            || (mib == 4096
+                && seal.repo == "Qwen/Qwen3-14B-AWQ"
+                && matches!(projection, Projection::Eager)
+                && gpu_greedy
+                && matched_geometry),
+        "4096 MiB AWQ residency requires the pinned 14B eager pack, GPU greedy and the validated profile"
+    );
+    Ok(())
 }
 
 fn check_pin(seal: &SnapshotSeal) -> Result<()> {
@@ -285,9 +304,16 @@ async fn main() -> Result<()> {
                 use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler};
                 use meshify_cuda::runner::Eager;
                 let cases = trace::Cases::read(&cases, decode_width, fixed)?;
-                meshify_cuda::check_released(&device)?;
                 let seal = SnapshotSeal::read(&snapshot_lock)?;
                 check_pin(&seal)?;
+                check_awq_residency(
+                    awq_resident_mib,
+                    &seal,
+                    &projection,
+                    gpu_greedy,
+                    fixed && idle_chunk == 512,
+                )?;
+                meshify_cuda::check_released(&device)?;
                 let compact = seal.repo == "Qwen/Qwen3-4B-AWQ";
                 let (context, pool, slots, cap) = if compact {
                     (8192, 16384, 2, 7168u64)
@@ -372,9 +398,19 @@ async fn main() -> Result<()> {
                         && max_running >= 3),
                 "--exl3-wide-prefill requires exl3-multi-row, a 256-row mixed chunk and at least three slots"
             );
-            meshify_cuda::check_released(&device)?;
             let seal = SnapshotSeal::read(&snapshot_lock)?;
             check_pin(&seal)?;
+            check_awq_residency(
+                awq_resident_mib,
+                &seal,
+                &projection,
+                gpu_greedy,
+                max_context == 32_768
+                    && max_running == 4
+                    && kv_tokens == 49_152
+                    && idle_chunk == 512
+                    && mixed_chunk == 256,
+            )?;
             let compact = seal.repo == "Qwen/Qwen3-4B-AWQ";
             let (context_limit, slot_limit, limit_mib) = if compact {
                 (8192, 2, 7168)
@@ -391,6 +427,7 @@ async fn main() -> Result<()> {
                     },
                 "profile exceeds its budget"
             );
+            meshify_cuda::check_released(&device)?;
             #[cfg(feature = "native")]
             serve(
                 model_dir,
