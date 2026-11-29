@@ -74,15 +74,18 @@ needs sampling.
 On the 14B AWQ eager profile, `--awq-resident-mib 3072` can trade extra
 VRAM for decode speed by keeping some reconstructed MLP weights on the
 card. The runner checks that the requested headroom fits the same VRAM
-cap. The option defaults to zero.
+cap. The full 14B serving profile on the validated 64 GiB CMP defaults
+to 4,096 MiB when no budget is supplied. See [profile selection](PROFILES.md).
 `--projection exl3-attention` selects the experimental EXL3 attention GEMV
 on SM80. It runs on the four-bit attention projections for one-row batches.
 `--projection exl3-single-row` also uses the reconstructed FP16 MLP tiles
 directly for a one-row projection. Both modes fall back to eager for
-larger batches. The default is eager.
+larger batches. The default is eager outside the guarded CMP profile.
 `--projection exl3-multi-row` extends the MLP path to decode batches of
 two through four requests on SM80. Batches that contain prefill keep the
-existing projection path.
+existing projection path unless resident weights are enabled. The full
+EXL3 CMP profile selects multi-row projection and 4,096 MiB residency
+with ordinary attention; see [profile selection](PROFILES.md).
 With that mode and `--mixed-chunk 256`, `serve --exl3-wide-prefill`
 opts into a wider attention tile for a batch with two decode tokens and
 one 256-token prefill chunk. Every history must be at or below 8,192
