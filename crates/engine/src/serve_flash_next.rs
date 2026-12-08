@@ -95,6 +95,12 @@ pub(super) struct Args {
     /// Keep draft verification active while other requests prefill.
     #[arg(long)]
     mixed_draft: bool,
+    /// Sampling temperature for thinking requests that omit temperature.
+    #[arg(long)]
+    default_thinking_temperature: Option<f64>,
+    /// Nucleus probability for thinking requests that omit top_p.
+    #[arg(long)]
+    default_thinking_top_p: Option<f64>,
     /// Trial: use the original packed weights directly in fixed-order projections.
     #[arg(long)]
     packed_fixed_projections: bool,
@@ -115,6 +121,10 @@ pub(super) struct Args {
 }
 
 pub(super) async fn serve(args: Args) -> Result<()> {
+    let thinking_sampling = ampweave::http::ThinkingSamplingDefaults::new(
+        args.default_thinking_temperature,
+        args.default_thinking_top_p,
+    )?;
     let token = std::env::var(&args.api_token_env)
         .ok()
         .filter(|s| !s.is_empty());
@@ -298,7 +308,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         Link::PreferPeer => Transport::PreferPeer,
         Link::RequirePeer => Transport::RequirePeer,
     };
-    super::serve_http(
+    super::serve_http_with_thinking_sampling(
         SocketAddr::new(args.host, args.port),
         token,
         args.served_model_name,
@@ -306,6 +316,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         a.max_context,
         fingerprint,
         Arc::new(chat),
+        thinking_sampling,
         move |chat, rx, metrics| {
             metrics.report_startup(StartupStage::Weights, None);
             let (mut pipeline, retained) = Pipeline::load_for_serving_tuned(

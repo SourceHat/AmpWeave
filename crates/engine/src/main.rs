@@ -1956,6 +1956,39 @@ async fn serve_http(
     + Send
     + 'static,
 ) -> Result<()> {
+    serve_http_with_thinking_sampling(
+        bind,
+        token,
+        model,
+        aliases,
+        context,
+        pack,
+        chat,
+        Default::default(),
+        work,
+    )
+    .await
+}
+
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+async fn serve_http_with_thinking_sampling(
+    bind: SocketAddr,
+    token: Option<String>,
+    model: String,
+    aliases: Vec<String>,
+    context: usize,
+    pack: String,
+    chat: std::sync::Arc<ampweave_core::chat::ChatTokenizer>,
+    thinking_sampling: ampweave::http::ThinkingSamplingDefaults,
+    work: impl FnOnce(
+        std::sync::Arc<ampweave_core::chat::ChatTokenizer>,
+        tokio::sync::mpsc::Receiver<ampweave::worker::Command>,
+        std::sync::Arc<ampweave::worker::Metrics>,
+    ) -> Result<()>
+    + Send
+    + 'static,
+) -> Result<()> {
     use ampweave::{
         http::Http,
         worker::{self, Metrics},
@@ -1977,7 +2010,8 @@ async fn serve_http(
         token.as_deref(),
         metrics.clone(),
     )
-    .with_model_aliases(aliases);
+    .with_model_aliases(aliases)
+    .with_thinking_sampling(thinking_sampling);
     let m = metrics.clone();
     let (exit, mut exited) = tokio::sync::oneshot::channel();
     let owner = std::thread::Builder::new()

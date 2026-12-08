@@ -41,6 +41,36 @@ use text_tokens::TextTokenMemo;
 const TOKEN_WORKERS: usize = 4;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Default)]
+pub struct ThinkingSamplingDefaults {
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+}
+
+impl ThinkingSamplingDefaults {
+    pub fn new(temperature: Option<f64>, top_p: Option<f64>) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            temperature.is_none_or(|value| value.is_finite() && value >= 0.),
+            "default thinking temperature must be finite and nonnegative"
+        );
+        anyhow::ensure!(
+            top_p.is_none_or(|value| value > 0. && value <= 1.),
+            "default thinking top_p must be greater than zero and at most one"
+        );
+        Ok(Self { temperature, top_p })
+    }
+
+    fn fill_missing(self, object: &mut serde_json::Map<String, Value>) {
+        for (name, value) in [("temperature", self.temperature), ("top_p", self.top_p)] {
+            if let Some(value) = value
+                && object.get(name).is_none_or(Value::is_null)
+            {
+                object.insert(name.to_owned(), json!(value));
+            }
+        }
+    }
+}
+
 pub struct Http {
     tokenizer: Arc<ChatTokenizer>,
     text_tokens: TextTokenMemo,
@@ -49,6 +79,7 @@ pub struct Http {
     intake: Arc<Semaphore>,
     model: String,
     aliases: Vec<String>,
+    thinking_sampling: ThinkingSamplingDefaults,
     context: usize,
     scope: [u8; 32],
     api_key: Option<[u8; 32]>,
@@ -80,6 +111,7 @@ impl Http {
             intake: Arc::new(Semaphore::new(MAX_QUEUE + TOKEN_WORKERS)),
             model,
             aliases: Vec::new(),
+            thinking_sampling: ThinkingSamplingDefaults::default(),
             context,
             scope: digest.finalize().into(),
             api_key,
@@ -94,6 +126,11 @@ impl Http {
                 self.aliases.push(alias);
             }
         }
+        self
+    }
+
+    pub fn with_thinking_sampling(mut self, defaults: ThinkingSamplingDefaults) -> Self {
+        self.thinking_sampling = defaults;
         self
     }
 
@@ -551,7 +588,9 @@ fn checked_hybrid_chat(s: &Http, mut body: Value) -> anyhow::Result<(Input, Opti
         ToolDialect::Qwen
     };
     let (messages, options) =
-        checked_reasoning_chat(body, dialect, |model| s.accepts_model(model))?;
+        checked_reasoning_chat(body, dialect, s.thinking_sampling, |model| {
+            s.accepts_model(model)
+        })?;
     let input = if images.is_empty() {
         Input::Chat(messages)
     } else {
@@ -669,6 +708,7 @@ fn encode_hybrid_images(
 fn checked_reasoning_chat(
     mut body: Value,
     dialect: ToolDialect,
+    thinking_sampling: ThinkingSamplingDefaults,
     accepts_model: impl FnOnce(&str) -> bool,
 ) -> anyhow::Result<(Vec<Message>, Options)> {
     use anyhow::{Context, ensure};
@@ -744,6 +784,9 @@ fn checked_reasoning_chat(
             .map(str::to_owned),
         }
     };
+    if enable != Some(false) && effort.is_some() {
+        thinking_sampling.fill_missing(object);
+    }
     if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages.iter_mut() {
             let Some(content) = message.get_mut("content") else {
@@ -819,7 +862,12 @@ fn hy4_preserves_effort_context_and_instruction_order() -> anyhow::Result<()> {
                     {"role":"system","content":"mid transcript"},
                     {"role":"user","content":"two"}]
     });
-    let (messages, options) = checked_reasoning_chat(request.clone(), ToolDialect::Hy4, |_| true)?;
+    let (messages, options) = checked_reasoning_chat(
+        request.clone(),
+        ToolDialect::Hy4,
+        Default::default(),
+        |_| true,
+    )?;
     assert_eq!(messages[1].role, "system");
     assert!(options.qwen_effort.is_none());
     let scope = options.hy4.unwrap();
@@ -830,13 +878,25 @@ fn hy4_preserves_effort_context_and_instruction_order() -> anyhow::Result<()> {
     );
     assert!(!options.parallel_tool_calls);
     request["reasoning_effort"] = json!("max");
-    let (_, options) = checked_reasoning_chat(request.clone(), ToolDialect::Hy4, |_| true)?;
+    let (_, options) = checked_reasoning_chat(
+        request.clone(),
+        ToolDialect::Hy4,
+        Default::default(),
+        |_| true,
+    )?;
     assert_eq!(options.qwen_effort.as_deref(), Some("max"));
     request["dfly2"] = json!(true);
-    let (_, options) = checked_reasoning_chat(request.clone(), ToolDialect::Hy4, |_| true)?;
+    let (_, options) = checked_reasoning_chat(
+        request.clone(),
+        ToolDialect::Hy4,
+        Default::default(),
+        |_| true,
+    )?;
     assert!(options.hy4.unwrap().dfly2);
     request["dfly2"] = json!(3);
-    assert!(checked_reasoning_chat(request, ToolDialect::Hy4, |_| true).is_err());
+    assert!(
+        checked_reasoning_chat(request, ToolDialect::Hy4, Default::default(), |_| true).is_err()
+    );
     Ok(())
 }
 
@@ -1423,13 +1483,15 @@ fn qwen_hybrid_preserves_reasoning_history_and_resolves_effort() -> anyhow::Resu
                     {"role":"user","content":"Continue."}]
     });
     let accepts = |id: &str| id == "qwen";
-    let (msgs, opts) = checked_reasoning_chat(req.clone(), ToolDialect::Qwen, accepts)?;
+    let (msgs, opts) =
+        checked_reasoning_chat(req.clone(), ToolDialect::Qwen, Default::default(), accepts)?;
     assert_eq!(msgs[0].content.as_deref(), Some("First.\n\nSecond."));
     assert_eq!(msgs[1].content.as_deref(), Some("Hello."));
     assert_eq!(msgs[2].reasoning_content.as_deref(), Some("Think."));
     assert_eq!(opts.qwen_effort.as_deref(), Some("xhigh"));
     assert!(opts.speculative_decoding);
-    let (qwen4, opts) = checked_reasoning_chat(req.clone(), ToolDialect::Qwen4, accepts)?;
+    let (qwen4, opts) =
+        checked_reasoning_chat(req.clone(), ToolDialect::Qwen4, Default::default(), accepts)?;
     assert_eq!(qwen4[0].role, "developer");
     assert_eq!(qwen4[1].content.as_deref(), Some("Second."));
     assert_eq!(qwen4[3].reasoning_content.as_deref(), Some("Think."));
@@ -1437,21 +1499,58 @@ fn qwen_hybrid_preserves_reasoning_history_and_resolves_effort() -> anyhow::Resu
     let mut off = req.clone();
     off["reasoning_effort"] = json!("off");
     assert!(
-        checked_reasoning_chat(off, ToolDialect::Qwen4, accepts)?
+        checked_reasoning_chat(off, ToolDialect::Qwen4, Default::default(), accepts)?
             .1
             .qwen_effort
             .is_none()
     );
     req["chat_template_kwargs"] = json!({"enable_thinking":false,"extra":true});
     req["speculative_decoding"] = json!(false);
-    let (_, glm) = checked_reasoning_chat(req.clone(), ToolDialect::Glm, accepts)?;
+    let (_, glm) =
+        checked_reasoning_chat(req.clone(), ToolDialect::Glm, Default::default(), accepts)?;
     assert_eq!(glm.qwen_effort, None);
     assert!(!glm.speculative_decoding);
-    let (_, opts) = checked_reasoning_chat(req.clone(), ToolDialect::Qwen, accepts)?;
+    let (_, opts) =
+        checked_reasoning_chat(req.clone(), ToolDialect::Qwen, Default::default(), accepts)?;
     assert_eq!(opts.qwen_effort, None);
     req["template_vars"] = json!({"enable_thinking":true, "reasoning_effort":"medium"});
-    let (_, opts) = checked_reasoning_chat(req, ToolDialect::Qwen, accepts)?;
+    let (_, opts) = checked_reasoning_chat(req, ToolDialect::Qwen, Default::default(), accepts)?;
     assert_eq!(opts.qwen_effort.as_deref(), Some("medium"));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn thinking_sampling_fills_missing_options_for_chat_and_responses() -> anyhow::Result<()> {
+    let defaults = ThinkingSamplingDefaults::new(Some(0.6), Some(0.95))?;
+    let check = |body| {
+        checked_reasoning_chat(body, ToolDialect::Qwen4, defaults, |id| id == "qwen")
+            .map(|(_, options)| (options.temperature, options.top_p))
+    };
+    let chat = json!({
+        "model":"qwen",
+        "messages":[{"role":"user","content":"Continue."}],
+        "reasoning_effort":"high",
+    });
+    assert_eq!(check(chat.clone())?, (0.6, 0.95));
+    let mut override_chat = chat.clone();
+    override_chat["temperature"] = json!(0.0);
+    assert_eq!(check(override_chat)?, (0.0, 0.95));
+    let mut nonthinking = chat;
+    nonthinking["enable_thinking"] = json!(false);
+    assert_eq!(check(nonthinking)?, (0.0, 1.0));
+    let (responses_chat, _) = responses::normalize(json!({
+        "model":"qwen", "input":"Continue.", "store":false,
+        "reasoning":{"effort":"xhigh"}, "temperature":null, "top_p":0.8,
+    }))?;
+    assert_eq!(check(responses_chat)?, (0.6, 0.8));
+    let (responses_off, _) = responses::normalize(json!({
+        "model":"qwen", "input":"Continue.", "store":false,
+        "reasoning":{"effort":"none"},
+    }))?;
+    assert_eq!(check(responses_off)?, (0.0, 1.0));
+    assert!(ThinkingSamplingDefaults::new(Some(f64::NAN), None).is_err());
+    assert!(ThinkingSamplingDefaults::new(None, Some(0.0)).is_err());
     Ok(())
 }
 

@@ -54,6 +54,13 @@ formats are listed by `ampweave <command> --help`.
 For additional vision, image, video, and SystemOne commands, run
 `ampweave --help`.
 
+For thinking requests on `serve-qwen4` or `serve-flash-next`, set
+`--default-thinking-temperature` and `--default-thinking-top-p` to choose
+model-specific sampling defaults. Both `/v1/chat/completions` and
+`/v1/responses` use these values when the corresponding request field is
+omitted. Explicit request settings, including temperature zero, take
+precedence. Non-thinking requests keep their usual defaults.
+
 ## Memory and concurrency
 
 `--max-context` caps each request. `--kv-tokens` sets the shared KV pool, and
