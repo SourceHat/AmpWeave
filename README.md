@@ -94,3 +94,15 @@ CMP 170HX, single-request decode at 2K reached 38.66 tokens/s, versus
 - [AmpWeave v1](docs/ampweave-v1.md): checkpoint format, converter, and verification tools.
 - [Text sampling](docs/text-sampling.md): reproducibility, kernel selection, and measurements.
 - [Third-party notices](THIRD_PARTY.md).
+
+## License
+
+AmpWeave's source and binaries are available under the
+[AmpWeave Community License](LICENSE). Personal use is free. Organizations
+can use AmpWeave commercially for free up to US$10 million in consolidated
+gross revenue in their most recently completed fiscal year. Above that
+limit, contact the maintainers for a commercial license.
+
+You can fork, modify, and redistribute AmpWeave under the same terms. You
+can keep private changes private. Dependencies and model weights keep
+their own licenses.

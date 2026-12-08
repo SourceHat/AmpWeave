@@ -27,7 +27,7 @@ FIXTURE = (
 )
 README = """# AmpWeave release candidate
 
-This private archive contains the Linux x86-64 engine, converter, replay tool,
+This archive contains the Linux x86-64 engine, converter, replay tool,
 fixture renderer, format documents, and benchmarks. It contains no model
 checkpoint except the small synthetic conformance fixture.
 
@@ -45,6 +45,7 @@ From the extracted directory:
 
 See docs/ampweave-v1.md for weights, memory limits, and benchmark commands.
 Use the included binaries in bin in place of target/release build paths.
+LICENSE contains the AmpWeave Community License.
 THIRD_PARTY.md and notices record the bundled dependencies.
 notices/engine-build.json records the CUDA targets in the packaged binary.
 """
@@ -93,6 +94,7 @@ def release_files(args):
     packages = list(rust_packages(args.cargo_metadata, args.source, args.target_dir))
     files = {
         "README.md": README.encode(),
+        "LICENSE": args.source / "LICENSE",
         "THIRD_PARTY.md": args.source / "THIRD_PARTY.md",
         "Cargo.lock": args.source / "Cargo.lock",
         "docs/ampweave-v1.md": args.source / "docs/ampweave-v1.md",
