@@ -1,7 +1,7 @@
 # Serving with AmpWeave
 
 Start with the [README quick start](../README.md#quick-start) to build the
-native server and try an EXL3 checkpoint.
+native server and serve a local checkpoint.
 
 ## Build settings
 
@@ -33,6 +33,11 @@ Set `"stream": true` for server-sent events. Responses clients should set
 a function tool call, send a `function_call_output` item with the original
 `call_id`.
 
+Native image servers use `POST /v1/images/generations` and
+`POST /v1/images/edits`. The video server accepts `POST /v1/videos`;
+use `GET /v1/videos/{id}` to check a job and
+`GET /v1/videos/{id}/content` to download its output.
+
 The quick start binds to `127.0.0.1`. To accept requests from another
 machine, set `AMPWEAVE_API_TOKEN` in the server environment, bind it to the
 desired interface, and authenticate API calls with an
@@ -45,14 +50,15 @@ formats are listed by `ampweave <command> --help`.
 
 | Models | Command |
 | --- | --- |
-| Qwen4 MoE EXL3, including Cyber-Frost | `serve-qwen4` |
-| Inkling and Qwen hybrid checkpoints | `serve`; see [AmpWeave v1](ampweave-v1.md) and the [hybrid guide](qwen-hybrid.md) |
+| Qwen4 MoE EXL3 | `serve-qwen4` |
+| Supported AWQ, EXL3, and AmpWeave text packs | `serve` with a snapshot lock; see [AmpWeave v1](ampweave-v1.md) and the [Qwen hybrid guide](qwen-hybrid.md) |
 | Inkling GGUF with its tokenizer | `serve-gguf` |
 | Flash Next EXL3 | `serve-flash-next` |
 | HY4 Flash, DeepSeek V4.1, GLM5 Next, and MiMo V2 | `serve-hy4`, `serve-deepseek`, `serve-glm5`, and `serve-mimo`; validate the model and GPU layout before deployment |
+| Qwen Image and MiniMax H3 Image | `serve-qwen-image` and `serve-minimax-h3-image` |
+| Wan video | `serve-wan` |
 
-For additional vision, image, video, and SystemOne commands, run
-`ampweave --help`.
+For additional commands, run `ampweave --help`.
 
 For thinking requests on `serve-qwen4` or `serve-flash-next`, set
 `--default-thinking-temperature` and `--default-thinking-top-p` to choose
@@ -77,17 +83,20 @@ its original weights.
 
 ### Cyber-Frost measurements
 
-The [README capacity figures](../README.md#measured-on-ampere) were measured
-on single NVIDIA CMP 170HX cards configured with 48 GiB and 64 GiB, using
-AmpWeave `f592674` and Cyber-Frost-35B with K8 routed experts. The server
-used `--gpu-memory-utilization 0.995 --reserve-mib 0`, a minimum Q8 pool
+These figures were measured on single NVIDIA CMP 170HX cards using
+AmpWeave `f592674` and Cyber-Frost-35B with K8 routed experts.
+
+| GPU memory | Shared Q8 KV tokens | Concurrent slots | Effective context |
+| --- | ---: | ---: | ---: |
+| 48 GiB | 631,808 | 2 | 631,808 |
+| 64 GiB | 1,924,096 | 4 | 1,048,576 |
+
+The server used `--gpu-memory-utilization 0.995 --reserve-mib 0`, a minimum Q8 pool
 of 32,768 tokens, a configured maximum context of 1,048,576 tokens, and
 MTP depth two with INT8 draft head and experts. Both configurations passed
 a streamed Responses tool round trip and a Chat Completions smoke test.
 
-The effective context limit was 631,808 tokens on the 48 GiB run and
-1,048,576 tokens on the 64 GiB run. The measurements describe cache
-capacity for this checkpoint and setup.
+These allocations are specific to this checkpoint and setup.
 
 ## Containers
 

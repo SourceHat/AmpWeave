@@ -1,13 +1,24 @@
 # AmpWeave
 
-**A Rust and CUDA model serving engine tuned for NVIDIA Ampere GPUs.**
+**A general-purpose inference engine built in Rust and CUDA.**
 
-Serve local checkpoints through an OpenAI-compatible API. AmpWeave uses a
-shared paged Q8 KV cache, reuses prompt prefixes, and supports speculative
-decoding on models with a draft head. The native server runs without Python
-or PyTorch.
+Serve text, vision, image, and video models on NVIDIA GPUs through
+OpenAI-compatible APIs. AmpWeave runs local checkpoints without a Python
+or PyTorch runtime.
 
-[Quick start](#quick-start) | [Serving guide](docs/serving.md) | [Measurements](#measured-on-ampere)
+[Quick start](#quick-start) | [Model commands](docs/serving.md#model-commands) | [Serving guide](docs/serving.md)
+
+| Workload | Example model families | API |
+| --- | --- | --- |
+| Text generation and tools | Qwen, Inkling, GLM5, DeepSeek V4.1, MiMo, HY4 | Chat Completions and Responses |
+| Image input for chat | Supported Qwen and Inkling vision models | Chat Completions and Responses |
+| Image generation and editing | Qwen Image, MiniMax H3 | Images |
+| Video generation | Wan | Videos |
+
+Load supported AWQ, EXL3, GGUF, and AmpWeave checkpoints. Run on one GPU
+or split supported models across several. Text serving supports streaming,
+shared paged KV with prefix reuse, and speculative decoding with compatible
+draft heads. Readiness and Prometheus metrics are built in.
 
 ## Quick start
 
@@ -32,29 +43,24 @@ For a toolkit installed elsewhere, see the [build settings](docs/serving.md#buil
 
 ### 2. Serve a checkpoint
 
-This example uses [Cyber-Frost-35B EXL3 at 6.84 bpw](https://huggingface.co/SourceHat-Labs/Cyber-Frost-35B-EXL3-6.84bpw)
-on one GPU with at least 48 GiB. Download it with the
-[Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli), or
-use a compatible local checkpoint.
+Choose the [model command](docs/serving.md#model-commands) for your local
+checkpoint. This example serves a Qwen4 MoE EXL3 checkpoint on one GPU.
 
 ```sh
-hf download SourceHat-Labs/Cyber-Frost-35B-EXL3-6.84bpw \
-  --revision 16f1e59d0666b48bb35e1fdb2c305bc40c4ed2e8 \
-  --local-dir models/cyber-frost
-
 nvidia-smi --query-gpu=uuid,name,memory.total --format=csv
 ```
 
-Set `GPU_UUID` to the UUID of the GPU you want to use. The server listens
-on localhost.
+Set `MODEL_DIR` to the checkpoint directory and `GPU_UUID` to the GPU that
+will serve it. The example binds to localhost.
 
 ```sh
+MODEL_DIR="/path/to/checkpoint"
 GPU_UUID="GPU-your-device-uuid"
 
 target/release/ampweave serve-qwen4 \
   --device "$GPU_UUID" \
-  --model-dir models/cyber-frost \
-  --served-model-name cyber-frost \
+  --model-dir "$MODEL_DIR" \
+  --served-model-name local-model \
   --max-context 32768 --kv-tokens 32768 --max-running 1 \
   --host 127.0.0.1 --port 8000
 ```
@@ -67,30 +73,22 @@ In a second terminal, check readiness and send a Responses API request:
 curl -fsS http://127.0.0.1:8000/readyz
 curl -fsS http://127.0.0.1:8000/v1/responses \
   -H 'Content-Type: application/json' \
-  -d '{"model":"cyber-frost","input":"What is a KV cache? Answer in one sentence.","max_output_tokens":128,"store":false}'
+  -d '{
+    "model": "local-model",
+    "input": "Explain prompt caching in one sentence.",
+    "reasoning": {"effort": "none"},
+    "store": false,
+    "max_output_tokens": 128
+  }'
 ```
 
 Both Responses and Chat Completions support JSON and streaming. The
 [serving guide](docs/serving.md#api) covers tools, authentication, and metrics.
 
-## Measured on Ampere
-
-These are per-GPU results for Cyber-Frost-35B EXL3 K8 on NVIDIA CMP 170HX.
-The Q8 KV pool is shared across requests.
-
-| GPU memory | Shared Q8 KV tokens | Concurrent slots |
-| --- | ---: | ---: |
-| 48 GiB | 631,808 | 2 |
-| 64 GiB | 1,924,096 | 4 |
-
-See the [Cyber-Frost test settings](docs/serving.md#cyber-frost-measurements).
-In a separate [Inkling benchmark](docs/inkling-measurements.md) on a 64 GiB
-CMP 170HX, single-request decode at 2K reached 38.66 tokens/s, versus
-21.48 tokens/s for the matched EXL3 control, with identical output.
-
 ## Documentation
 
 - [Serving guide](docs/serving.md): model commands, API behavior, memory settings, and containers.
+- [Benchmark example](docs/inkling-measurements.md): matched prefill and decode on NVIDIA CMP 170HX.
 - [AmpWeave v1](docs/ampweave-v1.md): checkpoint format, converter, and verification tools.
 - [Text sampling](docs/text-sampling.md): reproducibility, kernel selection, and measurements.
 - [Third-party notices](THIRD_PARTY.md).
