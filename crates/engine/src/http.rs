@@ -33,6 +33,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 mod choices;
+mod responses;
 mod text_tokens;
 use choices::{Event as ChoiceEvent, Feed as ChoiceFeed};
 use text_tokens::TextTokenMemo;
@@ -140,6 +141,7 @@ impl Http {
             .route("/v1/models", get(models))
             .route("/v1/chat/completions", chat_route)
             .route("/v1/completions", post(rendered))
+            .route("/v1/responses", post(respond))
             .layer(DefaultBodyLimit::max(body_limit))
             .with_state(Arc::new(self))
     }
@@ -365,7 +367,7 @@ async fn chat_inkling(State(s): State<Arc<Http>>, request: Request) -> Response 
         Err(response) => return response,
     };
     match checked_inkling(body, &s.model, |model| s.accepts_model(model)) {
-        Ok((input, options)) => submit(s, intake, input, options).await,
+        Ok((input, options)) => submit(s, intake, input, options, None).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -515,21 +517,25 @@ async fn chat(State(s): State<Arc<Http>>, request: Request) -> Response {
         return error(StatusCode::BAD_REQUEST, "unknown model");
     }
     match body.checked() {
-        Ok((messages, options)) => submit(s, intake, Input::Chat(messages), options).await,
+        Ok((messages, options)) => submit(s, intake, Input::Chat(messages), options, None).await,
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
 async fn chat_reasoning(State(s): State<Arc<Http>>, request: Request) -> Response {
-    let (intake, mut body) = match read_submission::<Value>(&s, request).await {
+    let (intake, body) = match read_submission::<Value>(&s, request).await {
         Ok(body) => body,
         Err(response) => return response,
     };
+    match checked_hybrid_chat(&s, body) {
+        Ok((input, options)) => submit(s, intake, input, options, None).await,
+        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+fn checked_hybrid_chat(s: &Http, mut body: Value) -> anyhow::Result<(Input, Options)> {
     let images = if let Some(vision) = s.tokenizer.reasoning_vision() {
-        match take_hybrid_images(&mut body, vision.tag()) {
-            Ok(images) => images,
-            Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
-        }
+        take_hybrid_images(&mut body, vision.tag())?
     } else {
         Vec::new()
     };
@@ -544,16 +550,47 @@ async fn chat_reasoning(State(s): State<Arc<Http>>, request: Request) -> Respons
     } else {
         ToolDialect::Qwen
     };
-    match checked_reasoning_chat(body, dialect, |model| s.accepts_model(model)) {
-        Ok((messages, options)) => {
-            let input = if images.is_empty() {
-                Input::Chat(messages)
-            } else {
-                Input::HybridImages(messages, images)
-            };
-            submit(s, intake, input, options).await
-        }
-        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
+    let (messages, options) =
+        checked_reasoning_chat(body, dialect, |model| s.accepts_model(model))?;
+    let input = if images.is_empty() {
+        Input::Chat(messages)
+    } else {
+        Input::HybridImages(messages, images)
+    };
+    Ok((input, options))
+}
+
+async fn respond(State(s): State<Arc<Http>>, request: Request) -> Response {
+    let (intake, body) = match read_submission::<Value>(&s, request).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let (chat, format) = match responses::normalize(body) {
+        Ok(result) => result,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if !chat["model"]
+        .as_str()
+        .is_some_and(|model| s.accepts_model(model))
+    {
+        return error(StatusCode::BAD_REQUEST, "unknown model");
+    }
+    let checked = if s.tokenizer.is_inkling() {
+        checked_inkling(chat, &s.model, |model| s.accepts_model(model))
+    } else if s.tokenizer.uses_reasoning_chat() {
+        checked_hybrid_chat(&s, chat)
+    } else {
+        serde_json::from_value::<ChatRequest>(chat)
+            .map_err(anyhow::Error::from)
+            .and_then(ChatRequest::checked)
+            .map(|(messages, options)| (Input::Chat(messages), options))
+    };
+    match checked {
+        Ok((input, options)) => submit(s, intake, input, options, Some(format)).await,
+        Err(_) => error(
+            StatusCode::BAD_REQUEST,
+            "invalid Responses input or options for this model",
+        ),
     }
 }
 
@@ -829,7 +866,7 @@ async fn rendered(State(s): State<Arc<Http>>, request: Request) -> Response {
     match body.checked() {
         Ok((prompt, mut options)) => {
             options.hy4 = hy4;
-            submit(s, intake, Input::Rendered(prompt), options).await
+            submit(s, intake, Input::Rendered(prompt), options, None).await
         }
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -840,6 +877,7 @@ async fn submit(
     intake: OwnedSemaphorePermit,
     mut input: Input,
     mut options: Options,
+    responses: Option<responses::Format>,
 ) -> Response {
     let received = Instant::now();
     if !s.is_ready() {
@@ -1032,7 +1070,9 @@ async fn submit(
         ))),
         None => ChoiceFeed::Single(rx),
     };
-    if streaming {
+    if let Some(format) = responses {
+        responses::reply(format, meta, feed, streaming, s.metrics.clone()).await
+    } else if streaming {
         stream(meta, feed, include_usage, s.metrics.clone())
     } else {
         collect(meta, feed).await

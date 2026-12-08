@@ -1,8 +1,8 @@
 # AmpWeave development handoff
 
-The engine is AmpWeave, with the `ampweave`, `ampweave-tools`, and
-`ampweave-replay` commands. The private repository uses the original
-`SourceHat/meshify-engine` URL. The project license is still undecided.
+The `SourceHat/AmpWeave` repository provides the `ampweave`,
+`ampweave-tools`, and `ampweave-replay` commands. The project license is
+still undecided.
 For Inkling and the checkpoint converter, see [AmpWeave v1](docs/ampweave-v1.md).
 
 The results below are from the first Qwen CMP session on 2026-11-25. Start with

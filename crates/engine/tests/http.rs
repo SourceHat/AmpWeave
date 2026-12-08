@@ -501,6 +501,164 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
 }
 
 #[tokio::test]
+async fn responses_use_shared_admission_and_metrics() -> Result<()> {
+    let tokenizer = fixture_tokenizer()?;
+    let scheduler = Scheduler::new(16, 256, 2, 160)?;
+    let (tx, rx) = mpsc::channel(32);
+    let metrics = Arc::new(Metrics::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let router = Http::new(
+        tokenizer.clone(),
+        tx.clone(),
+        "fixture".into(),
+        160,
+        "mock",
+        Some("fixture-key"),
+        metrics.clone(),
+    )
+    .with_model_aliases(vec!["fixture-alias".into()])
+    .router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let response_url = format!("{base}/v1/responses");
+    let send = |body: &Value| {
+        client
+            .post(&response_url)
+            .bearer_auth("fixture-key")
+            .json(body)
+    };
+    let mut body = json!({
+        "model":"fixture-alias", "input":"hello", "store":false,
+        "max_output_tokens":6, "include":["reasoning.encrypted_content"],
+        "service_tier":"auto", "metadata":{"fixture":"yes"},
+    });
+    assert_eq!(
+        client
+            .post(&response_url)
+            .json(&body)
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    assert_eq!(send(&body).send().await?.status(), 503);
+    let owner = std::thread::spawn(move || {
+        worker::run(Fake::default(), &tokenizer, &[5], scheduler, rx, metrics)
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client.get(format!("{base}/readyz")).send().await?.status() == 200 {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    let invalid = send(&json!({
+        "model":"fixture", "input":"hello", "previous_response_id":"resp_fixture"
+    }))
+    .send()
+    .await?;
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(
+        invalid.json::<Value>().await?["error"]["type"],
+        "invalid_request_error"
+    );
+    let too_long = send(&json!({
+        "model":"fixture", "input":vec!["hello"; 160].join(" ")
+    }))
+    .send()
+    .await?;
+    assert_eq!(too_long.status(), 400);
+    let reply: Value = send(&body).send().await?.error_for_status()?.json().await?;
+    assert_eq!(reply["object"], "response");
+    assert_eq!(reply["model"], "fixture");
+    assert_eq!(reply["status"], "completed");
+    assert_eq!(reply["output"][0]["content"][0]["type"], "output_text");
+
+    body["stream"] = json!(true);
+    body["max_output_tokens"] = json!(1);
+    let stream = send(&body).send().await?.error_for_status()?;
+    assert!(
+        stream.headers()["content-type"]
+            .to_str()?
+            .starts_with("text/event-stream")
+    );
+    let data = stream.text().await?;
+    let events = data
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[1]["type"], "response.in_progress");
+    assert!(
+        events
+            .iter()
+            .any(|v| v["type"] == "response.output_text.delta")
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.incomplete");
+    assert_eq!(
+        terminal["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(terminal["response"]["usage"]["output_tokens"], 1);
+    assert_ne!(reply["id"], terminal["response"]["id"]);
+
+    let chat: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("fixture-key")
+        .json(&json!({"model":"fixture","messages":[{"role":"user","content":"hello"}]}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(chat["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        reply["usage"]["output_tokens"],
+        chat["usage"]["completion_tokens"]
+    );
+    let generated = 2 * chat["usage"]["completion_tokens"].as_u64().unwrap() + 1;
+    let stats = client
+        .get(format!("{base}/metrics"))
+        .bearer_auth("fixture-key")
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    for sample in [
+        "ampweave_ready 1",
+        "ampweave_requests_total 3",
+        "ampweave_completed_total 3",
+        "ampweave_failed_total 0",
+        "ampweave_queued 0",
+        "ampweave_active 0",
+        "ampweave_kv_page_size_tokens 16",
+    ] {
+        assert!(
+            stats.lines().any(|line| line == sample),
+            "missing series: {sample}"
+        );
+    }
+    assert!(
+        stats
+            .lines()
+            .any(|line| line == format!("ampweave_generated_tokens_total {generated}"))
+    );
+    tx.send(worker::Command::Shutdown).await?;
+    owner.join().expect("fixture worker panicked")?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn long_repeats_and_extensions_reuse_tokenization_in_the_same_scope() -> Result<()> {
     let tokenizer = fixture_tokenizer()?;
     let mut scheduler = Scheduler::new(16, 16_384, 2, 8192)?;
