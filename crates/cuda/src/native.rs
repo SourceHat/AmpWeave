@@ -1,13 +1,53 @@
-use crate::check_released;
+use crate::{INKLING_ARCHS, check_released};
 use anyhow::{Context, Result, bail, ensure};
 use cudarc::driver::{
     CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, ValidAsZeroBits,
     result, sys,
 };
-use std::{collections::HashSet, ffi::c_void, marker::PhantomData, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    ffi::c_void,
+    marker::PhantomData,
+    rc::Rc,
+    sync::Arc,
+};
 
 type Ptr = *mut c_void;
 type Const = *const c_void;
+
+pub mod ampweave;
+mod av_noise;
+pub mod convrot;
+pub mod deepseek;
+pub mod exl3;
+pub mod flash_next;
+pub mod gguf;
+pub mod glm5;
+mod host_relay;
+pub mod hy4;
+pub mod inkling;
+mod inkling_ops;
+pub mod inkling_q8;
+pub mod ltx;
+pub mod ltx_modulation;
+pub mod ltx_time;
+pub mod mimo;
+pub mod mimo_attention;
+pub mod minimax_h3;
+mod page_runs;
+pub mod qwen3vl;
+mod qwen_attention;
+pub mod qwen_gdn;
+pub mod qwen_hybrid;
+pub mod qwen_image;
+mod reference_flash;
+pub mod split_rope;
+mod vocoder;
+pub mod wan;
+
+#[cfg(test)]
+mod greedy_test;
 
 #[repr(C)]
 struct Paged {
@@ -33,8 +73,17 @@ struct Paged {
 }
 
 unsafe extern "C" {
-    fn meshify_marlin_repack(stream: Ptr, w: *const u32, out: *mut u32, k: i32, n: i32) -> i32;
-    fn meshify_marlin_bf16(
+    fn ampweave_add_f32(stream: Ptr, x: Ptr, delta: Const, len: i32) -> i32;
+    fn ampweave_glm5_draft_join(
+        stream: Ptr,
+        first: Const,
+        second: Const,
+        output: Ptr,
+        rows: i32,
+        width: i32,
+    ) -> i32;
+    fn ampweave_marlin_repack(stream: Ptr, w: *const u32, out: *mut u32, k: i32, n: i32) -> i32;
+    fn ampweave_marlin_bf16(
         stream: Ptr,
         a: Const,
         w: Const,
@@ -49,9 +98,9 @@ unsafe extern "C" {
         sms: i32,
         shared: i32,
     ) -> i32;
-    fn meshify_paged_attention(stream: Ptr, p: *const Paged) -> i32;
-    fn meshify_paged_exl3_wide_prefill(stream: Ptr, p: *const Paged) -> i32;
-    fn meshify_exl3_reconstruct(
+    fn ampweave_paged_attention(stream: Ptr, p: *const Paged) -> i32;
+    fn ampweave_paged_exl3_wide_prefill(stream: Ptr, p: *const Paged) -> i32;
+    fn ampweave_exl3_reconstruct(
         stream: Ptr,
         packed: *const u16,
         su: *const u16,
@@ -62,7 +111,7 @@ unsafe extern "C" {
         bits: i32,
         codebook: i32,
     ) -> i32;
-    fn meshify_exl3_rotated_prefix(
+    fn ampweave_exl3_rotated_prefix(
         stream: Ptr,
         packed: *const u16,
         w: *mut u16,
@@ -70,8 +119,8 @@ unsafe extern "C" {
         n: i32,
         codebook: i32,
     ) -> i32;
-    fn meshify_exl3_gemv_blocks_per_sm(blocks: *mut i32) -> i32;
-    fn meshify_exl3_gemv(
+    fn ampweave_exl3_gemv_blocks_per_sm(blocks: *mut i32) -> i32;
+    fn ampweave_exl3_gemv(
         stream: Ptr,
         x: *const u16,
         packed: *const u16,
@@ -83,7 +132,7 @@ unsafe extern "C" {
         n: i32,
         max_blocks: i32,
     ) -> i32;
-    fn meshify_exl3_mlp_dot(
+    fn ampweave_exl3_mlp_dot(
         stream: Ptr,
         x: *const u16,
         packed: *const u16,
@@ -94,7 +143,7 @@ unsafe extern "C" {
         k: i32,
         n: i32,
     ) -> i32;
-    fn meshify_exl3_mlp_rows(
+    fn ampweave_exl3_mlp_rows(
         stream: Ptr,
         x: *const u16,
         packed: *const u16,
@@ -106,7 +155,7 @@ unsafe extern "C" {
         k: i32,
         n: i32,
     ) -> i32;
-    fn meshify_exl3_resident_mlp(
+    fn ampweave_exl3_resident_mlp(
         stream: Ptr,
         x: Const,
         weights: Const,
@@ -116,10 +165,10 @@ unsafe extern "C" {
         k: i32,
         n: i32,
     ) -> i32;
-    fn meshify_blas_create(stream: Ptr, out: *mut Ptr) -> i32;
-    fn meshify_blas_destroy(blas: Ptr) -> i32;
-    fn meshify_blas_full_reduce(blas: Ptr, enabled: i32) -> i32;
-    fn meshify_gemm(
+    fn ampweave_blas_create(stream: Ptr, out: *mut Ptr) -> i32;
+    fn ampweave_blas_destroy(blas: Ptr) -> i32;
+    fn ampweave_blas_full_reduce(blas: Ptr, enabled: i32) -> i32;
+    fn ampweave_gemm(
         blas: Ptr,
         a: Const,
         w: Const,
@@ -131,7 +180,7 @@ unsafe extern "C" {
         transpose_weight: i32,
         float_output: i32,
     ) -> i32;
-    fn meshify_awq_dequant(
+    fn ampweave_awq_dequant(
         stream: Ptr,
         w: *const u32,
         z: *const u32,
@@ -141,7 +190,7 @@ unsafe extern "C" {
         n: i32,
         fp16_scale: i32,
     ) -> i32;
-    fn meshify_gather(
+    fn ampweave_gather(
         stream: Ptr,
         ids: *const i32,
         x: *const u16,
@@ -149,7 +198,7 @@ unsafe extern "C" {
         rows: i32,
         width: i32,
     ) -> i32;
-    fn meshify_append(
+    fn ampweave_append(
         stream: Ptr,
         x: *const u16,
         pages: *mut u16,
@@ -157,7 +206,7 @@ unsafe extern "C" {
         rows: i32,
         width: i32,
     ) -> i32;
-    fn meshify_norm(
+    fn ampweave_norm(
         stream: Ptr,
         x: *const u16,
         weight: *const u16,
@@ -167,7 +216,7 @@ unsafe extern "C" {
         eps: f32,
         fp16: i32,
     ) -> i32;
-    fn meshify_qk_norm_rope(
+    fn ampweave_qk_norm_rope(
         stream: Ptr,
         x: *mut u16,
         weight: *const u16,
@@ -178,7 +227,7 @@ unsafe extern "C" {
         theta: f32,
         fp16: i32,
     ) -> i32;
-    fn meshify_elementwise(
+    fn ampweave_elementwise(
         stream: Ptr,
         a: *mut u16,
         b: *const u16,
@@ -186,7 +235,7 @@ unsafe extern "C" {
         silu: i32,
         fp16: i32,
     ) -> i32;
-    fn meshify_greedy(
+    fn ampweave_greedy(
         stream: Ptr,
         logits: *const f32,
         scores: *mut f32,
@@ -195,7 +244,92 @@ unsafe extern "C" {
         rows: i32,
         vocab: i32,
     ) -> i32;
+    fn ampweave_stable_fp16_gemm(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        rows: i32,
+        width: i32,
+        columns: i32,
+        transposed: i32,
+        fp32: i32,
+    ) -> i32;
+    fn ampweave_stable_bf16_gemm(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        rows: i32,
+        width: i32,
+        columns: i32,
+        transposed: i32,
+        fp32: i32,
+        batches: i32,
+        input_stride: usize,
+        weight_stride: usize,
+        output_stride: usize,
+    ) -> i32;
+    fn ampweave_prefetch_fp16_gemm(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        rows: i32,
+        width: i32,
+        columns: i32,
+        transposed: i32,
+        fp32: i32,
+    ) -> i32;
+    fn ampweave_prefetch_fp16_gemm_sm80(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        rows: i32,
+        width: i32,
+        columns: i32,
+        transposed: i32,
+        fp32: i32,
+    ) -> i32;
+    fn ampweave_thin_fp16_gemm(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        rows: i32,
+        width: i32,
+        columns: i32,
+        transposed: i32,
+        fp32: i32,
+    ) -> i32;
+    fn ampweave_thin_fp16_gemm_cols4(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        rows: i32,
+        width: i32,
+        columns: i32,
+        transposed: i32,
+        fp32: i32,
+    ) -> i32;
+    fn ampweave_partitioned_fp16_gemm(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        partial: Ptr,
+        scratch_words: usize,
+        rows: i32,
+        width: i32,
+        columns: i32,
+        fp32: i32,
+    ) -> i32;
 }
+
+const PARTITIONED_FP16_WORDS: usize = 4 << 20;
+const PARTITIONED_FP16_BYTES: u64 = (PARTITIONED_FP16_WORDS * size_of::<f32>()) as u64;
 
 fn status(result: i32, name: &str) -> Result<()> {
     ensure!(result == 0, "{name} returned native status {result}");
@@ -214,19 +348,68 @@ fn uuid_text(uuid: sys::CUuuid) -> String {
     s
 }
 
-// Keep one context, stream and cuBLAS handle on their creating thread.
+// Keep the context, stream and cuBLAS handles on their creating thread.
 pub struct Gpu {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     blas: Ptr,
+    default_blas: Cell<Ptr>,
     pub sm_count: usize,
     shared_mem_per_block: i32,
+    small_matmul_width: usize,
+    stable_fp16_matmul: bool,
+    stable_bf16_matmul: bool,
+    partitioned_fp16: Option<RefCell<CudaSlice<f32>>>,
+    use_fp16_partitions: bool,
+    use_fp16_prefetch: bool,
+    use_fp16_wide_prefetch: bool,
+    use_fp16_wide_prefill: bool,
+    use_fp16_tall_prefill: bool,
+    use_compact_qsa: bool,
+    use_paged_qsa: bool,
+    use_wide_qsa: bool,
+    use_pruned_qsa: bool,
+    use_qwen4_fast_recurrent: bool,
+    use_fp16_thin: bool,
+    use_sm80_qwen4_prefetch: bool,
+    use_packed_fp16: bool,
+    fuse_flash_next_residual: bool,
+    pair_flash_next_experts: bool,
+    pair_qwen4_expert_mode: i32,
+    reference_image_attention: bool,
+    staging: inkling::loader::StagingCache,
     _thread: PhantomData<Rc<()>>,
+}
+
+fn supports_inkling(archs: &str, major: u32, minor: u32) -> bool {
+    // A CUDA cubin is compatible with later minor revisions of its own major.
+    archs.split(';').any(|arch| {
+        arch.parse::<u32>()
+            .is_ok_and(|arch| arch / 10 == major && arch % 10 <= minor)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn inkling_uses_the_compiled_cuda_architectures() {
+    assert!(supports_inkling("80;86;120", 8, 9));
+    assert!(supports_inkling("80;86;120", 12, 0));
+    assert!(!supports_inkling("80;86;120", 9, 0));
+    assert!(supports_inkling("90", 9, 0));
+    assert!(!supports_inkling("86", 8, 0));
 }
 
 impl Gpu {
     pub fn open_released(uuid: &str) -> Result<Self> {
         check_released(uuid)?;
+        Self::open(uuid, false)
+    }
+
+    pub fn open_ampweave(uuid: &str) -> Result<Self> {
+        Self::open(uuid, true)
+    }
+
+    fn open(uuid: &str, ampweave: bool) -> Result<Self> {
         let mut ordinal = None;
         for i in 0..CudaContext::device_count()? {
             let dev = result::device::get(i)?;
@@ -237,6 +420,16 @@ impl Gpu {
         }
         let ctx = CudaContext::new(ordinal.context("GPU UUID is not visible to CUDA")?)?;
         ensure!(uuid_text(ctx.uuid()?) == uuid, "CUDA UUID mismatch");
+        if ampweave {
+            let major = ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+            let minor = ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+            ensure!(
+                supports_inkling(INKLING_ARCHS, major.try_into()?, minor.try_into()?),
+                "Inkling CUDA capability {major}.{minor} requires a compatible build (built for {INKLING_ARCHS})"
+            );
+        }
         let sm_count = ctx
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
             .try_into()?;
@@ -250,15 +443,38 @@ impl Gpu {
         let stream = ctx.new_stream()?;
         let mut blas = std::ptr::null_mut();
         status(
-            unsafe { meshify_blas_create(stream.cu_stream().cast(), &mut blas) },
+            unsafe { ampweave_blas_create(stream.cu_stream().cast(), &mut blas) },
             "create cuBLAS",
         )?;
         Ok(Self {
             ctx,
             stream,
             blas,
+            default_blas: Cell::new(std::ptr::null_mut()),
             sm_count,
             shared_mem_per_block,
+            small_matmul_width: 0,
+            stable_fp16_matmul: false,
+            stable_bf16_matmul: false,
+            partitioned_fp16: None,
+            use_fp16_partitions: false,
+            use_fp16_prefetch: false,
+            use_fp16_wide_prefetch: false,
+            use_fp16_wide_prefill: false,
+            use_fp16_tall_prefill: false,
+            use_compact_qsa: false,
+            use_paged_qsa: false,
+            use_wide_qsa: false,
+            use_pruned_qsa: false,
+            use_qwen4_fast_recurrent: true,
+            use_fp16_thin: false,
+            use_sm80_qwen4_prefetch: false,
+            use_packed_fp16: false,
+            fuse_flash_next_residual: false,
+            pair_flash_next_experts: false,
+            pair_qwen4_expert_mode: 0,
+            reference_image_attention: false,
+            staging: Default::default(),
             _thread: PhantomData,
         })
     }
@@ -268,10 +484,14 @@ impl Gpu {
     }
 
     fn read<T>(&self, slice: &CudaSlice<T>) -> Const {
+        self.read_view(slice)
+    }
+
+    fn read_view<T>(&self, slice: &impl DevicePtr<T>) -> Const {
         slice.device_ptr(&self.stream).0 as Const
     }
 
-    fn write<T>(&self, slice: &mut CudaSlice<T>) -> Ptr {
+    fn write<T>(&self, slice: &mut impl DevicePtrMut<T>) -> Ptr {
         slice.device_ptr_mut(&self.stream).0 as Ptr
     }
 
@@ -288,6 +508,23 @@ impl Gpu {
         ))
     }
 
+    fn select_paired_expert_projections(&mut self, enabled: bool, qwen4: bool) {
+        // Match PairShortPanels and PairSm80 in exl3_moe.cu.
+        const SHORT_PANELS: i32 = 1;
+        const SM80: i32 = 2;
+        self.pair_flash_next_experts = enabled;
+        self.pair_qwen4_expert_mode = if enabled && qwen4 {
+            SHORT_PANELS
+                | if self.compute_capability().is_ok_and(|cc| cc == (8, 0)) {
+                    SM80
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+    }
+
     pub fn supports_cmp_residency(&self) -> Result<bool> {
         Ok(self.sm_count == 74 && self.compute_capability()? == (8, 0))
     }
@@ -296,7 +533,49 @@ impl Gpu {
         Ok(self.stream.synchronize()?)
     }
 
-    pub(crate) fn elapsed_ms(&self, run: impl FnOnce() -> Result<()>) -> Result<f64> {
+    fn add_f32(&self, x: &mut CudaSlice<f32>, delta: &CudaSlice<f32>, len: usize) -> Result<()> {
+        ensure!(
+            len > 0 && len <= x.len().min(delta.len()),
+            "invalid FP32 residual span"
+        );
+        status(
+            unsafe {
+                ampweave_add_f32(self.raw(), self.write(x), self.read(delta), len.try_into()?)
+            },
+            "FP32 residual addition",
+        )
+    }
+
+    fn join_f16(
+        &self,
+        first: &CudaSlice<u16>,
+        second: &CudaSlice<u16>,
+        output: &mut CudaSlice<u16>,
+        rows: usize,
+        width: usize,
+    ) -> Result<()> {
+        let size = rows.checked_mul(width).context("FP16 join overflow")?;
+        ensure!(
+            size > 0 && size <= first.len().min(second.len()).min(output.len() / 2),
+            "invalid FP16 join span"
+        );
+        status(
+            unsafe {
+                ampweave_glm5_draft_join(
+                    self.raw(),
+                    self.read(first),
+                    self.read(second),
+                    self.write(output),
+                    rows.try_into()?,
+                    width.try_into()?,
+                )
+            },
+            "join two FP16 row planes",
+        )
+    }
+
+    /// Measure work queued on this GPU stream with CUDA events.
+    pub fn elapsed_ms(&self, run: impl FnOnce() -> Result<()>) -> Result<f64> {
         let flags = Some(sys::CUevent_flags::CU_EVENT_DEFAULT);
         let start = self.stream.record_event(flags)?;
         run()?;
@@ -325,6 +604,21 @@ impl Gpu {
         Ok(self.stream.clone_dtoh(slice)?)
     }
 
+    #[doc(hidden)]
+    pub fn download_view<T: DeviceRepr>(&self, slice: &impl DevicePtr<T>) -> Result<Vec<T>> {
+        Ok(self.stream.clone_dtoh(slice)?)
+    }
+
+    #[doc(hidden)]
+    pub fn upload_view<T: DeviceRepr>(
+        &self,
+        source: &[T],
+        target: &mut impl DevicePtrMut<T>,
+    ) -> Result<()> {
+        ensure!(source.len() == target.len(), "CUDA copy span mismatch");
+        Ok(self.stream.memcpy_htod(source, target)?)
+    }
+
     pub(crate) fn download_prefix<T: DeviceRepr>(
         &self,
         slice: &CudaSlice<T>,
@@ -341,9 +635,9 @@ impl Gpu {
         indices: &mut CudaSlice<i32>,
         winners: &mut CudaSlice<i32>,
         (rows, vocab): (usize, usize),
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Vec<Option<u32>>> {
         ensure!(
-            (1..=4).contains(&rows)
+            (1..=32).contains(&rows)
                 && (2..=262144).contains(&vocab)
                 && logits.len() >= rows * vocab
                 && scores.len() >= rows * 32
@@ -353,7 +647,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_greedy(
+                ampweave_greedy(
                     self.raw(),
                     self.read(logits).cast(),
                     self.write(scores).cast(),
@@ -365,11 +659,21 @@ impl Gpu {
             },
             "device greedy argmax",
         )?;
+        self.download_argmax(winners, rows, vocab)
+    }
+
+    pub(crate) fn download_argmax(
+        &self,
+        winners: &CudaSlice<i32>,
+        rows: usize,
+        vocab: usize,
+    ) -> Result<Vec<Option<u32>>> {
         self.download_prefix(winners, rows)?
             .into_iter()
-            .map(|id| {
-                ensure!(id >= 0 && (id as usize) < vocab, "non-finite device logits");
-                Ok(id as u32)
+            .map(|id| match id {
+                -1 => Ok(None),
+                id if id >= 0 && (id as usize) < vocab => Ok(Some(id as u32)),
+                _ => bail!("invalid device argmax index"),
             })
             .collect()
     }
@@ -380,6 +684,18 @@ impl Gpu {
             "CUDA buffer size overflow"
         );
         Ok(self.stream.alloc_zeros(len)?)
+    }
+
+    /// Allocate scratch that will be fully written on this stream before any read.
+    ///
+    /// # Safety
+    /// The caller must issue the complete write before the buffer is consumed.
+    unsafe fn overwritten<T: DeviceRepr>(&self, len: usize) -> Result<CudaSlice<T>> {
+        ensure!(
+            len > 0 && len <= usize::MAX / std::mem::size_of::<T>(),
+            "CUDA buffer size overflow"
+        );
+        Ok(unsafe { self.stream.alloc(len)? })
     }
 
     pub(crate) fn gather(
@@ -399,14 +715,24 @@ impl Gpu {
             "invalid gather indices"
         );
         let rows = self.upload(ids)?;
+        self.gather_device(&rows, x, out, width)
+    }
+
+    pub(super) fn gather_device(
+        &self,
+        rows: &CudaSlice<i32>,
+        x: &CudaSlice<u16>,
+        out: &mut CudaSlice<u16>,
+        width: usize,
+    ) -> Result<()> {
         status(
             unsafe {
-                meshify_gather(
+                ampweave_gather(
                     self.raw(),
-                    self.read(&rows).cast(),
+                    self.read(rows).cast(),
                     self.read(x).cast(),
                     self.write(out).cast(),
-                    ids.len().try_into()?,
+                    rows.len().try_into()?,
                     width.try_into()?,
                 )
             },
@@ -430,7 +756,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_append(
+                ampweave_append(
                     self.raw(),
                     self.read(x).cast(),
                     self.write(kv).cast(),
@@ -459,7 +785,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_norm(
+                ampweave_norm(
                     self.raw(),
                     self.read(x).cast(),
                     self.read(w).cast(),
@@ -487,7 +813,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_qk_norm_rope(
+                ampweave_qk_norm_rope(
                     self.raw(),
                     self.write(x).cast(),
                     self.read(w).cast(),
@@ -517,7 +843,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_elementwise(
+                ampweave_elementwise(
                     self.raw(),
                     self.write(a).cast(),
                     self.read(b).cast(),
@@ -536,6 +862,19 @@ impl Gpu {
         a: &CudaSlice<u16>,
         w: &CudaSlice<u16>,
         out: &mut CudaSlice<T>,
+        shape: (usize, usize, usize),
+        fp16: bool,
+        transpose: bool,
+    ) -> Result<()> {
+        self.gemm_view(a, w, out, shape, fp16, transpose)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_view<T: DeviceRepr>(
+        &self,
+        a: &CudaSlice<u16>,
+        w: &impl DevicePtr<u16>,
+        out: &mut CudaSlice<T>,
         (m, k, n): (usize, usize, usize),
         fp16: bool,
         transpose: bool,
@@ -545,12 +884,128 @@ impl Gpu {
             "invalid GEMM output dtype"
         );
         spans((m, k, n), a.len(), w.len(), out.len())?;
+        if !fp16 && self.stable_bf16_matmul && k.is_multiple_of(16) {
+            return status(
+                unsafe {
+                    ampweave_stable_bf16_gemm(
+                        self.raw(),
+                        self.read(a),
+                        self.read_view(w),
+                        self.write(out),
+                        m.try_into()?,
+                        k.try_into()?,
+                        n.try_into()?,
+                        transpose as i32,
+                        i32::from(size_of::<T>() == 4),
+                        1,
+                        0,
+                        0,
+                        0,
+                    )
+                },
+                "fixed accumulation BF16 GEMM",
+            );
+        }
+        if fp16 && self.stable_fp16_matmul && k.is_multiple_of(16) {
+            let fp32 = i32::from(size_of::<T>() == 4);
+            if self.use_fp16_partitions
+                && transpose
+                && (2048..=16384).contains(&k)
+                && (48..=512).contains(&n)
+                && let Some(partial) = &self.partitioned_fp16
+            {
+                let mut partial = partial.borrow_mut();
+                return status(
+                    unsafe {
+                        ampweave_partitioned_fp16_gemm(
+                            self.raw(),
+                            self.read(a),
+                            self.read_view(w),
+                            self.write(out),
+                            self.write(&mut *partial),
+                            PARTITIONED_FP16_WORDS,
+                            m.try_into()?,
+                            k.try_into()?,
+                            n.try_into()?,
+                            fp32,
+                        )
+                    },
+                    "partitioned fixed FP16 GEMM",
+                );
+            }
+            let prefetchable =
+                transpose && m <= 512 && (2048..=16384).contains(&k) && (48..=512).contains(&n);
+            let wide_prefetch = transpose
+                && (256..=16384).contains(&k)
+                && (2048..=262144).contains(&n)
+                && (self.use_fp16_wide_prefetch && m <= 32
+                    || self.use_fp16_wide_prefill
+                        && (33..=4096).contains(&m)
+                        && k.is_multiple_of(64)
+                        && n.is_multiple_of(64));
+            let thin_indexer = self.use_sm80_qwen4_prefetch
+                && transpose
+                && (k, n, fp32) == (2048, 640, 0)
+                && m <= 80;
+            let narrow_prefill = self.use_fp16_tall_prefill
+                && transpose
+                && m <= 4096
+                && match (k, n, fp32) {
+                    (8192, 256 | 260, 1) => m >= 512,
+                    (2048, 512, 0) => m >= 384,
+                    (2048, 640, 0) => m > 80,
+                    _ => false,
+                };
+            // Qwen4's prefetch mode also enables wider narrow-projection tiles.
+            let thin_rows = if self.use_fp16_wide_prefetch {
+                if fp32 != 0 { 512 } else { 64 }
+            } else {
+                16
+            };
+            let project = if narrow_prefill {
+                ampweave_prefetch_fp16_gemm_sm80
+            } else if self.use_fp16_thin && (thin_indexer || prefetchable && m <= thin_rows) {
+                if self.use_sm80_qwen4_prefetch
+                    && ((thin_indexer && m <= 16)
+                        || (m <= 48 && matches!((k, n), (8192, 260) | (2048, 256))))
+                {
+                    ampweave_thin_fp16_gemm_cols4
+                } else {
+                    ampweave_thin_fp16_gemm
+                }
+            } else if wide_prefetch && self.use_fp16_tall_prefill && m >= 512 {
+                ampweave_prefetch_fp16_gemm_sm80
+            } else if wide_prefetch
+                || (self.use_fp16_prefetch || self.use_fp16_thin) && prefetchable
+            {
+                ampweave_prefetch_fp16_gemm
+            } else {
+                ampweave_stable_fp16_gemm
+            };
+            return status(
+                unsafe {
+                    project(
+                        self.raw(),
+                        self.read(a),
+                        self.read_view(w),
+                        self.write(out),
+                        m.try_into()?,
+                        k.try_into()?,
+                        n.try_into()?,
+                        transpose as i32,
+                        fp32,
+                    )
+                },
+                "fixed accumulation FP16 GEMM",
+            );
+        }
+        let m = self.matmul_width(m, a.len() / k, out.len() / n);
         status(
             unsafe {
-                meshify_gemm(
+                ampweave_gemm(
                     self.blas,
                     self.read(a),
-                    self.read(w),
+                    self.read_view(w),
                     self.write(out),
                     m.try_into()?,
                     k.try_into()?,
@@ -564,10 +1019,164 @@ impl Gpu {
         )
     }
 
+    /// Use the ordinary cuBLAS dimensions of each request in a packed projection.
+    fn gemm_bf16_lanes<T: DeviceRepr>(
+        &self,
+        a: &CudaSlice<u16>,
+        w: &CudaSlice<u16>,
+        out: &mut CudaSlice<T>,
+        (rows, k, n): (usize, usize, usize),
+        lanes: &[usize],
+    ) -> Result<()> {
+        if lanes.is_empty() {
+            return self.gemm(a, w, out, (rows, k, n), false, true);
+        }
+        let fp32 = match size_of::<T>() {
+            2 => 0,
+            4 => 1,
+            _ => anyhow::bail!("invalid GEMM output dtype"),
+        };
+        spans((rows, k, n), a.len(), w.len(), out.len())?;
+        ensure!(
+            lanes.iter().all(|&m| m > 0) && lanes.iter().sum::<usize>() == rows,
+            "projection lanes do not cover the packed rows"
+        );
+        let k_i = k.try_into()?;
+        let n_i = n.try_into()?;
+        let weight = self.read(w);
+        let launch = |m: usize, x, y| {
+            status(
+                unsafe {
+                    ampweave_gemm(self.blas, x, weight, y, m.try_into()?, k_i, n_i, 0, 1, fp32)
+                },
+                "cuBLAS BF16 lane projection",
+            )
+        };
+        let mut start = 0;
+        for &m in lanes {
+            let end = start + m;
+            let input = a.slice(start * k..end * k);
+            let padded = self.matmul_width(m, a.len() / k, out.len() / n);
+            let mut target = out.slice_mut(start * n..end * n);
+            if padded == m {
+                launch(m, self.read_view(&input), self.write(&mut target))?;
+            } else {
+                let mut staging = self.zeros::<u16>(padded * k)?;
+                self.stream
+                    .memcpy_dtod(&input, &mut staging.slice_mut(..m * k))?;
+                let mut projected = unsafe { self.overwritten::<T>(padded * n)? };
+                launch(padded, self.read(&staging), self.write(&mut projected))?;
+                self.stream
+                    .memcpy_dtod(&projected.slice(..m * n), &mut target)?;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     pub fn full_precision_reduction(&self, enabled: bool) -> Result<()> {
         status(
-            unsafe { meshify_blas_full_reduce(self.blas, enabled as i32) },
+            unsafe { ampweave_blas_full_reduce(self.blas, enabled as i32) },
             "cuBLAS math mode",
+        )
+    }
+
+    /// Checkpoint-specific math that must retain the cuBLAS default.
+    fn default_blas(&self) -> Result<Ptr> {
+        let mut handle = self.default_blas.get();
+        if handle.is_null() {
+            self.ctx.bind_to_thread()?;
+            status(
+                unsafe { ampweave_blas_create(self.raw(), &mut handle) },
+                "create cuBLAS with default reduction",
+            )?;
+            self.default_blas.set(handle);
+        }
+        Ok(handle)
+    }
+
+    pub fn set_stable_fp16_matmul(&mut self, enabled: bool) {
+        self.stable_fp16_matmul = enabled;
+    }
+
+    pub fn set_stable_bf16_matmul(&mut self, enabled: bool) {
+        self.stable_bf16_matmul = enabled;
+    }
+
+    fn reserve_fp16_partitions(&mut self) -> Result<()> {
+        self.partitioned_fp16 = Some(RefCell::new(unsafe {
+            self.overwritten(PARTITIONED_FP16_WORDS)?
+        }));
+        self.use_fp16_partitions = true;
+        Ok(())
+    }
+
+    pub fn set_reference_image_attention(&mut self, enabled: bool) -> Result<()> {
+        ensure!(
+            !enabled || cfg!(ampweave_reference_flash),
+            "reference image attention requires prepare-native --reference-flash"
+        );
+        self.reference_image_attention = enabled;
+        Ok(())
+    }
+
+    /// Use the same cuBLAS row geometry for thin packed decode batches.
+    /// Caller buffers must already reserve room for the unused output rows.
+    pub fn set_small_matmul_width(&mut self, width: usize) -> Result<()> {
+        ensure!(
+            matches!(width, 0 | 8 | 16),
+            "unsupported small matmul width"
+        );
+        self.small_matmul_width = width;
+        Ok(())
+    }
+
+    fn matmul_width(&self, rows: usize, input_rows: usize, output_rows: usize) -> usize {
+        let width = self.small_matmul_width;
+        if rows < width && width <= input_rows.min(output_rows) {
+            width
+        } else {
+            rows
+        }
+    }
+
+    pub(super) fn gemm_f32(
+        &self,
+        a: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        shape: (usize, usize, usize),
+        transpose: bool,
+    ) -> Result<()> {
+        self.gemm_f32_view(a, w, out, shape, transpose)
+    }
+
+    fn gemm_f32_view(
+        &self,
+        a: &impl DevicePtr<f32>,
+        w: &CudaSlice<f32>,
+        out: &mut impl DevicePtrMut<f32>,
+        (m, k, n): (usize, usize, usize),
+        transpose: bool,
+    ) -> Result<()> {
+        spans((m, k, n), a.len(), w.len(), out.len())?;
+        let m = self.matmul_width(m, a.len() / k, out.len() / n);
+        status(
+            unsafe {
+                ampweave_gemm(
+                    self.blas,
+                    self.read_view(a),
+                    self.read(w),
+                    self.write(out),
+                    m.try_into()?,
+                    k.try_into()?,
+                    n.try_into()?,
+                    2,
+                    transpose as i32,
+                    1,
+                )
+            },
+            "FP32 cuBLAS GEMM",
         )
     }
 
@@ -584,7 +1193,7 @@ impl Gpu {
         ensure!(dense.len() >= k * n, "AWQ scratch is too short");
         status(
             unsafe {
-                meshify_awq_dequant(
+                ampweave_awq_dequant(
                     self.raw(),
                     self.read(w).cast(),
                     self.read(z).cast(),
@@ -611,7 +1220,7 @@ impl Gpu {
         let mut out = self.zeros(w.len())?;
         status(
             unsafe {
-                meshify_marlin_repack(
+                ampweave_marlin_repack(
                     self.raw(),
                     self.read(w).cast(),
                     self.write(&mut out).cast(),
@@ -648,7 +1257,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_marlin_bf16(
+                ampweave_marlin_bf16(
                     self.raw(),
                     self.read(a),
                     self.read(w),
@@ -683,7 +1292,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_exl3_reconstruct(
+                ampweave_exl3_reconstruct(
                     self.raw(),
                     self.read(packed).cast(),
                     self.read(su).cast(),
@@ -714,7 +1323,7 @@ impl Gpu {
         );
         let mut blocks = 0;
         status(
-            unsafe { meshify_exl3_gemv_blocks_per_sm(&mut blocks) },
+            unsafe { ampweave_exl3_gemv_blocks_per_sm(&mut blocks) },
             "EXL3 cooperative GEMV occupancy",
         )?;
         ensure!(blocks > 0, "EXL3 cooperative GEMV has no resident blocks");
@@ -746,7 +1355,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_exl3_gemv(
+                ampweave_exl3_gemv(
                     self.raw(),
                     self.read(x).cast(),
                     self.read(packed).cast(),
@@ -785,7 +1394,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_exl3_mlp_dot(
+                ampweave_exl3_mlp_dot(
                     self.raw(),
                     self.read(x).cast(),
                     self.read(packed).cast(),
@@ -824,7 +1433,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_exl3_mlp_rows(
+                ampweave_exl3_mlp_rows(
                     self.raw(),
                     self.read(x).cast(),
                     self.read(packed).cast(),
@@ -859,7 +1468,7 @@ impl Gpu {
         );
         status(
             unsafe {
-                meshify_exl3_resident_mlp(
+                ampweave_exl3_resident_mlp(
                     self.raw(),
                     self.read(x),
                     self.read(weights),
@@ -884,7 +1493,7 @@ impl Gpu {
         let mut rotated = self.zeros(k * 128)?;
         status(
             unsafe {
-                meshify_exl3_rotated_prefix(
+                ampweave_exl3_rotated_prefix(
                     self.raw(),
                     self.read(packed).cast(),
                     self.write(&mut rotated).cast(),
@@ -937,9 +1546,9 @@ impl Gpu {
             fp16: fp16 as i32,
         };
         let launch = if plan.uses_wide_prefill() {
-            meshify_paged_exl3_wide_prefill
+            ampweave_paged_exl3_wide_prefill
         } else {
-            meshify_paged_attention
+            ampweave_paged_attention
         };
         status(
             unsafe { launch(self.raw(), &param) },
@@ -953,7 +1562,10 @@ impl Drop for Gpu {
         let _ = self.ctx.bind_to_thread();
         let _ = self.stream.synchronize();
         unsafe {
-            meshify_blas_destroy(self.blas);
+            if !self.default_blas.get().is_null() {
+                ampweave_blas_destroy(self.default_blas.get());
+            }
+            ampweave_blas_destroy(self.blas);
         }
     }
 }

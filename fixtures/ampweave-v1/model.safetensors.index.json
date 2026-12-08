@@ -1,0 +1,13 @@
+{
+  "metadata": {
+    "total_size": 8960
+  },
+  "weight_map": {
+    "model.llm.layers.0.mlp.experts.down.q": "ampweave-layer-000.safetensors",
+    "model.llm.layers.0.mlp.experts.down.scale": "ampweave-layer-000.safetensors",
+    "model.llm.layers.0.mlp.experts.gate_up.columns": "ampweave-layer-000.safetensors",
+    "model.llm.layers.0.mlp.experts.gate_up.kept": "ampweave-layer-000.safetensors",
+    "model.llm.layers.0.mlp.experts.gate_up.q": "ampweave-layer-000.safetensors",
+    "model.llm.layers.0.mlp.experts.gate_up.scale": "ampweave-layer-000.safetensors"
+  }
+}

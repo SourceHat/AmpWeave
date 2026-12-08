@@ -1,0 +1,155 @@
+use super::{AttentionLayout, ExpertLayout};
+use crate::{
+    exl3::LinearSpec,
+    model::{Dtype, WeightArchive},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{fs::File, path::Path};
+
+#[derive(Deserialize)]
+struct Model {
+    model_type: String,
+    text_config: Config,
+}
+
+#[derive(Deserialize)]
+struct Config {
+    num_hidden_layers: usize,
+    num_nextn_predict_layers: usize,
+    n_mtp_layers: Option<usize>,
+    vocab_size: usize,
+    compress_ratios: Vec<usize>,
+    dspark_block_size: usize,
+    dspark_noise_token_id: u32,
+    dspark_target_layer_ids: Vec<usize>,
+    dspark_markov_rank: usize,
+    dspark_n_routed_experts: usize,
+    dspark_num_experts_per_tok: usize,
+    dspark_draft_topk: Option<usize>,
+    draft_vocab_size: Option<usize>,
+    sample_from_anchor: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DraftLayout {
+    pub layers: usize,
+    pub target_layers: Vec<usize>,
+    pub depth: usize,
+    pub noise: u32,
+    pub vocab: usize,
+    pub rank: usize,
+    pub experts: usize,
+    pub top: usize,
+    pub hidden: usize,
+    pub context: usize,
+    pub window: usize,
+    pub weight_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DraftRequest {
+    pub anchor: u32,
+    pub position: usize,
+}
+
+impl DraftLayout {
+    pub fn inspect(dir: &Path, archive: &WeightArchive) -> Result<Self> {
+        Self::inspect_with_attention(dir, archive, &AttentionLayout::open(dir)?)
+    }
+
+    pub fn inspect_with_attention(
+        dir: &Path,
+        archive: &WeightArchive,
+        attention: &AttentionLayout,
+    ) -> Result<Self> {
+        let model: Model = serde_json::from_reader(File::open(dir.join("config.json"))?)?;
+        let c = model.text_config;
+        let layers = c.n_mtp_layers.unwrap_or(c.num_nextn_predict_layers);
+        let end = c
+            .num_hidden_layers
+            .checked_add(layers)
+            .context("DSpark layer count overflow")?;
+        ensure!(
+            model.model_type == "deepseek_v41"
+                && (1..=8).contains(&layers)
+                && c.compress_ratios
+                    .get(c.num_hidden_layers..end)
+                    .is_some_and(|r| r.iter().all(|&x| x == 0))
+                && c.sample_from_anchor.unwrap_or(true)
+                && c.draft_vocab_size.unwrap_or(c.vocab_size) == c.vocab_size
+                && c.dspark_draft_topk.is_none()
+                && (1..=16).contains(&c.dspark_block_size)
+                && (2..=262144).contains(&c.vocab_size)
+                && (c.dspark_noise_token_id as usize) < c.vocab_size
+                && (16..=2048).contains(&c.dspark_markov_rank)
+                && (1..=8).contains(&c.dspark_target_layer_ids.len())
+                && c.dspark_target_layer_ids
+                    .iter()
+                    .all(|&i| (1..c.num_hidden_layers).contains(&i))
+                && c.dspark_target_layer_ids.windows(2).all(|w| w[0] < w[1])
+                && (1..=1024).contains(&c.dspark_n_routed_experts)
+                && (1..=c.dspark_n_routed_experts.min(16)).contains(&c.dspark_num_experts_per_tok),
+            "unsupported DeepSeek DSpark geometry"
+        );
+        let h = attention.hidden;
+        LinearSpec::inspect(
+            archive,
+            "mtp.0.main_proj",
+            c.dspark_target_layer_ids.len() * h,
+            h,
+        )?;
+        archive.require("mtp.0.main_norm.weight", Dtype::Bf16, &[h])?;
+        let last = format!("mtp.{}", layers - 1);
+        archive.require(&format!("{last}.norm.weight"), Dtype::Bf16, &[h])?;
+        archive.require(
+            &format!("{last}.markov_head.embed.weight"),
+            Dtype::Bf16,
+            &[c.vocab_size, c.dspark_markov_rank],
+        )?;
+        let bias = archive.tensor(&format!("{last}.markov_head.head.weight"))?;
+        ensure!(
+            matches!(bias.dtype, Dtype::F16 | Dtype::Bf16)
+                && bias.shape == [c.vocab_size, c.dspark_markov_rank],
+            "unsupported DSpark Markov bias matrix"
+        );
+        let bytes = archive
+            .tensors
+            .iter()
+            .filter(|(k, _)| k.starts_with("mtp."))
+            .try_fold(0u64, |a, (_, t)| a.checked_add(t.byte_len()))
+            .context("DSpark checkpoint span overflow")?;
+        Ok(Self {
+            layers,
+            target_layers: c.dspark_target_layer_ids,
+            depth: c.dspark_block_size,
+            noise: c.dspark_noise_token_id,
+            vocab: c.vocab_size,
+            rank: c.dspark_markov_rank,
+            experts: c.dspark_n_routed_experts,
+            top: c.dspark_num_experts_per_tok,
+            hidden: h,
+            context: attention.context,
+            window: attention.window,
+            weight_bytes: bytes,
+        })
+    }
+
+    pub fn context_width(&self) -> usize {
+        self.hidden * self.target_layers.len()
+    }
+
+    /// V4.1 names target layer inputs, before the attention runs.
+    pub fn capture_after(&self) -> Vec<usize> {
+        self.target_layers.iter().map(|&layer| layer - 1).collect()
+    }
+
+    pub fn expert_layout(&self, base: ExpertLayout) -> ExpertLayout {
+        ExpertLayout {
+            layers: self.layers,
+            experts: self.experts,
+            top: self.top,
+            ..base
+        }
+    }
+}

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "repo": "synthetic/ampweave-fixture",
+  "revision": "0000000000000000000000000000000000000000",
+  "sha256": {
+    "ampweave-layer-000.safetensors": "f412237fbbebbc8e493f6efa4f79dbe0894700fb649496a7ba52c568035227f6",
+    "ampweave.json": "a02959e15734b815cf58f09c20b497c022e0af7e32fd71c1dd7cd62e4af6bcdc",
+    "calibration.json": "d2a837e962cfeb21eafb93fcaf1eb669239c6601376479353b3a7891a1476f0e",
+    "model.safetensors.index.json": "d56a37e1bc4c94185ee2a8e2fb4696d68714c11535c9072b17eead7f64c76f6f"
+  }
+}

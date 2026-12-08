@@ -3,14 +3,14 @@ use crate::{
     process::{ManagedChild, Stop, exit_code},
     root,
 };
-use anyhow::{Context, Result, bail, ensure};
-use clap::Args;
-use meshify_core::hash_ids;
-use meshify_replay::{
+use ampweave_core::hash_ids;
+use ampweave_replay::{
     fixtures::{Manifest, Suite},
     receipt::{ArmLock, create_json},
     report,
 };
+use anyhow::{Context, Result, bail, ensure};
+use clap::Args;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::json;
@@ -89,7 +89,7 @@ pub async fn sweep(args: &Sweep) -> Result<()> {
     let replay = args
         .replay
         .clone()
-        .unwrap_or_else(|| root().join("target/release/meshify-replay"));
+        .unwrap_or_else(|| root().join("target/release/ampweave-replay"));
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

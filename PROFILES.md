@@ -1,6 +1,6 @@
 # Private CMP serving profiles
 
-`meshify-engine serve` selects the tested 4 GiB residency recipe for the
+`ampweave serve` selects the tested 4 GiB residency recipe for the
 pinned 14B AWQ and EXL3 packs on a 64 GiB, 74-SM CMP 170HX. This requires
 32,768 context tokens, four slots, 49,152 KV tokens, and a 256-row mixed
 chunk. Both recipes stay under the existing 22 GiB cap.
@@ -12,7 +12,7 @@ chunk. Both recipes stay under the existing 22 GiB cap.
 
 Both profiles use device selection for greedy batches. Sampling still uses
 the logits path. EXL3 releases packed copies of resident matrices after
-reconstruction; `meshify_exl3_resident_prefill_batches_total` counts prefill
+reconstruction; `ampweave_exl3_resident_prefill_batches_total` counts prefill
 batches that use resident weights.
 
 To select either profile, point `serve` at its pinned snapshot and pass

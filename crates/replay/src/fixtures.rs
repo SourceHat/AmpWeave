@@ -1,8 +1,8 @@
-use anyhow::{Context, Result, bail, ensure};
-use meshify_core::{
+use ampweave_core::{
     chat::{ChatTokenizer, FunctionCall, Message, ToolCall},
     hash_ids,
 };
+use anyhow::{Context, Result, bail, ensure};
 use rand::{Rng, SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -667,6 +667,7 @@ fn returning(
             messages.push(Message {
                 role: "assistant".into(),
                 content: Some(String::new()),
+                reasoning_content: None,
                 tool_call_id: None,
                 tool_calls: vec![ToolCall {
                     id: "call_fixture".into(),

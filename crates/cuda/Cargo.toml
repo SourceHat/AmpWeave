@@ -1,5 +1,5 @@
 [package]
-name = "meshify-cuda"
+name = "ampweave-cuda"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,11 +7,481 @@ publish.workspace = true
 
 [features]
 default = []
-native = ["dep:cudarc", "dep:half"]
+native = ["dep:cudarc", "dep:half", "dep:libloading"]
+
+[[example]]
+name = "qwen4_decode"
+required-features = ["native"]
+
+[[example]]
+name = "q8_prefill"
+required-features = ["native"]
+
+[[example]]
+name = "q8_page_tables"
+required-features = ["native"]
+
+[[example]]
+name = "qwen_mul1_rows"
+required-features = ["native"]
+
+[[example]]
+name = "qwen_mul1_compare"
+required-features = ["native"]
+
+[[example]]
+name = "inkling_generated_prefix"
+required-features = ["native"]
+
+[[example]]
+name = "inkling_ordered_compare"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_ingress"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_rope_apply"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_time_apply"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_modulation"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_feed_forward"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_block"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_egress"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_text_projection"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_gemma4_layer"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_gemma4_stack"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_connectors"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_video_context"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_video_block_probe"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_video_pixels"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_video_playback"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_audio_mel"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_audio_vocoder"
+required-features = ["native"]
+
+[[example]]
+name = "ltx_upscale"
+required-features = ["native"]
 
 [dependencies]
 anyhow.workspace = true
 cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-13010"] }
 half = { version = "2.7", optional = true }
-meshify-core = { path = "../core" }
+libloading = { version = "0.9", optional = true }
+ampweave-core = { path = "../core" }
 serde.workspace = true
+serde_json.workspace = true
+
+[[example]]
+name = "qwen_image_pipeline"
+required-features = ["native"]
+
+[[example]]
+name = "qwen_image_noise"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_latent"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_packed_moe"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_draft_attention"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_dense"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_attention"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_indexed"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_decoder"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_resident"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_head_parity"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_spec_parity"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_prefill_arrivals"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_prefill_operator"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_attention_shape"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_full_text"
+required-features = ["native"]
+
+[[example]]
+name = "convrot"
+required-features = ["native"]
+
+[[example]]
+name = "convrot_shared"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_resident"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_dspark"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_draft_ring"
+required-features = ["native"]
+
+[[example]]
+name = "prefill_inkling"
+required-features = ["native"]
+
+[[example]]
+name = "sensenova_vision"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_recurrent"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_sparse"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_layer"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_moe"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_rank"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_draft"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_peers"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_vision"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_verify"
+required-features = ["native"]
+
+[[example]]
+name = "glm5_shape"
+required-features = ["native"]
+
+[[example]]
+name = "mimo_q8"
+required-features = ["native"]
+
+[[example]]
+name = "mimo_layer"
+required-features = ["native"]
+
+[[example]]
+name = "mimo_trunk_layer"
+required-features = ["native"]
+
+[[example]]
+name = "mimo_pipeline"
+required-features = ["native"]
+
+[[example]]
+name = "mimo_vision"
+required-features = ["native"]
+
+[[example]]
+name = "clef_backbone"
+required-features = ["native"]
+
+[[example]]
+name = "clef_decisions"
+required-features = ["native"]
+
+[[example]]
+name = "gguf_q8_tiles"
+required-features = ["native"]
+
+[[example]]
+name = "gguf_decode_attribution"
+required-features = ["native"]
+
+[[example]]
+name = "qwen_image_attention"
+required-features = ["native"]
+
+[[example]]
+name = "qwen_image_block"
+required-features = ["native"]
+
+[[example]]
+name = "qwen_image_denoiser"
+required-features = ["native"]
+
+[[example]]
+name = "qwen_image_flow"
+required-features = ["native"]
+
+[[example]]
+name = "flash_next_residual"
+required-features = ["native"]
+
+[[example]]
+name = "flash_next_ple"
+required-features = ["native"]
+
+[[example]]
+name = "flash_next_qsa"
+required-features = ["native"]
+
+[[example]]
+name = "flash_next_block"
+required-features = ["native"]
+
+[[example]]
+name = "flash_next_pipeline"
+required-features = ["native"]
+
+[[example]]
+name = "flash_next_spec_parity"
+required-features = ["native"]
+
+[[example]]
+name = "flash_next_draft"
+required-features = ["native"]
+
+[[example]]
+name = "flash_next_chunk_parity"
+required-features = ["native"]
+
+[[example]]
+name = "hy4_operators"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_engram_probe"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_compressor"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_latent_pages"
+required-features = ["native"]
+
+[[example]]
+name = "qwen_image_vae"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_sparse_mla"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_index"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_index_projection"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_index_bench"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_attention_branch"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_residual"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_trunk"
+required-features = ["native"]
+
+[[example]]
+name = "deepseek_prefix"
+required-features = ["native"]
+
+[[example]]
+name = "qwen3vl_text"
+required-features = ["native"]
+
+[[example]]
+name = "qwen3vl_vision"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_conditioning"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_block"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_body"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_heads"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_predict"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_flow"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_latents"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_replay"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_vae"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_audio"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_vae_encode"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_reference_latents"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_media"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_step"
+required-features = ["native"]
+
+[[example]]
+name = "minimax_h3_noise"
+required-features = ["native"]
+
+[[example]]
+name = "wan_patch"
+required-features = ["native"]
+
+[[example]]
+name = "wan_conditioning"
+required-features = ["native"]
+
+[[example]]
+name = "wan_attention"
+required-features = ["native"]
+
+[[example]]
+name = "wan_denoiser"
+required-features = ["native"]
+
+[[example]]
+name = "wan_text_encoder"
+required-features = ["native"]
+
+[[example]]
+name = "wan_vae_decode"
+required-features = ["native"]
+
+[[example]]
+name = "wan_vae_encode"
+required-features = ["native"]
+
+[[example]]
+name = "wan_generate"
+required-features = ["native"]

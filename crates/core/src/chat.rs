@@ -1,18 +1,32 @@
+use crate::ampweave::{Inkling, vision::Vision};
 use crate::sha256;
 use anyhow::{Context, Result, anyhow, ensure};
-use minijinja::{Environment, context};
+use minijinja::{Environment, context, value::Kwargs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tokenizers::Tokenizer;
 
+pub mod deepseek41;
+pub mod hy4;
+mod text_boundaries;
+mod text_decoder;
+pub use text_boundaries::TextBoundaries;
+use text_decoder::BytePieces;
+pub use text_decoder::TextDecoder;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Message {
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_content")]
     pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_calls",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -23,6 +37,7 @@ impl Message {
         Self {
             role: role.into(),
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: vec![],
             tool_call_id: None,
         }
@@ -30,7 +45,6 @@ impl Message {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct ToolCall {
     pub id: String,
     #[serde(rename = "type")]
@@ -39,10 +53,61 @@ pub struct ToolCall {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct FunctionCall {
     pub name: String,
+    #[serde(default = "empty_arguments", deserialize_with = "read_arguments")]
     pub arguments: String,
+}
+
+fn read_content<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    match Value::deserialize(de)? {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text)),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                let part = text_part(&part).ok_or_else(|| {
+                    serde::de::Error::custom("this model accepts only text content")
+                })?;
+                text.push_str(part);
+            }
+            Ok(Some(text))
+        }
+        _ => Err(serde::de::Error::custom("expected text or content parts")),
+    }
+}
+
+pub fn text_part(part: &Value) -> Option<&str> {
+    part.as_str().or_else(|| {
+        matches!(
+            part["type"].as_str(),
+            Some("text" | "input_text" | "output_text")
+        )
+        .then(|| part["text"].as_str())
+        .flatten()
+    })
+}
+
+fn read_calls<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<ToolCall>, D::Error> {
+    Ok(Option::<Vec<ToolCall>>::deserialize(de)?.unwrap_or_default())
+}
+
+fn empty_arguments() -> String {
+    "{}".into()
+}
+
+fn read_arguments<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<String, D::Error> {
+    match Value::deserialize(de)? {
+        Value::String(text) => Ok(text),
+        Value::Null => Ok(empty_arguments()),
+        args => Ok(args.to_string()),
+    }
 }
 
 pub fn tool_name(tool: &Value) -> Option<&str> {
@@ -53,67 +118,387 @@ pub fn tool_name(tool: &Value) -> Option<&str> {
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 64
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatStyle {
+    Default,
+    Inkling,
+    QwenHybrid,
+    Qwen4,
+    Glm5,
+    Mimo,
+    Deepseek41,
+    Hy4,
+}
+
 pub struct ChatTokenizer {
     tokenizer: Tokenizer,
+    text_boundaries: TextBoundaries,
+    byte_pieces: Option<BytePieces>,
     env: Environment<'static>,
     pub tokenizer_sha256: String,
     pub template_sha256: String,
+    style: ChatStyle,
+    vision: Option<Vision>,
+    reasoning_vision: Option<ReasoningVision>,
+}
+
+const QWEN_IMAGE: [&str; 3] = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"];
+const GLM5_IMAGE: [&str; 3] = ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"];
+
+pub enum ReasoningVision {
+    Qwen(crate::qwen_hybrid::vision::Processor, u32),
+    Glm5(crate::glm5::vision::Processor, u32),
+}
+
+impl ReasoningVision {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Qwen(..) => "<|vision_start|><|image_pad|><|vision_end|>",
+            Self::Glm5(..) => "<|begin_of_image|><|image|><|end_of_image|>",
+        }
+    }
+
+    pub fn marker(&self) -> u32 {
+        match self {
+            Self::Qwen(_, marker) | Self::Glm5(_, marker) => *marker,
+        }
+    }
+
+    pub fn max_tokens(&self) -> usize {
+        match self {
+            Self::Qwen(processor, _) => processor.max_tokens(),
+            Self::Glm5(processor, _) => processor.max_tokens(),
+        }
+    }
+
+    pub fn inlined(
+        &self,
+        url: &str,
+        remaining: usize,
+    ) -> Result<crate::ampweave::vision::ImageInput> {
+        match self {
+            Self::Qwen(processor, _) => processor.inlined(url, remaining),
+            Self::Glm5(processor, _) => processor.inlined(url, remaining),
+        }
+    }
 }
 
 impl ChatTokenizer {
     pub fn load(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Default, None)
+    }
+
+    pub fn load_inkling(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Inkling, None)
+    }
+
+    pub fn load_qwen_hybrid(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::QwenHybrid, None)
+    }
+
+    pub fn load_qwen4(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Qwen4, None)
+    }
+
+    pub fn load_glm5(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Glm5, None)
+    }
+
+    pub fn load_mimo(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Mimo, None)
+    }
+
+    pub fn load_deepseek41(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Deepseek41, None)
+    }
+
+    pub fn load_hy4(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Hy4, None)
+    }
+
+    pub fn load_inkling_gguf(dir: &Path, archive: &crate::gguf::Archive) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Inkling, Some(archive))
+    }
+
+    pub fn is_qwen_hybrid(&self) -> bool {
+        matches!(self.style, ChatStyle::QwenHybrid | ChatStyle::Qwen4)
+    }
+
+    pub fn is_qwen4(&self) -> bool {
+        self.style == ChatStyle::Qwen4
+    }
+
+    pub fn is_glm5(&self) -> bool {
+        self.style == ChatStyle::Glm5
+    }
+
+    pub fn is_deepseek41(&self) -> bool {
+        self.style == ChatStyle::Deepseek41
+    }
+
+    pub fn is_hy4(&self) -> bool {
+        self.style == ChatStyle::Hy4
+    }
+
+    pub fn uses_reasoning_chat(&self) -> bool {
+        matches!(
+            self.style,
+            ChatStyle::QwenHybrid
+                | ChatStyle::Qwen4
+                | ChatStyle::Glm5
+                | ChatStyle::Mimo
+                | ChatStyle::Deepseek41
+                | ChatStyle::Hy4
+        )
+    }
+
+    pub fn with_qwen_vision(
+        mut self,
+        processor: crate::qwen_hybrid::vision::Processor,
+        ids: [u32; 3],
+    ) -> Result<Self> {
+        ensure!(
+            matches!(
+                self.style,
+                ChatStyle::QwenHybrid | ChatStyle::Qwen4 | ChatStyle::Mimo
+            ) && self.encode(&QWEN_IMAGE.concat())? == ids,
+            "vision token IDs differ from the tokenizer"
+        );
+        self.reasoning_vision = Some(ReasoningVision::Qwen(processor, ids[1]));
+        Ok(self)
+    }
+
+    pub fn with_glm5_vision(
+        mut self,
+        processor: crate::glm5::vision::Processor,
+        ids: [u32; 3],
+    ) -> Result<Self> {
+        ensure!(
+            self.is_glm5() && self.encode(&GLM5_IMAGE.concat())? == ids,
+            "vision token IDs differ from the GLM5 tokenizer"
+        );
+        self.reasoning_vision = Some(ReasoningVision::Glm5(processor, ids[1]));
+        Ok(self)
+    }
+
+    pub fn reasoning_vision(&self) -> Option<&ReasoningVision> {
+        self.reasoning_vision.as_ref()
+    }
+
+    pub fn is_inkling(&self) -> bool {
+        self.style == ChatStyle::Inkling
+    }
+
+    fn load_inner(
+        dir: &Path,
+        style: ChatStyle,
+        gguf: Option<&crate::gguf::Archive>,
+    ) -> Result<Self> {
         let raw = fs::read(dir.join("tokenizer.json")).context("read tokenizer.json")?;
         let config: Value = serde_json::from_slice(
             &fs::read(dir.join("tokenizer_config.json")).context("read tokenizer_config.json")?,
         )?;
-        let template = match fs::read_to_string(dir.join("chat_template.jinja")) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => config["chat_template"]
-                .as_str()
-                .context("missing Qwen chat template")?
-                .to_owned(),
-            Err(e) => return Err(e.into()),
+        let template = if style == ChatStyle::Deepseek41 {
+            None
+        } else {
+            Some(match fs::read_to_string(dir.join("chat_template.jinja")) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => config["chat_template"]
+                    .as_str()
+                    .context("missing chat template")?
+                    .to_owned(),
+                Err(e) => return Err(e.into()),
+            })
         };
         let mut env = Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_filter("tojson", |value: minijinja::Value| {
-            let mut bytes = Vec::new();
-            let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, PythonJson);
-            value.serialize(&mut serializer).map_err(|err| {
-                minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, err.to_string())
-            })?;
-            Ok::<_, minijinja::Error>(String::from_utf8(bytes).expect("JSON must be UTF-8"))
-        });
-        env.add_template_owned("chat", template.clone())?;
+        env.add_filter("tojson", python_json);
+        if style != ChatStyle::Default {
+            env.add_function(
+                "raise_exception",
+                |message: String| -> std::result::Result<String, minijinja::Error> {
+                    Err(minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        message,
+                    ))
+                },
+            );
+        }
+        if let Some(template) = &template {
+            let render_template = if style == ChatStyle::Inkling {
+                // The markers describe training spans and do not emit prompt bytes.
+                env.add_filter("tojson", inkling_json);
+                template
+                    .replace("{%- generation -%}", "")
+                    .replace("{%- endgeneration -%}", "")
+            } else if style == ChatStyle::Qwen4 {
+                // Keep Jinja's whitespace trimming; the tags only mark training spans.
+                template
+                    .replace("{%- generation -%}", "{#- generation -#}")
+                    .replace("{%- endgeneration -%}", "{#- endgeneration -#}")
+            } else {
+                template.clone()
+            };
+            env.add_template_owned("chat", render_template)?;
+        }
         let tokenizer = Tokenizer::from_bytes(&raw).map_err(|e| anyhow!("tokenizer: {e}"))?;
+        if let Some(archive) = gguf {
+            ensure!(
+                archive.string("tokenizer.ggml.model")?.as_deref() == Some("gpt2")
+                    && archive.string("tokenizer.ggml.pre")?.as_deref() == Some("inkling2")
+                    && archive.string("tokenizer.chat_template")?.as_deref() == template.as_deref(),
+                "GGUF tokenizer or chat template does not match the Inkling tokenizer directory"
+            );
+            let tokens = archive.strings("tokenizer.ggml.tokens")?;
+            ensure!(
+                tokens.len()
+                    == archive
+                        .unsigned("inkling2_loop.vocab_size_unpadded")?
+                        .context("missing GGUF vocabulary size")? as usize
+                    && tokens
+                        .iter()
+                        .enumerate()
+                        .all(|(i, token)| tokenizer.token_to_id(token) == Some(i as u32)),
+                "GGUF token IDs differ from the Inkling tokenizer"
+            );
+            let merges = archive.strings("tokenizer.ggml.merges")?;
+            let json: Value = serde_json::from_slice(&raw)?;
+            let source = json["model"]["merges"]
+                .as_array()
+                .context("missing Inkling BPE merges")?;
+            ensure!(
+                source.len() == merges.len()
+                    && source.iter().zip(&merges).all(|(a, b)| {
+                        a.as_str() == Some(b.as_str())
+                            || a.as_array().is_some_and(|p| {
+                                p.len() == 2
+                                    && b.split_once(' ').is_some_and(|(l, r)| {
+                                        p[0].as_str() == Some(l) && p[1].as_str() == Some(r)
+                                    })
+                            })
+                    }),
+                "GGUF merge rules differ from the Inkling tokenizer"
+            );
+        }
         Ok(Self {
+            text_boundaries: TextBoundaries::detect(&tokenizer, &raw),
+            byte_pieces: BytePieces::load(&tokenizer),
             tokenizer,
             env,
             tokenizer_sha256: sha256(&raw),
-            template_sha256: sha256(template.as_bytes()),
+            template_sha256: sha256(
+                template
+                    .as_deref()
+                    .map(str::as_bytes)
+                    .unwrap_or(include_bytes!("chat/deepseek41.rs")),
+            ),
+            style,
+            reasoning_vision: None,
+            vision: if style == ChatStyle::Inkling && gguf.is_none() {
+                Inkling::read(dir)?.vision_config
+            } else {
+                None
+            },
         })
     }
 
     pub fn render(&self, messages: &[Message], tools: &[Value]) -> Result<String> {
+        self.render_chat(messages, tools, None)
+    }
+
+    pub fn render_chat(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        qwen_effort: Option<&str>,
+    ) -> Result<String> {
         ensure!(!messages.is_empty(), "messages must not be empty");
-        let messages: Vec<_> = messages
+        if self.is_deepseek41() {
+            return deepseek41::render(messages, tools, qwen_effort);
+        }
+        let mut messages: Vec<_> = messages
             .iter()
             .map(|message| {
-                json!({
+                let mut wire = json!({
                     "role": message.role, "content": message.content.as_deref().unwrap_or(""),
                     "tool_calls": message.tool_calls, "tool_call_id": message.tool_call_id,
-                })
+                });
+                if let Some(reasoning) = &message.reasoning_content {
+                    wire["reasoning_content"] = json!(reasoning);
+                }
+                wire
             })
             .collect();
-        Ok(self.env.get_template("chat")?.render(context! {
+        if self.is_inkling() {
+            return self.render_inkling(&mut messages, tools, &json!("none"));
+        }
+        let template = self.env.get_template("chat")?;
+        if self.uses_reasoning_chat() {
+            structured_arguments(&mut messages);
+            let effort = if self.is_qwen4() {
+                match qwen_effort {
+                    None | Some("off" | "none" | "no_think") => "off",
+                    Some("minimal" | "low") => "low",
+                    Some("medium" | "high") => "high",
+                    _ => "xhigh",
+                }
+            } else if self.is_hy4() {
+                let effort = qwen_effort.unwrap_or("no_think");
+                ensure!(
+                    matches!(effort, "no_think" | "high" | "max"),
+                    "invalid HY4 reasoning effort"
+                );
+                effort
+            } else {
+                qwen_effort.unwrap_or("xhigh")
+            };
+            let mut text = template.render(context! {
+                messages => messages, tools => tools,
+                add_generation_prompt => true,
+                enable_thinking => qwen_effort.is_some() && effort != "off",
+                reasoning_effort => effort,
+            })?;
+            // The GLM template always opens the reasoning span, even when
+            // clients want visible output directly.
+            if self.is_glm5() && qwen_effort.is_none() && text.ends_with("<think>") {
+                text.push_str("</think>");
+            }
+            return Ok(text);
+        }
+        Ok(template.render(context! {
             messages => messages, tools => tools,
             add_generation_prompt => true, enable_thinking => false,
+        })?)
+    }
+
+    pub fn vision(&self) -> Option<&Vision> {
+        self.vision.as_ref()
+    }
+
+    pub fn render_inkling(
+        &self,
+        messages: &mut [Value],
+        tools: &[Value],
+        effort: &Value,
+    ) -> Result<String> {
+        ensure!(
+            self.is_inkling() && !messages.is_empty(),
+            "expected Inkling chat messages"
+        );
+        // Inkling has one instruction role. Use it in place to keep old prefix pages reusable.
+        for message in messages.iter_mut() {
+            if message["role"] == "developer" {
+                message["role"] = json!("system");
+            }
+        }
+        structured_arguments(messages);
+        Ok(self.env.get_template("chat")?.render(context! {
+            messages => messages, tools => tools, add_generation_prompt => true, reasoning_effort => effort,
         })?)
     }
 
@@ -126,27 +511,91 @@ impl ChatTokenizer {
             .to_vec())
     }
 
+    pub fn text_boundaries(&self) -> &TextBoundaries {
+        &self.text_boundaries
+    }
+
     pub fn id(&self, token: &str) -> Option<u32> {
         self.tokenizer.token_to_id(token)
     }
 
-    pub fn decoder(&self) -> QwenDecodeStream<'_> {
-        self.tokenizer.decode_stream(false)
+    pub fn decoder(&self) -> TextDecoder<'_> {
+        TextDecoder::new(&self.tokenizer, self.byte_pieces.as_ref())
     }
 }
 
-pub type QwenDecodeStream<'a> = tokenizers::tokenizer::DecodeStream<
-    'a,
-    tokenizers::models::ModelWrapper,
-    tokenizers::normalizers::NormalizerWrapper,
-    tokenizers::pre_tokenizers::PreTokenizerWrapper,
-    tokenizers::processors::PostProcessorWrapper,
-    tokenizers::decoders::DecoderWrapper,
->;
+fn structured_arguments(messages: &mut [Value]) {
+    for m in messages {
+        if let Some(calls) = m["tool_calls"].as_array_mut() {
+            for call in calls {
+                let arg = &mut call["function"]["arguments"];
+                if let Some(s) = arg.as_str() {
+                    *arg = serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_owned()));
+                }
+                if arg.is_null() {
+                    *arg = json!({});
+                } else if !arg.is_object() {
+                    // A historical call can be incomplete after the client's output limit.
+                    *arg = json!({"arguments": std::mem::take(arg)});
+                }
+            }
+        }
+    }
+}
 
-struct PythonJson;
+fn inkling_json(v: minijinja::Value, kw: Kwargs) -> std::result::Result<String, minijinja::Error> {
+    let sort = kw.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+    let _separators = kw.get::<Option<minijinja::Value>>("separators")?;
+    kw.assert_all_used()?;
+    let convert = |e: serde_json::Error| {
+        minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+    };
+    let mut v = serde_json::to_value(v).map_err(convert)?;
+    if sort {
+        v.sort_all_objects();
+    }
+    serde_json::to_string(&v).map_err(convert)
+}
+
+fn python_json(
+    value: minijinja::Value,
+    kw: Kwargs,
+) -> std::result::Result<String, minijinja::Error> {
+    let ascii_only = kw.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
+    kw.assert_all_used()?;
+    let mut bytes = Vec::new();
+    let mut serializer =
+        serde_json::Serializer::with_formatter(&mut bytes, PythonJson { ascii_only });
+    value.serialize(&mut serializer).map_err(|err| {
+        minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, err.to_string())
+    })?;
+    Ok(String::from_utf8(bytes).expect("JSON must be UTF-8"))
+}
+
+struct PythonJson {
+    ascii_only: bool,
+}
 
 impl serde_json::ser::Formatter for PythonJson {
+    fn write_string_fragment<W: std::io::Write + ?Sized>(
+        &mut self,
+        out: &mut W,
+        value: &str,
+    ) -> std::io::Result<()> {
+        if !self.ascii_only || value.is_ascii() {
+            return out.write_all(value.as_bytes());
+        }
+        let mut offset = 0;
+        for (i, c) in value.char_indices().filter(|(_, c)| !c.is_ascii()) {
+            out.write_all(&value.as_bytes()[offset..i])?;
+            for word in c.encode_utf16(&mut [0; 2]) {
+                write!(out, "\\u{word:04x}")?;
+            }
+            offset = i + c.len_utf8();
+        }
+        out.write_all(&value.as_bytes()[offset..])
+    }
+
     fn begin_array_value<W: std::io::Write + ?Sized>(
         &mut self,
         out: &mut W,

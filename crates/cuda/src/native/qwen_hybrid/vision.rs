@@ -1,0 +1,458 @@
+use super::{Gpu, Plane};
+use crate::native::{Const, Ptr, exl3::PackedLinear, status};
+use ampweave_core::{
+    ampweave::vision::{ImageInput, ImageRejection},
+    model::WeightArchive,
+    qwen_hybrid::vision::{Config, Image, ImageSpan, Layout},
+};
+use anyhow::{Context, Result, ensure};
+use cudarc::driver::CudaSlice;
+
+unsafe extern "C" {
+    fn ampweave_vision_attention_128(
+        stream: Ptr,
+        q: Const,
+        k: Const,
+        v: Const,
+        out: Ptr,
+        rows: i32,
+        heads: i32,
+        scale: f32,
+    ) -> i32;
+    fn ampweave_vl_position(
+        stream: Ptr,
+        x: Ptr,
+        bias: Const,
+        pos: Const,
+        hidden: i32,
+        h: i32,
+        w: i32,
+        merge: i32,
+        grid: i32,
+    ) -> i32;
+    fn ampweave_vl_norm(
+        stream: Ptr,
+        x: Const,
+        w: Const,
+        b: Const,
+        out: Ptr,
+        rows: i32,
+        hidden: i32,
+        eps: f32,
+    ) -> i32;
+    fn ampweave_vl_qkv(
+        stream: Ptr,
+        x: Const,
+        bias: Const,
+        out: Ptr,
+        rows: i32,
+        heads: i32,
+        dim: i32,
+        w: i32,
+        merge: i32,
+        rope: i32,
+    ) -> i32;
+    fn ampweave_vl_trim(stream: Ptr, x: Const, out: Ptr, n: i32, dim: i32) -> i32;
+    fn ampweave_vl_finish(
+        stream: Ptr,
+        src: Const,
+        bias: Const,
+        out: Ptr,
+        rows: i32,
+        cols: i32,
+        logical: i32,
+        mode: i32,
+    ) -> i32;
+}
+
+const PREFIX: &str = "model.visual";
+const ATTENTION_WIDTH: usize = 128;
+
+struct Norm(Plane, Plane);
+
+impl Norm {
+    fn load(gpu: &Gpu, w: &WeightArchive, name: &str) -> Result<Self> {
+        let plane = |suffix| gpu.upload(&w.read_u16(&format!("{name}.{suffix}"))?);
+        Ok(Self(plane("weight")?, plane("bias")?))
+    }
+
+    fn forward(
+        &self,
+        gpu: &Gpu,
+        x: &CudaSlice<f32>,
+        out: &mut Plane,
+        rows: usize,
+        h: usize,
+    ) -> Result<()> {
+        status(
+            unsafe {
+                ampweave_vl_norm(
+                    gpu.raw(),
+                    gpu.read(x),
+                    gpu.read(&self.0),
+                    gpu.read(&self.1),
+                    gpu.write(out),
+                    rows.try_into()?,
+                    h.try_into()?,
+                    1e-6,
+                )
+            },
+            "SenseNova vision normalization",
+        )
+    }
+}
+
+struct Projection {
+    weights: PackedLinear,
+    bias: Plane,
+    input: usize,
+    output: usize,
+}
+
+impl Projection {
+    fn load(gpu: &Gpu, w: &WeightArchive, layout: &Layout, name: &str) -> Result<Self> {
+        let spec = layout
+            .projections
+            .get(name)
+            .context("missing verified vision projection")?;
+        Ok(Self {
+            weights: PackedLinear::load(gpu, w, name, spec.input, spec.output)?,
+            bias: gpu.upload(&w.read_u16(&format!("{name}.bias"))?)?,
+            input: spec.input,
+            output: spec.output,
+        })
+    }
+
+    fn multiply(
+        &self,
+        gpu: &Gpu,
+        x: &Plane,
+        dense: &mut Plane,
+        tmp: &mut CudaSlice<f32>,
+        rows: usize,
+    ) -> Result<()> {
+        self.weights.reconstruct(gpu, dense, 0..self.output)?;
+        gpu.gemm(x, dense, tmp, (rows, self.input, self.output), true, false)
+    }
+
+    fn finish(
+        &self,
+        gpu: &Gpu,
+        tmp: &CudaSlice<f32>,
+        out: Ptr,
+        rows: usize,
+        logical: usize,
+        mode: i32,
+    ) -> Result<()> {
+        status(
+            unsafe {
+                ampweave_vl_finish(
+                    gpu.raw(),
+                    gpu.read(tmp),
+                    gpu.read(&self.bias),
+                    out,
+                    rows.try_into()?,
+                    self.output.try_into()?,
+                    logical.try_into()?,
+                    mode,
+                )
+            },
+            "SenseNova vision projection epilogue",
+        )
+    }
+}
+
+struct Block {
+    norm1: Norm,
+    norm2: Norm,
+    qkv: [Projection; 3],
+    output: Projection,
+    up: Projection,
+    down: Projection,
+}
+
+impl Block {
+    fn load(gpu: &Gpu, w: &WeightArchive, layout: &Layout, index: usize) -> Result<Self> {
+        let prefix = format!("{PREFIX}.blocks.{index}");
+        let proj = |name| Projection::load(gpu, w, layout, &format!("{prefix}.{name}"));
+        Ok(Self {
+            norm1: Norm::load(gpu, w, &format!("{prefix}.norm1"))?,
+            norm2: Norm::load(gpu, w, &format!("{prefix}.norm2"))?,
+            qkv: [
+                proj("attn.q_proj")?,
+                proj("attn.k_proj")?,
+                proj("attn.v_proj")?,
+            ],
+            output: proj("attn.proj")?,
+            up: proj("mlp.linear_fc1")?,
+            down: proj("mlp.linear_fc2")?,
+        })
+    }
+
+    fn forward(&self, gpu: &Gpu, cfg: &Config, grid: [usize; 3], s: &mut Scratch) -> Result<()> {
+        let [_, gh, gw] = grid;
+        let rows = gh * gw;
+        let h = cfg.hidden_size;
+        let head = h / cfg.num_heads;
+        self.norm1.forward(gpu, &s.x, &mut s.normalized, rows, h)?;
+        for (i, (p, plane)) in self.qkv.iter().zip(s.qkv.iter_mut()).enumerate() {
+            p.multiply(gpu, &s.normalized, &mut s.dense, &mut s.tmp, rows)?;
+            status(
+                unsafe {
+                    ampweave_vl_qkv(
+                        gpu.raw(),
+                        gpu.read(&s.tmp),
+                        gpu.read(&p.bias),
+                        gpu.write(plane),
+                        rows.try_into()?,
+                        cfg.num_heads.try_into()?,
+                        head.try_into()?,
+                        gw.try_into()?,
+                        cfg.spatial_merge_size.try_into()?,
+                        i32::from(i < 2),
+                    )
+                },
+                "SenseNova vision QKV and two-axis RoPE",
+            )?;
+        }
+        status(
+            unsafe {
+                ampweave_vision_attention_128(
+                    gpu.raw(),
+                    gpu.read(&s.qkv[0]),
+                    gpu.read(&s.qkv[1]),
+                    gpu.read(&s.qkv[2]),
+                    gpu.write(&mut s.attention),
+                    rows.try_into()?,
+                    cfg.num_heads.try_into()?,
+                    (head as f32).sqrt().recip(),
+                )
+            },
+            "SenseNova vision attention",
+        )?;
+        status(
+            unsafe {
+                ampweave_vl_trim(
+                    gpu.raw(),
+                    gpu.read(&s.attention),
+                    gpu.write(&mut s.normalized),
+                    (rows * h).try_into()?,
+                    head.try_into()?,
+                )
+            },
+            "SenseNova vision attention output",
+        )?;
+        self.output
+            .multiply(gpu, &s.normalized, &mut s.dense, &mut s.tmp, rows)?;
+        self.output
+            .finish(gpu, &s.tmp, gpu.write(&mut s.x), rows, h, 0)?;
+        self.norm2.forward(gpu, &s.x, &mut s.normalized, rows, h)?;
+        self.up
+            .multiply(gpu, &s.normalized, &mut s.dense, &mut s.tmp, rows)?;
+        self.up.finish(
+            gpu,
+            &s.tmp,
+            gpu.write(&mut s.mlp),
+            rows,
+            cfg.intermediate_size,
+            1,
+        )?;
+        self.down
+            .multiply(gpu, &s.mlp, &mut s.dense, &mut s.tmp, rows)?;
+        self.down
+            .finish(gpu, &s.tmp, gpu.write(&mut s.x), rows, h, 0)
+    }
+}
+
+struct Scratch {
+    x: CudaSlice<f32>,
+    tmp: CudaSlice<f32>,
+    normalized: Plane,
+    mlp: Plane,
+    dense: Plane,
+    qkv: [Plane; 3],
+    attention: Plane,
+}
+
+pub struct Encoder {
+    config: Config,
+    patch: Plane,
+    patch_bias: Plane,
+    position: Plane,
+    layers: Vec<Block>,
+    merger_norm: Norm,
+    merge_up: Projection,
+    merge_down: Projection,
+    dense_elements: usize,
+}
+
+pub(in crate::native) struct StoredImage {
+    pub span: ImageSpan,
+    pub values: Option<Plane>,
+}
+
+impl Encoder {
+    pub fn load(gpu: &Gpu, weights: &WeightArchive, layout: Layout) -> Result<Self> {
+        let cfg = &layout.config;
+        ensure!(
+            cfg.hidden_size / cfg.num_heads <= ATTENTION_WIDTH && cfg.merged_width() <= 32768,
+            "vision attention or merger width is not supported by this build"
+        );
+        let plane = |suffix| gpu.upload(&weights.read_u16(&format!("{PREFIX}.{suffix}"))?);
+        let projection =
+            |suffix| Projection::load(gpu, weights, &layout, &format!("{PREFIX}.{suffix}"));
+        let dense_elements = layout
+            .projections
+            .values()
+            .map(|spec| spec.input * spec.output)
+            .max()
+            .context("missing vision weights")?;
+        let layers = (0..cfg.depth)
+            .map(|i| Block::load(gpu, weights, &layout, i))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            layers,
+            patch: plane("patch_embed.proj.weight")?,
+            patch_bias: plane("patch_embed.proj.bias")?,
+            position: plane("pos_embed.weight")?,
+            merger_norm: Norm::load(gpu, weights, &format!("{PREFIX}.merger.norm"))?,
+            merge_up: projection("merger.linear_fc1")?,
+            merge_down: projection("merger.linear_fc2")?,
+            dense_elements,
+            config: layout.config,
+        })
+    }
+
+    pub fn encode(&self, gpu: &Gpu, image: &Image) -> Result<Plane> {
+        self.encode_limited(gpu, image, usize::MAX)
+    }
+
+    pub(in crate::native) fn store(
+        &self,
+        gpu: &Gpu,
+        image: ImageInput,
+        limit: usize,
+    ) -> Result<StoredImage> {
+        let merge = self.config.spatial_merge_size;
+        ensure!(
+            image.patch_rows > 0
+                && image.patch_cols > 0
+                && image.patch_rows.is_multiple_of(merge)
+                && image.patch_cols.is_multiple_of(merge),
+            "invalid vision placeholder geometry"
+        );
+        let span = ImageSpan {
+            first: image.first_token,
+            rows: image.patch_rows / merge,
+            cols: image.patch_cols / merge,
+        };
+        ensure!(
+            span.rows.checked_mul(span.cols) == Some(image.tokens),
+            "vision placeholder extent differs from its patches"
+        );
+        let values = if image.patches.is_empty() {
+            None
+        } else {
+            Some(self.encode_limited(
+                gpu,
+                &Image {
+                    patches: image.patches,
+                    grid: [1, image.patch_rows, image.patch_cols],
+                    text_tokens: image.tokens,
+                },
+                limit,
+            )?)
+        };
+        Ok(StoredImage { span, values })
+    }
+
+    fn encode_limited(&self, gpu: &Gpu, image: &Image, limit: usize) -> Result<Plane> {
+        let cfg = &self.config;
+        let [t, gh, gw] = image.grid;
+        let rows = gh.checked_mul(gw).context("image grid overflows")?;
+        let merge = cfg.spatial_merge_size;
+        ensure!(
+            t == 1
+                && (1..=65536).contains(&rows)
+                && gh.is_multiple_of(merge)
+                && gw.is_multiple_of(merge)
+                && rows * cfg.patch_width() == image.patches.len()
+                && image.text_tokens == rows / merge.pow(2),
+            "invalid SenseNova image patch span"
+        );
+        let h = cfg.hidden_size;
+        let patch_width = cfg.patch_width();
+        let rows_hidden = rows * h;
+        let mlp_elements = (rows * cfg.padded_intermediate()).max(rows_hidden);
+        let output_elements = image.text_tokens * cfg.out_hidden_size;
+        let tmp_elements = mlp_elements.max(output_elements);
+        let padded = rows * cfg.num_heads * ATTENTION_WIDTH;
+        let bytes = 4 * (rows_hidden + tmp_elements)
+            + 2 * (rows_hidden
+                + mlp_elements
+                + self.dense_elements
+                + 4 * padded
+                + rows * patch_width
+                + output_elements);
+        if bytes > gpu.memory()?.0.min(limit) {
+            return Err(ImageRejection::DeviceMemory.into());
+        }
+        let mut s = Scratch {
+            x: gpu.zeros(rows_hidden)?,
+            tmp: gpu.zeros(tmp_elements)?,
+            normalized: gpu.zeros(rows_hidden)?,
+            mlp: gpu.zeros(mlp_elements)?,
+            dense: gpu.zeros(self.dense_elements)?,
+            qkv: [gpu.zeros(padded)?, gpu.zeros(padded)?, gpu.zeros(padded)?],
+            attention: gpu.zeros(padded)?,
+        };
+        let input = gpu.upload(&image.patches)?;
+        gpu.gemm(
+            &input,
+            &self.patch,
+            &mut s.x,
+            (rows, patch_width, h),
+            true,
+            true,
+        )?;
+        status(
+            unsafe {
+                ampweave_vl_position(
+                    gpu.raw(),
+                    gpu.write(&mut s.x),
+                    gpu.read(&self.patch_bias),
+                    gpu.read(&self.position),
+                    h.try_into()?,
+                    gh.try_into()?,
+                    gw.try_into()?,
+                    merge.try_into()?,
+                    cfg.num_position_embeddings.isqrt().try_into()?,
+                )
+            },
+            "SenseNova vision position embeddings",
+        )?;
+        drop(input);
+        for block in &self.layers {
+            block.forward(gpu, cfg, image.grid, &mut s)?;
+        }
+        self.merger_norm
+            .forward(gpu, &s.x, &mut s.normalized, rows, h)?;
+        let n = image.text_tokens;
+        let mut output = gpu.zeros(output_elements)?;
+        self.merge_up
+            .multiply(gpu, &s.normalized, &mut s.dense, &mut s.tmp, n)?;
+        self.merge_up
+            .finish(gpu, &s.tmp, gpu.write(&mut s.mlp), n, cfg.merged_width(), 1)?;
+        self.merge_down
+            .multiply(gpu, &s.mlp, &mut s.dense, &mut s.tmp, n)?;
+        self.merge_down.finish(
+            gpu,
+            &s.tmp,
+            gpu.write(&mut output),
+            n,
+            cfg.out_hidden_size,
+            2,
+        )?;
+        Ok(output)
+    }
+}

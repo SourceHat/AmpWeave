@@ -15,7 +15,7 @@ fn incomplete_trace_group_fails_before_device_or_model_access() -> Result<()> {
         .join("\n");
     fs::write(&cases, manifest)?;
 
-    let result = Command::new(env!("CARGO_BIN_EXE_meshify-engine"))
+    let result = Command::new(env!("CARGO_BIN_EXE_ampweave"))
         .current_dir(dir.path())
         .args([
             "trace",

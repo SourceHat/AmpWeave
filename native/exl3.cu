@@ -16,11 +16,11 @@ const void* gemv_kernel() {
 }
 }
 
-extern "C" int meshify_exl3_gemv_blocks_per_sm(int* blocks) {
+extern "C" int ampweave_exl3_gemv_blocks_per_sm(int* blocks) {
     return cudaOccupancyMaxActiveBlocksPerMultiprocessor(blocks, gemv_kernel(), GEMV_THREADS, 0);
 }
 
-extern "C" int meshify_exl3_gemv(cudaStream_t stream, const uint16_t* x, const uint16_t* packed,
+extern "C" int ampweave_exl3_gemv(cudaStream_t stream, const uint16_t* x, const uint16_t* packed,
     const uint16_t* su, const uint16_t* sv, uint16_t* out, uint16_t* rotated,
     int k, int n, int max_blocks) {
     if (!stream || !x || !packed || !su || !sv || !out || !rotated ||
@@ -52,7 +52,7 @@ __global__ void mlp_dot_finish(const float* partial, half* out, int splits, int 
     out[col] = __float2half_rn(value);
 }
 
-extern "C" int meshify_exl3_mlp_dot(cudaStream_t stream, const uint16_t* input, const uint16_t* packed,
+extern "C" int ampweave_exl3_mlp_dot(cudaStream_t stream, const uint16_t* input, const uint16_t* packed,
     const uint16_t* su, const uint16_t* sv, uint16_t* out, float* partial, int k, int n) {
     if (!stream || !input || !packed || !su || !sv || !out || !partial ||
         k < 128 || n < 128 || k % 128 || n % 128 || k / 128 > 65535)
@@ -82,7 +82,7 @@ __global__ void mlp_dot_rows_finish(const float* partial, half* out, int splits,
     out[size_t(row) * n + col] = __float2half_rn(value);
 }
 
-extern "C" int meshify_exl3_mlp_rows(cudaStream_t stream, const uint16_t* input,
+extern "C" int ampweave_exl3_mlp_rows(cudaStream_t stream, const uint16_t* input,
     const uint16_t* packed, const uint16_t* su, const uint16_t* sv, uint16_t* out,
     float* partial, int m, int k, int n) {
     if (!stream || !input || !packed || !su || !sv || !out || !partial ||
@@ -113,7 +113,7 @@ int run_had(cudaStream_t stream, const uint16_t* packed, const uint16_t* su, con
     return cudaPeekAtLastError();
 }
 
-extern "C" int meshify_exl3_reconstruct(cudaStream_t stream, const uint16_t* packed,
+extern "C" int ampweave_exl3_reconstruct(cudaStream_t stream, const uint16_t* packed,
     const uint16_t* su, const uint16_t* sv, uint16_t* w, int k, int n, int bits, int codebook) {
     if (!stream || !packed || !su || !sv || !w || k < 128 || n < 128 || k % 128 || n % 128)
         return cudaErrorInvalidValue;
@@ -123,7 +123,7 @@ extern "C" int meshify_exl3_reconstruct(cudaStream_t stream, const uint16_t* pac
     return cudaErrorNotSupported;
 }
 
-extern "C" int meshify_exl3_rotated_prefix(cudaStream_t stream, const uint16_t* packed,
+extern "C" int ampweave_exl3_rotated_prefix(cudaStream_t stream, const uint16_t* packed,
     uint16_t* w, int k, int n, int codebook) {
     if (!stream || !packed || !w || k < 128 || n < 128 || k % 128 || n % 128 || codebook != 0)
         return cudaErrorInvalidValue;

@@ -1,7 +1,7 @@
 use crate::native::{Gpu, PageDims, PagePlan, Sequence};
+use ampweave_core::model::{Dtype, Layout, Snapshot};
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
-use meshify_core::model::{Dtype, Layout, Snapshot};
 use serde::Serialize;
 
 const Q_PROJ: &str = "model.layers.0.self_attn.q_proj";

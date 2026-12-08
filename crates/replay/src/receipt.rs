@@ -120,7 +120,9 @@ impl ArmLock {
                 && a.page_tokens > 0
                 && a.kv_tokens.is_multiple_of(a.page_tokens)
                 && (self.lane != "exl3" || a.page_tokens == 256)
-                && (!(self.engine == "meshify" && self.lane != "exl3") || a.page_tokens == 16),
+                && (!matches!(self.engine.as_str(), "ampweave" | "meshify")
+                    || self.lane == "exl3"
+                    || a.page_tokens == 16),
             "arm lock does not match the approved lane"
         );
         Ok(())

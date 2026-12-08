@@ -1,5 +1,5 @@
 [package]
-name = "meshify-replay"
+name = "ampweave-replay"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ anyhow.workspace = true
 clap.workspace = true
 eventsource-stream.workspace = true
 futures-util.workspace = true
-meshify-core = { path = "../core" }
+ampweave-core = { path = "../core" }
 rand.workspace = true
 rand_chacha.workspace = true
 reqwest.workspace = true

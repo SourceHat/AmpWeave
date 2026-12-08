@@ -1,5 +1,5 @@
 [package]
-name = "meshify-tools"
+name = "ampweave-tools"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,8 +10,8 @@ anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true
 libc.workspace = true
-meshify-core = { path = "../core" }
-meshify-replay = { path = "../replay" }
+ampweave-core = { path = "../core" }
+ampweave-replay = { path = "../replay" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

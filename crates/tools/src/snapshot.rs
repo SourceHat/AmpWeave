@@ -1,7 +1,7 @@
+use ampweave_core::{model::Snapshot, sha256_file};
+use ampweave_replay::receipt::create_json;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
-use meshify_core::{model::Snapshot, sha256_file};
-use meshify_replay::receipt::create_json;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::json;
@@ -210,7 +210,7 @@ mod tests {
             lfs: None,
         };
         fs::write(&path, b"hello\n")?;
-        assert_eq!(digest(&path, &object)?, meshify_core::sha256(b"hello\n"));
+        assert_eq!(digest(&path, &object)?, ampweave_core::sha256(b"hello\n"));
         fs::write(&path, b"HELLO\n")?;
         assert!(digest(&path, &object).is_err());
         Ok(())

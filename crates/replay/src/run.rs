@@ -2,10 +2,10 @@ use crate::{
     fixtures::{Class, Expect, Fixture, Manifest, Prompt, Suite},
     receipt::{ArmLock, create_json},
 };
+use ampweave_core::{chat::ChatTokenizer, sha256, sha256_file};
 use anyhow::{Context, Result, bail, ensure};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use meshify_core::{chat::ChatTokenizer, sha256, sha256_file};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

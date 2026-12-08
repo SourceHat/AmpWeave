@@ -1,20 +1,61 @@
+#[cfg(feature = "native")]
+use ampweave::worker::StartupStage;
+use ampweave_core::model::{Snapshot, SnapshotSeal};
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use meshify_core::model::{Snapshot, SnapshotSeal};
 use serde_json::json;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+};
 
 mod serve_profile;
 use serve_profile::ServeOptions;
 
 #[cfg(feature = "native")]
+mod serve_deepseek;
+#[cfg(feature = "native")]
+mod serve_flash_next;
+#[cfg(feature = "native")]
+mod serve_glm5;
+#[cfg(feature = "native")]
+mod serve_hy4;
+#[cfg(feature = "native")]
+mod serve_image;
+#[cfg(feature = "native")]
+mod serve_mimo;
+#[cfg(feature = "native")]
+mod serve_minimax_h3_image;
+#[cfg(feature = "native")]
+mod serve_qwen_image;
+#[cfg(feature = "native")]
+mod serve_wan;
+#[cfg(feature = "native")]
 mod trace;
 
 #[derive(Parser)]
-#[command(version, about = "Meshify Engine: standalone Qwen3 inference")]
+#[command(version, about = "AmpWeave native inference engine")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[cfg(feature = "native")]
+#[derive(clap::Args)]
+struct ServingAllocation {
+    #[arg(long)]
+    max_context: usize,
+    #[arg(long)]
+    kv_tokens: usize,
+    #[arg(long)]
+    max_running: usize,
+    /// Prefill rows when no decode is active. Qwen4 can choose a larger default.
+    #[arg(long)]
+    idle_chunk: Option<usize>,
+    #[arg(long, default_value_t = 256)]
+    mixed_chunk: usize,
+    #[arg(long)]
+    vram_limit_mib: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -33,8 +74,8 @@ enum Projection {
 
 #[cfg(feature = "native")]
 impl Projection {
-    fn mode(self) -> meshify_cuda::runner::ProjectionMode {
-        use meshify_cuda::runner::ProjectionMode;
+    fn mode(self) -> ampweave_cuda::runner::ProjectionMode {
+        use ampweave_cuda::runner::ProjectionMode;
         match self {
             Self::Eager | Self::EagerFp32 => ProjectionMode::Eager,
             Self::Marlin => ProjectionMode::Marlin,
@@ -47,21 +88,21 @@ impl Projection {
     fn open_gpu(
         self,
         device: &str,
-        layout: meshify_core::model::Layout,
-    ) -> Result<meshify_cuda::native::Gpu> {
-        let gpu = meshify_cuda::native::Gpu::open_released(device)?;
+        layout: ampweave_core::model::Layout,
+    ) -> Result<ampweave_cuda::native::Gpu> {
+        let gpu = ampweave_cuda::native::Gpu::open_released(device)?;
         self.configure_gpu(&gpu, layout)?;
         Ok(gpu)
     }
 
     fn configure_gpu(
         self,
-        gpu: &meshify_cuda::native::Gpu,
-        layout: meshify_core::model::Layout,
+        gpu: &ampweave_cuda::native::Gpu,
+        layout: ampweave_core::model::Layout,
     ) -> Result<()> {
         if matches!(self, Self::EagerFp32) {
             ensure!(
-                layout == meshify_core::model::Layout::Awq,
+                layout == ampweave_core::model::Layout::Awq,
                 "eager-fp32 requires the AWQ layout"
             );
             gpu.full_precision_reduction(true)?;
@@ -72,7 +113,11 @@ impl Projection {
 
 #[derive(Subcommand)]
 enum Command {
-    Doctor,
+    Doctor {
+        /// Report compiled CUDA targets without probing devices.
+        #[arg(long)]
+        build_only: bool,
+    },
     Calibrate {
         #[arg(long)]
         device: String,
@@ -82,6 +127,235 @@ enum Command {
         model_dir: PathBuf,
         #[arg(long)]
         snapshot_lock: Option<PathBuf>,
+    },
+    /// Inspect an EXL3 hybrid model's layout and cache geometry.
+    InspectHybrid {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        snapshot_lock: Option<PathBuf>,
+        /// Verify the optional SenseNova vision tensor geometry too.
+        #[arg(long)]
+        vision: bool,
+    },
+    /// Inspect a GGUF checkpoint's tensor layout without loading its weights.
+    InspectGguf {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Inspect a Clef or RLCD GGUF and its SystemOne decision geometry.
+    InspectClef {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Inspect a GLM5 Next EXL3 pack without opening a GPU context.
+    InspectGlm5 {
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Inspect the native MTP layer instead of the text trunk.
+        #[arg(long)]
+        draft: bool,
+        /// Inspect the vision checkpoint instead of the text trunk.
+        #[arg(long, conflicts_with = "draft")]
+        vision: bool,
+    },
+    /// Inspect the original MiMo V2 EXL3 text and MTP checkpoint layout.
+    InspectMimo {
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Inspect the original MiMo vision tower, without opening CUDA.
+        #[arg(long)]
+        vision: bool,
+    },
+    /// Inspect the Qwen4 MoE or Flash Next n-gram table without mapping it into RAM.
+    #[command(visible_alias = "inspect-qwen4")]
+    InspectFlashNext {
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Inspect the original Flash Next vision tower without opening CUDA.
+        #[arg(long)]
+        vision: bool,
+    },
+    /// Inspect the original Qwen Image 2.1 components without opening CUDA.
+    InspectQwenImage {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long, requires = "latent_tokens")]
+        steps: Option<usize>,
+        #[arg(long, requires = "steps")]
+        latent_tokens: Option<usize>,
+    },
+    /// Inspect an original Wan 2.2 A14B expert pair without allocating GPU memory.
+    InspectWan {
+        #[arg(long)]
+        high_noise: PathBuf,
+        #[arg(long)]
+        low_noise: PathBuf,
+        #[arg(long)]
+        image_to_video: bool,
+        #[arg(long, default_value_t = 40)]
+        steps: usize,
+        #[arg(long, requires = "split_sigma")]
+        shift: Option<f32>,
+        #[arg(long, requires = "shift")]
+        split_sigma: Option<f64>,
+    },
+    /// Estimate native DeepSeek weights and physical cache placement without CUDA.
+    InspectDeepseek {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        kv_tokens: usize,
+        #[arg(long)]
+        max_context: usize,
+        #[arg(long)]
+        state_slots: usize,
+        #[arg(long)]
+        batch_rows: usize,
+        #[arg(long, required = true)]
+        rank_budget_mib: Vec<u64>,
+        #[arg(long, default_value_t = 2048)]
+        workspace_mib: u64,
+    },
+    /// Inspect original HY4 text, expert and Engram packages without opening CUDA.
+    InspectHy4 {
+        #[arg(long)]
+        fixed_dir: PathBuf,
+        #[arg(long)]
+        expert_dir: PathBuf,
+        #[arg(long)]
+        engram_manifest: PathBuf,
+        /// Original optional DFly2-B6 asset directory.
+        #[arg(long)]
+        draft_dir: Option<PathBuf>,
+        /// Estimate placement at the requested shared Q8 capacity.
+        #[arg(long, requires = "rank_budget_mib")]
+        kv_tokens: Option<usize>,
+        /// Usable VRAM on each rank, after the desired reserve. Repeat per rank.
+        #[arg(long, requires = "kv_tokens")]
+        rank_budget_mib: Vec<u64>,
+        /// Rank workspace allowance, included in the placement estimate.
+        #[arg(long, default_value_t = 2048)]
+        workspace_mib: u64,
+        /// Total per-request and saved prefix state slots, for the estimate.
+        #[arg(long, default_value_t = 1)]
+        state_slots: usize,
+    },
+    /// Serve a GLM5 Next EXL3 checkpoint with optional MTP and image input.
+    #[cfg(feature = "native")]
+    ServeGlm5(serve_glm5::Args),
+    /// Serve a MiMo V2 EXL3 checkpoint with the native text pipeline.
+    #[cfg(feature = "native")]
+    ServeMimo(serve_mimo::Args),
+    /// Serve the original Flash Next EXL3 checkpoint with native QSA and optional MTP.
+    #[cfg(feature = "native")]
+    #[command(visible_alias = "serve-qwen4")]
+    ServeFlashNext(serve_flash_next::Args),
+    /// Serve original DeepSeek V4.1 EXL3 text with Engram and optional DSpark.
+    #[cfg(feature = "native")]
+    ServeDeepseek(serve_deepseek::Args),
+    #[cfg(feature = "native")]
+    /// Serve an original HY4 Flash target with AmpWeave.
+    ServeHy4(serve_hy4::Args),
+    /// Serve MiniMax H3 still image generation with the native renderer.
+    #[cfg(feature = "native")]
+    ServeMinimaxH3Image(serve_minimax_h3_image::Args),
+    /// Serve the original Qwen Image 2.1 BF16 generator and editor.
+    #[cfg(feature = "native")]
+    ServeQwenImage(serve_qwen_image::Args),
+    /// Serve original Wan A14B text-to-video and image-to-video experts.
+    #[cfg(feature = "native")]
+    ServeWan(serve_wan::Args),
+    /// Serve native SystemOne decisions from a Clef or RLCD GGUF.
+    #[cfg(feature = "native")]
+    ServeClef {
+        #[arg(long)]
+        model_file: PathBuf,
+        #[arg(long)]
+        model_sha256: String,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long, value_parser = parse_served_name)]
+        served_model_name: String,
+        #[arg(long)]
+        max_context: usize,
+        #[arg(long, default_value_t = 2048)]
+        idle_chunk: usize,
+        #[arg(long)]
+        vram_limit_mib: Option<u64>,
+        /// Use blockwise INT8 tensor core projections for Q8_0 trunk weights.
+        #[arg(long)]
+        int8_projections: bool,
+        #[arg(long, default_value = "AMPWEAVE_API_TOKEN")]
+        api_token_env: String,
+        #[arg(long)]
+        allow_unauthenticated: bool,
+    },
+    /// Estimate GPU memory for a native Inkling GGUF.
+    #[cfg(feature = "native")]
+    PlanGgufMemory {
+        #[arg(long)]
+        model_file: PathBuf,
+        #[command(flatten)]
+        allocation: ServingAllocation,
+    },
+    /// Serve an Inkling GGUF with its matching tokenizer directory.
+    #[cfg(feature = "native")]
+    ServeGguf {
+        #[arg(long)]
+        model_file: PathBuf,
+        #[arg(long)]
+        tokenizer_dir: PathBuf,
+        #[arg(long)]
+        model_sha256: Option<String>,
+        #[command(flatten)]
+        allocation: ServingAllocation,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        host: Option<IpAddr>,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long, value_parser = parse_served_name)]
+        served_model_name: Option<String>,
+        #[arg(long, value_parser = parse_served_name)]
+        model_alias: Vec<String>,
+        /// Quantize short-batch activations to Q8 for packed GGUF expert and head projection.
+        #[arg(long)]
+        int8_decode: bool,
+        /// Capture pure two-request decode batches in a reusable GPU graph.
+        #[arg(long)]
+        pair_decode_replay: bool,
+        #[arg(long)]
+        gpu_greedy: bool,
+        #[arg(long)]
+        allow_unauthenticated: bool,
+        #[arg(long, default_value = "AMPWEAVE_API_TOKEN")]
+        api_token_env: String,
+    },
+    /// Estimate device memory for an Inkling checkpoint without loading weights.
+    #[cfg(feature = "native")]
+    PlanMemory {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        snapshot_lock: PathBuf,
+        #[arg(long)]
+        max_context: usize,
+        #[arg(long)]
+        max_running: usize,
+        #[arg(long)]
+        kv_tokens: usize,
+        #[arg(long, default_value_t = 512)]
+        idle_chunk: usize,
+        #[arg(long, default_value_t = 256)]
+        mixed_chunk: usize,
+        #[arg(long)]
+        vram_limit_mib: Option<u64>,
     },
     Probe {
         #[arg(long)]
@@ -132,23 +406,104 @@ enum Command {
         model_dir: PathBuf,
         #[arg(long)]
         snapshot_lock: PathBuf,
+        /// GPU UUID; defaults to the single UUID in CUDA_VISIBLE_DEVICES.
         #[arg(long)]
-        device: String,
+        device: Option<String>,
         #[arg(long)]
         max_context: usize,
         #[arg(long)]
         max_running: usize,
         #[arg(long)]
         kv_tokens: usize,
+        /// Auto-size Inkling KV at startup within this fraction of GPU memory. --kv-tokens is the minimum.
+        #[arg(long, value_parser = parse_gpu_memory_utilization)]
+        gpu_memory_utilization: Option<f64>,
+        /// Optional VRAM ceiling for an AmpWeave model.
+        #[arg(long)]
+        vram_limit_mib: Option<u64>,
+        /// Enable native Qwen hybrid or experimental SenseNova Loop text inference.
+        #[arg(long)]
+        experimental_hybrid_text: bool,
+        /// Try the fused Mul1 projection for one-row Qwen hybrid batches.
+        #[arg(long, requires = "experimental_hybrid_text")]
+        hybrid_mul1_decode: bool,
+        /// Try the packed Mul1 projection for Qwen hybrid batches of two to eight rows.
+        #[arg(long, requires = "experimental_hybrid_text")]
+        hybrid_mul1_batched: bool,
+        /// Keep a Qwen hybrid EXL3 Mul1 output head packed to save VRAM.
+        #[arg(long, requires = "experimental_hybrid_text")]
+        hybrid_packed_head: bool,
+        /// Use segmented FlashInfer prefill for long Qwen hybrid attention, keeping the Q8 cache.
+        #[arg(long, requires = "experimental_hybrid_text")]
+        hybrid_q8_prefill: bool,
+        /// Load the sealed native image tower for a SenseNova Loop checkpoint.
+        #[arg(long, requires = "experimental_hybrid_text")]
+        hybrid_vision: bool,
+        /// Draft this many tokens with the native Qwen MTP layer on greedy decode.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(..=3))]
+        mtp_depth: u8,
+        /// Rewind rejected proposals from GPU state checkpoints instead of replaying the target.
+        #[arg(long, requires_all = ["experimental_hybrid_text", "mtp_depth"])]
+        mtp_rewind: bool,
+        /// Trial: let greedy Qwen decode draft alongside sampled rows and prefill.
+        #[arg(long, requires_all = ["experimental_hybrid_text", "mtp_depth"])]
+        hybrid_mixed_draft: bool,
+        #[arg(long, hide = true)]
+        stream_weights: bool,
+        /// Maximum prefill rows while decoding. Inkling also accepts 32 or 64.
         #[arg(long, default_value_t = 256)]
         mixed_chunk: usize,
+        /// Optional Inkling batch time target while decoding alongside prefill, in milliseconds.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=u64::MAX / 1000))]
+        mixed_prefill_target_ms: Option<u64>,
         #[command(flatten)]
         options: ServeOptions,
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        bind: SocketAddr,
-        #[arg(long, default_value = "MESHIFY_API_TOKEN")]
+        #[arg(long, conflicts_with_all = ["host", "port"])]
+        bind: Option<SocketAddr>,
+        #[arg(long)]
+        host: Option<IpAddr>,
+        #[arg(long)]
+        port: Option<u16>,
+        /// Override the checkpoint's public API model ID.
+        #[arg(long, value_parser = parse_served_name)]
+        served_model_name: Option<String>,
+        /// Additional accepted API model IDs; may be repeated.
+        #[arg(long, value_parser = parse_served_name)]
+        model_alias: Vec<String>,
+        /// Allow tokenless serving on an explicitly trusted network.
+        #[arg(long)]
+        allow_unauthenticated: bool,
+        /// Environment variable that holds the serving API token.
+        #[arg(long, default_value = "AMPWEAVE_API_TOKEN")]
         api_token_env: String,
     },
+}
+
+fn parse_served_name(value: &str) -> std::result::Result<String, String> {
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("expected a nonempty model ID without spaces or control characters".into());
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_gpu_memory_utilization(value: &str) -> Result<f64, &'static str> {
+    match value.parse() {
+        Ok(fraction) if fraction > 0.0 && fraction <= 1.0 => Ok(fraction),
+        _ => Err("expected a GPU memory fraction greater than zero and at most one"),
+    }
+}
+
+fn resolve_serve_device(device: Option<String>) -> Result<String> {
+    let device = device
+        .or_else(|| std::env::var("CUDA_VISIBLE_DEVICES").ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!("supply --device or one GPU UUID in CUDA_VISIBLE_DEVICES")
+        })?;
+    ensure!(
+        device.starts_with("GPU-") && !device.contains(','),
+        "serving requires one GPU UUID"
+    );
+    Ok(device)
 }
 
 fn check_awq_residency(
@@ -201,22 +556,87 @@ fn check_pin(seal: &SnapshotSeal) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Doctor => {
-            let devices = meshify_cuda::inventory()?;
+        Command::Doctor { build_only } => {
+            let devices = (!build_only).then(ampweave_cuda::inventory).transpose()?;
+            let inkling = ampweave_cuda::INKLING_ARCHS
+                .split(';')
+                .filter(|arch| !arch.is_empty())
+                .map(|arch| format!("sm_{arch}"))
+                .collect::<Vec<_>>();
+            let qwen: &[_] = if cfg!(feature = "native") {
+                &["sm_80", "sm_120"]
+            } else {
+                &[]
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "native_build":cfg!(feature = "native"),
-                    "kernel_architectures":["sm_80","sm_120"],"cuda_toolkit":"13.1","cudarc":"0.19.10","devices":devices,
+                    "kernel_architectures":qwen,"ampweave_architectures":inkling,
+                    "cuda_toolkit":"13.1","cudarc":"0.19.10","devices":devices,
+                }))?
+            );
+        }
+        Command::InspectHybrid {
+            model_dir,
+            snapshot_lock,
+            vision,
+        } => {
+            let seal = snapshot_lock
+                .map(|path| SnapshotSeal::read(&path))
+                .transpose()?;
+            let pack = ampweave_core::qwen_hybrid::TextPack::open(&model_dir, seal.as_ref())?;
+            let mut projections = std::collections::BTreeMap::<usize, usize>::new();
+            for spec in pack.projections.values() {
+                *projections.entry(spec.tile_words).or_default() += 1;
+            }
+            let vision = if vision {
+                if let Some(seal) = &seal {
+                    ensure!(
+                        seal.sha256.contains_key("preprocessor_config.json"),
+                        "unsealed vision processor"
+                    );
+                }
+                let layout =
+                    ampweave_core::qwen_hybrid::vision::Layout::inspect(&pack, &model_dir)?;
+                Some(json!({
+                    "config": layout.config,
+                    "weight_bytes": layout.weight_bytes,
+                    "projection_count": layout.projections.len(),
+                    "special_ids": layout.special_ids,
+                    "patch_width": layout.config.patch_width(),
+                    "padded_intermediate": layout.config.padded_intermediate(),
+                    "merged_width": layout.config.merged_width(),
+                }))
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "layout": pack.architecture.layout(),
+                    "weight_payload_verified": seal.is_some(),
+                    "layer_count": pack.config.num_hidden_layers,
+                    "executed_layer_count": pack.execution.visits().len(),
+                    "attention_visits": pack.execution.attention_visits(),
+                    "recurrent_visits": pack.execution.recurrent_visits(),
+                    "max_context": pack.config.max_position_embeddings,
+                    "text_weight_bytes": pack.text_weight_bytes,
+                    "packed_embedding": pack.packed_embedding,
+                    "mhc": pack.execution.mhc(),
+                    "vision": vision,
+                    "projection_counts_by_tile_words": projections,
+                    "q8_bytes_per_token": pack.execution.q8_bytes_per_token(&pack.config),
+                    "recurrent_bytes_per_slot": pack.execution.recurrent_bytes_per_slot(&pack.config),
                 }))?
             );
         }
         Command::Calibrate { device } => {
-            let gpu_info = meshify_cuda::check_released(&device)?;
+            let gpu_info = ampweave_cuda::check_released(&device)?;
             #[cfg(feature = "native")]
             {
-                let gpu = meshify_cuda::native::Gpu::open_released(&device)?;
-                let timing = meshify_cuda::probes::calibrate(&gpu)?;
+                let gpu = ampweave_cuda::native::Gpu::open_released(&device)?;
+                let timing = ampweave_cuda::probes::calibrate(&gpu)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -230,11 +650,389 @@ async fn main() -> Result<()> {
                 anyhow::bail!("calibrate requires --features native");
             }
         }
+        Command::InspectGguf { file } => {
+            let archive = ampweave_core::gguf::Archive::open(&file)?;
+            println!("{}", serde_json::to_string_pretty(&archive.report()?)?);
+        }
+        Command::InspectClef { file } => {
+            use ampweave_core::gguf::{Archive, clef::Layout};
+            let archive = Archive::open(&file)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Layout::read(&archive)?)?
+            );
+        }
+        Command::InspectGlm5 {
+            model_dir,
+            draft,
+            vision,
+        } => {
+            use ampweave_core::glm5;
+            let info = if draft {
+                serde_json::to_string_pretty(&glm5::draft::inspect(&model_dir)?)?
+            } else if vision {
+                let checkpoint = glm5::Checkpoint::open(&model_dir)?;
+                serde_json::to_string_pretty(&glm5::vision::Layout::inspect(
+                    &model_dir,
+                    &checkpoint,
+                )?)?
+            } else {
+                serde_json::to_string_pretty(&glm5::inspect(&model_dir)?)?
+            };
+            println!("{info}");
+        }
+        Command::InspectMimo { model_dir, vision } => {
+            use ampweave_core::mimo;
+            let pack = mimo::Checkpoint::open(&model_dir)?;
+            let report = if vision {
+                serde_json::to_string_pretty(&mimo::vision::Layout::inspect(&model_dir, &pack)?)?
+            } else {
+                serde_json::to_string_pretty(&pack.layout)?
+            };
+            println!("{report}");
+        }
+        Command::InspectFlashNext { model_dir, vision } => {
+            use ampweave_core::flash_next::{DecoderLayout, NgramTable};
+            if vision {
+                let layout = DecoderLayout::read(&model_dir)?;
+                let weights = layout.open_weights(&model_dir)?;
+                let tower = ampweave_core::qwen_hybrid::vision::Layout::inspect_flash_next(
+                    &model_dir,
+                    &layout.text,
+                    &weights,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "config": tower.config,
+                        "projections": tower.projections.len(),
+                        "weight_bytes": tower.weight_bytes,
+                    }))?
+                );
+            } else {
+                let table = NgramTable::open(&model_dir)?;
+                println!("{}", serde_json::to_string_pretty(&table.layout)?);
+            }
+        }
+        Command::InspectQwenImage {
+            model_dir,
+            steps,
+            latent_tokens,
+        } => {
+            use ampweave_core::{model::WeightArchive, qwen_image::Checkpoint};
+            let p = Checkpoint::open(&model_dir)?;
+            let bytes = |a: &WeightArchive| {
+                serde_json::json!({
+                    "tensors": a.tensors.len(),
+                    "weight_bytes": a.tensors.values().map(|w| w.byte_len()).sum::<u64>(),
+                })
+            };
+            let sigmas = steps
+                .zip(latent_tokens)
+                .map(|(n, tokens)| p.schedule.sigmas(tokens, n))
+                .transpose()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "transformer_config": p.geometry,
+                    "transformer": bytes(&p.transformer),
+                    "text_encoder": bytes(&p.text_encoder),
+                    "vae": bytes(&p.vae),
+                    "latent_channels": p.vae_config.z_dim,
+                    "vae_spatial_scale": p.vae_config.scale_factor_spatial,
+                    "train_timesteps": p.schedule.num_train_timesteps,
+                    "sigmas": sigmas,
+                }))?
+            );
+        }
+        Command::InspectWan {
+            high_noise,
+            low_noise,
+            image_to_video,
+            steps,
+            shift,
+            split_sigma,
+        } => {
+            use ampweave_core::wan::{Expert, Schedule, Task};
+            anyhow::ensure!(
+                high_noise.canonicalize()? != low_noise.canonicalize()?,
+                "select different high-noise and low-noise experts"
+            );
+            let task = if image_to_video {
+                Task::ImageToVideo
+            } else {
+                Task::TextToVideo
+            };
+            let high = Expert::open(&high_noise, task)?;
+            let low = Expert::open(&low_noise, task)?;
+            let schedule = shift
+                .zip(split_sigma)
+                .map(|(shift, split)| Schedule::simple(steps, shift, split))
+                .transpose()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "high_noise": high.layout,
+                    "low_noise": low.layout,
+                    "one_resident_expert_weight_bytes": high.layout.weight_bytes.max(low.layout.weight_bytes),
+                    "schedule": schedule,
+                }))?
+            );
+        }
+        Command::InspectDeepseek {
+            model_dir,
+            kv_tokens,
+            max_context,
+            state_slots,
+            batch_rows,
+            rank_budget_mib,
+            workspace_mib,
+        } => {
+            use ampweave_core::{
+                ampweave::PAGE,
+                deepseek::{AttentionLayout, CachePool, WindowShape},
+                glm5::placement::Budget,
+                model::WeightArchive,
+            };
+            let pack = WeightArchive::open(&model_dir)?;
+            let attention = AttentionLayout::open(&model_dir)?;
+            let pool = CachePool::new(kv_tokens, PAGE)?;
+            let window = WindowShape::new(attention.window, state_slots, batch_rows, max_context)?;
+            let mib = |value: u64| {
+                value
+                    .checked_mul(1 << 20)
+                    .ok_or_else(|| anyhow::anyhow!("DeepSeek rank budget overflow"))
+            };
+            let fixed = mib(workspace_mib)?;
+            let budgets = rank_budget_mib
+                .into_iter()
+                .map(|v| {
+                    Ok(Budget {
+                        available: mib(v)?,
+                        fixed,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let plan = attention.place(&pack, pool, window, PAGE, &budgets)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "context": max_context, "kv_tokens": kv_tokens, "state_slots": state_slots,
+                    "batch_rows": batch_rows, "workspace_mib_per_rank": workspace_mib, "ranks": plan,
+                }))?
+            );
+        }
+        Command::InspectHy4 {
+            fixed_dir,
+            expert_dir,
+            engram_manifest,
+            draft_dir,
+            kv_tokens,
+            rank_budget_mib,
+            workspace_mib,
+            state_slots,
+        } => {
+            use ampweave_core::{
+                glm5::placement::Budget,
+                hy4::{Attention, Checkpoint, Draft},
+            };
+            let pack = Checkpoint::open(&fixed_dir, &expert_dir, &engram_manifest)?;
+            let draft = draft_dir
+                .as_deref()
+                .map(|dir| Draft::open(dir, &pack.text))
+                .transpose()?;
+            let plan = kv_tokens
+                .map(|pool| -> Result<_> {
+                    let fixed = workspace_mib
+                        .checked_mul(1 << 20)
+                        .ok_or_else(|| anyhow::anyhow!("HY4 workspace size overflow"))?;
+                    let budgets = rank_budget_mib
+                        .iter()
+                        .map(|mib| -> Result<_> {
+                            let available = mib
+                                .checked_mul(1 << 20)
+                                .ok_or_else(|| anyhow::anyhow!("HY4 rank budget overflow"))?;
+                            Ok(Budget { available, fixed })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let rewind = draft.as_ref().map_or(0, |d| d.config.block_size - 1);
+                    pack.place(pool, state_slots, rewind, draft.as_ref(), &budgets)
+                })
+                .transpose()?;
+            let sparse = pack
+                .text
+                .layer_types
+                .iter()
+                .filter(|&&s| s == Attention::DeepseekSparseAttention)
+                .count();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "source_revision":pack.revision,"variant":pack.experts.variant,
+                    "hidden_size":pack.text.hidden_size,"max_context":pack.text.max_position_embeddings,
+                    "layers":pack.text.num_hidden_layers,"indexed_layers":sparse,"sliding_layers":pack.text.num_hidden_layers-sparse,
+                    "sparse_cache_bytes_per_page":pack.text.sparse_bytes_per_page(),"expert_bits":pack.experts.expert_bits,
+                    "expert_bytes":pack.experts.bytes,"fixed_bytes":pack.weights.tensors.values().map(|w|w.byte_len()).sum::<u64>(),
+                    "engram_bytes":pack.engram.file_bytes,"engram_tables":pack.engram.layers.len(),
+                    "draft":draft.as_ref().map(|d|serde_json::json!({"revision":d.revision,"block":d.config.block_size,
+                        "target_kv_layers":d.config.target_kv_layers,"weight_bytes":d.bytes})),
+                    "placement_estimate":plan,
+                }))?
+            );
+        }
+        #[cfg(feature = "native")]
+        Command::ServeGlm5(args) => return serve_glm5::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeMimo(args) => return serve_mimo::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeFlashNext(args) => return serve_flash_next::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeDeepseek(args) => return serve_deepseek::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeHy4(args) => return serve_hy4::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeMinimaxH3Image(args) => return serve_minimax_h3_image::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeQwenImage(args) => return serve_qwen_image::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeWan(args) => return serve_wan::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeClef {
+            model_file,
+            model_sha256,
+            device,
+            host,
+            port,
+            served_model_name,
+            max_context,
+            idle_chunk,
+            vram_limit_mib,
+            int8_projections,
+            api_token_env,
+            allow_unauthenticated,
+        } => {
+            let token = std::env::var(&api_token_env).ok().filter(|v| !v.is_empty());
+            ensure!(
+                host.is_loopback() || token.is_some() || allow_unauthenticated,
+                "non-loopback serving requires an API token or --allow-unauthenticated"
+            );
+            return ampweave::systemone::serve(
+                ampweave::systemone::Settings {
+                    model_file,
+                    expected_sha256: model_sha256,
+                    device: resolve_serve_device(device)?,
+                    bind: SocketAddr::new(host, port),
+                    token,
+                    served_name: served_model_name,
+                    context: max_context,
+                    rows: idle_chunk,
+                    vram_limit: vram_limit_bytes(vram_limit_mib)?,
+                    int8_projections,
+                },
+                shutdown_signal(),
+            )
+            .await;
+        }
+        #[cfg(feature = "native")]
+        Command::PlanGgufMemory {
+            model_file,
+            allocation,
+        } => {
+            use ampweave_core::gguf::Archive;
+            use ampweave_cuda::native::inkling::InklingRunner;
+            let archive = Archive::open(&model_file)?;
+            let cfg = archive.inkling_config()?;
+            let (_, rows) = allocation.schedule(cfg.text_config.model_max_length)?;
+            let plan = InklingRunner::gguf_memory_plan(
+                &archive,
+                &cfg,
+                allocation.max_context,
+                allocation.kv_tokens,
+                allocation.max_running,
+                rows,
+            )?;
+            let required = plan.budget.required();
+            let limit = vram_limit_bytes(allocation.vram_limit_mib)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "budget": plan.budget, "required_bytes": required,
+                    "fits_vram_limit": limit.map(|bytes| required <= bytes),
+                }))?
+            );
+        }
+        #[cfg(feature = "native")]
+        Command::ServeGguf {
+            model_file,
+            tokenizer_dir,
+            model_sha256,
+            allocation,
+            device,
+            host,
+            port,
+            served_model_name,
+            model_alias,
+            int8_decode,
+            pair_decode_replay,
+            gpu_greedy,
+            allow_unauthenticated,
+            api_token_env,
+        } => {
+            let bind = SocketAddr::new(host.unwrap_or(Ipv4Addr::LOCALHOST.into()), port);
+            let token = std::env::var(&api_token_env)
+                .or_else(|err| match err {
+                    std::env::VarError::NotPresent if api_token_env == "AMPWEAVE_API_TOKEN" => {
+                        std::env::var("MESHIFY_API_TOKEN")
+                    }
+                    err => Err(err),
+                })
+                .ok()
+                .filter(|value| !value.is_empty());
+            ensure!(
+                bind.ip().is_loopback() || token.is_some() || allow_unauthenticated,
+                "non-loopback serving requires an API token or --allow-unauthenticated"
+            );
+            return serve_gguf(
+                model_file,
+                tokenizer_dir,
+                model_sha256,
+                allocation,
+                resolve_serve_device(device)?,
+                bind,
+                token,
+                served_model_name,
+                model_alias,
+                gpu_greedy,
+                int8_decode,
+                pair_decode_replay,
+            )
+            .await;
+        }
         Command::InspectModel {
             model_dir,
             snapshot_lock,
         } => {
             let seal = snapshot_lock.map(|p| SnapshotSeal::read(&p)).transpose()?;
+            if ampweave_core::ampweave::Checkpoint::is_inkling_dir(&model_dir) {
+                let snapshot = ampweave_core::ampweave::Checkpoint::open(
+                    &model_dir,
+                    seal.as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("AmpWeave needs --snapshot-lock"))?,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "layout": snapshot.manifest.format,
+                        "stored_bytes": snapshot.manifest.weight_bytes,
+                        "source_revision": snapshot.manifest.source_revision,
+                        "model_context": snapshot.config.text_config.model_max_length,
+                        "global_kv_bytes_per_token": snapshot.config.text_config.global_kv_bytes_per_token(),
+                        "physical_layers": snapshot.config.text_config.num_hidden_layers,
+                        "visits": snapshot.config.text_config.visits().count(),
+                    }))?
+                );
+                return Ok(());
+            }
             if let Some(s) = &seal {
                 check_pin(s)?;
             }
@@ -248,6 +1046,56 @@ async fn main() -> Result<()> {
                 }))?
             );
         }
+        #[cfg(feature = "native")]
+        Command::PlanMemory {
+            model_dir,
+            snapshot_lock,
+            max_context,
+            max_running,
+            kv_tokens,
+            idle_chunk,
+            mixed_chunk,
+            vram_limit_mib,
+        } => {
+            use ampweave_core::{ampweave::Checkpoint, scheduler::InklingPrefixPolicy};
+            use ampweave_cuda::native::inkling::InklingRunner;
+            let limit = vram_limit_bytes(vram_limit_mib)?;
+            let seal = SnapshotSeal::read(&snapshot_lock)?;
+            let checkpoint = Checkpoint::prepare_streaming(&model_dir, &seal)?;
+            let (_, max_rows) = inkling_schedule(
+                kv_tokens,
+                max_running,
+                max_context,
+                checkpoint.config.text_config.model_max_length,
+                idle_chunk,
+                mixed_chunk,
+            )?;
+            let plan = InklingRunner::memory_plan(
+                &checkpoint,
+                max_context,
+                kv_tokens,
+                max_running,
+                max_rows,
+                InklingPrefixPolicy::Exact,
+            )?;
+            let required = plan.budget.required();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "source_revision": checkpoint.manifest.source_revision,
+                    "max_context": max_context,
+                    "max_running": max_running,
+                    "kv_tokens": kv_tokens,
+                    "max_batch_rows": max_rows,
+                    "budget": plan.budget,
+                    "required_bytes": required,
+                    "vram_limit_bytes": limit,
+                    "fits_vram_limit": limit.map(|bytes| required <= bytes),
+                    "shortfall_bytes": limit.map(|bytes| required.saturating_sub(bytes)),
+                    "weight_payload_verified": false,
+                }))?
+            );
+        }
         Command::Probe {
             model_dir,
             snapshot_lock,
@@ -255,14 +1103,14 @@ async fn main() -> Result<()> {
             rows,
             weight,
         } => {
-            meshify_cuda::check_released(&device)?;
+            ampweave_cuda::check_released(&device)?;
             let seal = SnapshotSeal::read(&snapshot_lock)?;
             check_pin(&seal)?;
             let snapshot = Snapshot::open(&model_dir, Some(&seal))?;
             #[cfg(feature = "native")]
             {
-                use meshify_core::model::Layout;
-                use meshify_cuda::{native::Gpu, probes};
+                use ampweave_core::model::Layout;
+                use ampweave_cuda::{native::Gpu, probes};
                 let gpu = Gpu::open_released(&device)?;
                 let projection = match snapshot.layout {
                     Layout::Awq => serde_json::to_value(probes::awq_rows(
@@ -314,8 +1162,8 @@ async fn main() -> Result<()> {
         } => {
             #[cfg(feature = "native")]
             {
-                use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler};
-                use meshify_cuda::runner::Eager;
+                use ampweave_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler};
+                use ampweave_cuda::runner::Eager;
                 let cases = trace::Cases::read(&cases, decode_width, fixed)?;
                 let seal = SnapshotSeal::read(&snapshot_lock)?;
                 check_pin(&seal)?;
@@ -326,7 +1174,7 @@ async fn main() -> Result<()> {
                     gpu_greedy,
                     fixed && idle_chunk == 512,
                 )?;
-                meshify_cuda::check_released(&device)?;
+                ampweave_cuda::check_released(&device)?;
                 let compact = seal.repo == "Qwen/Qwen3-4B-AWQ";
                 let (context, pool, slots, cap) = if compact {
                     (8192, 16384, 2, 7168u64)
@@ -392,15 +1240,144 @@ async fn main() -> Result<()> {
             max_context,
             max_running,
             kv_tokens,
+            gpu_memory_utilization,
+            vram_limit_mib,
+            experimental_hybrid_text,
+            hybrid_mul1_decode,
+            hybrid_mul1_batched,
+            hybrid_packed_head,
+            hybrid_q8_prefill,
+            hybrid_vision,
+            mtp_depth,
+            mtp_rewind,
+            hybrid_mixed_draft,
+            stream_weights,
             mixed_chunk,
+            mixed_prefill_target_ms,
             options,
             bind,
+            host,
+            port,
+            served_model_name,
+            model_alias,
+            allow_unauthenticated,
             api_token_env,
         } => {
-            let token = std::env::var(api_token_env).ok().filter(|t| !t.is_empty());
+            let bind = bind.unwrap_or_else(|| {
+                SocketAddr::new(
+                    host.unwrap_or(Ipv4Addr::LOCALHOST.into()),
+                    port.unwrap_or(8080),
+                )
+            });
+            let device = resolve_serve_device(device)?;
+            let token = std::env::var(&api_token_env)
+                .or_else(|err| match err {
+                    std::env::VarError::NotPresent if api_token_env == "AMPWEAVE_API_TOKEN" => {
+                        std::env::var("MESHIFY_API_TOKEN")
+                    }
+                    err => Err(err),
+                })
+                .ok()
+                .filter(|t| !t.is_empty());
             ensure!(
-                bind.ip().is_loopback() || token.is_some(),
-                "non-loopback serving requires an API token"
+                bind.ip().is_loopback() || token.is_some() || allow_unauthenticated,
+                "non-loopback serving requires an API token or --allow-unauthenticated"
+            );
+            ensure!(
+                mtp_depth == 0 || experimental_hybrid_text,
+                "MTP needs --experimental-hybrid-text"
+            );
+            ensure!(
+                !(mtp_rewind || hybrid_mixed_draft) || mtp_depth > 0,
+                "MTP rewind and mixed drafting require an active draft"
+            );
+            if experimental_hybrid_text {
+                ensure!(
+                    options.projection.is_none()
+                        && options.awq_resident_mib.is_none()
+                        && options.exl3_resident_mib.is_none()
+                        && !options.exl3_wide_prefill
+                        && !options.gpu_greedy
+                        && mixed_prefill_target_ms.is_none()
+                        && gpu_memory_utilization.is_none(),
+                    "unsupported option for Qwen hybrid text"
+                );
+                #[cfg(feature = "native")]
+                return serve_hybrid_text(
+                    model_dir,
+                    SnapshotSeal::read(&snapshot_lock)?,
+                    device,
+                    max_context,
+                    max_running,
+                    kv_tokens,
+                    options.idle_chunk.unwrap_or(512),
+                    mixed_chunk,
+                    vram_limit_mib,
+                    hybrid_mul1_decode,
+                    hybrid_mul1_batched,
+                    hybrid_packed_head,
+                    hybrid_q8_prefill,
+                    hybrid_vision,
+                    mtp_depth as usize,
+                    mtp_rewind,
+                    hybrid_mixed_draft,
+                    stream_weights,
+                    bind,
+                    token,
+                    served_model_name,
+                    model_alias,
+                )
+                .await;
+                #[cfg(not(feature = "native"))]
+                anyhow::bail!("Qwen hybrid text requires --features native");
+            }
+            if ampweave_core::ampweave::Checkpoint::is_inkling_dir(&model_dir) {
+                ensure!(
+                    options.projection.is_none()
+                        && options.awq_resident_mib.is_none()
+                        && options.exl3_resident_mib.is_none()
+                        && !options.exl3_wide_prefill,
+                    "Qwen projection and residency settings do not apply to AmpWeave"
+                );
+                #[cfg(feature = "native")]
+                return serve_ampweave(
+                    model_dir,
+                    SnapshotSeal::read(&snapshot_lock)?,
+                    device,
+                    max_context,
+                    max_running,
+                    kv_tokens,
+                    options.idle_chunk.unwrap_or(512),
+                    mixed_chunk,
+                    mixed_prefill_target_ms,
+                    options.gpu_greedy,
+                    vram_limit_mib,
+                    gpu_memory_utilization,
+                    stream_weights,
+                    bind,
+                    token,
+                    served_model_name,
+                    model_alias,
+                )
+                .await;
+                #[cfg(not(feature = "native"))]
+                anyhow::bail!("AmpWeave requires --features native");
+            }
+            ensure!(
+                vram_limit_mib.is_none(),
+                "--vram-limit-mib is an AmpWeave option"
+            );
+            ensure!(
+                gpu_memory_utilization.is_none(),
+                "--gpu-memory-utilization requires an Inkling checkpoint"
+            );
+            ensure!(
+                !stream_weights,
+                "--stream-weights requires an AmpWeave checkpoint"
+            );
+            ensure!(
+                mixed_prefill_target_ms.is_none(),
+                "--mixed-prefill-target-ms requires an AmpWeave checkpoint"
             );
             ensure!(
                 !options.exl3_wide_prefill
@@ -436,7 +1413,7 @@ async fn main() -> Result<()> {
                     },
                 "profile exceeds its budget"
             );
-            let device_info = meshify_cuda::check_released(&device)?;
+            let device_info = ampweave_cuda::check_released(&device)?;
             #[cfg(feature = "native")]
             serve(
                 model_dir,
@@ -451,11 +1428,19 @@ async fn main() -> Result<()> {
                 bind,
                 token,
                 limit_mib,
+                served_model_name,
+                model_alias,
             )
             .await?;
             #[cfg(not(feature = "native"))]
             {
-                let _ = (model_dir, limit_mib, device_info);
+                let _ = (
+                    model_dir,
+                    limit_mib,
+                    device_info,
+                    served_model_name,
+                    model_alias,
+                );
                 anyhow::bail!("serve requires --features native");
             }
         }
@@ -500,16 +1485,13 @@ async fn serve(
     bind: SocketAddr,
     token: Option<String>,
     limit_mib: u64,
+    served_name: Option<String>,
+    aliases: Vec<String>,
 ) -> Result<()> {
-    use anyhow::Context;
-    use meshify_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler, sha256};
-    use meshify_cuda::{native::Gpu, runner::Eager};
-    use meshify_engine::{
-        http::Http,
-        worker::{self, Metrics},
-    };
-    use std::sync::{Arc, atomic::Ordering::Release};
-    use tokio::sync::mpsc;
+    use ampweave::worker;
+    use ampweave_core::{chat::ChatTokenizer, model::Layout, scheduler::Scheduler, sha256};
+    use ampweave_cuda::{native::Gpu, runner::Eager};
+    use std::sync::Arc;
     let verified = Snapshot::open(&model_dir, Some(&seal))?;
     let chat = Arc::new(ChatTokenizer::load(&model_dir)?);
     let mut eos = vec![verified.config.eos_token_id];
@@ -526,60 +1508,493 @@ async fn serve(
     let mut scheduler = Scheduler::new(page, pool, slots, context)?;
     scheduler.set_chunks(options.idle_chunk.unwrap_or(512), mixed_chunk)?;
     let pack = sha256(&serde_json::to_vec(&seal)?);
+    let repo = seal.repo;
+    serve_http(
+        bind,
+        token,
+        served_name.unwrap_or_else(|| repo.clone()),
+        aliases,
+        context,
+        pack,
+        chat,
+        move |chat, rx, metrics| {
+            let gpu = Gpu::open_released(&device)?;
+            let selected =
+                options.resolve(&repo, eligible_cmp_profile && gpu.supports_cmp_residency()?);
+            if selected.idle_chunk != options.idle_chunk.unwrap_or(512) {
+                scheduler.set_chunks(selected.idle_chunk, mixed_chunk)?;
+            }
+            selected.projection.configure_gpu(&gpu, verified.layout)?;
+            metrics.report_startup(StartupStage::Weights, None);
+            let mut model = Eager::load(
+                gpu,
+                verified,
+                page,
+                pool,
+                slots,
+                selected.idle_chunk.max(mixed_chunk),
+                limit_mib * 1024 * 1024,
+                selected.awq_resident_mib,
+                selected.exl3_resident_mib,
+                selected.projection.mode(),
+                selected.gpu_greedy,
+                options.exl3_wide_prefill,
+            )?;
+            metrics.report_startup(StartupStage::Warmup, None);
+            model.warmup()?;
+            worker::run(model, &chat, &eos, scheduler, rx, metrics)
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "native")]
+fn vram_limit_bytes(limit_mib: Option<u64>) -> Result<Option<u64>> {
+    limit_mib
+        .map(|m| {
+            m.checked_mul(1 << 20)
+                .ok_or_else(|| anyhow::anyhow!("VRAM limit overflow"))
+        })
+        .transpose()
+}
+
+#[cfg(feature = "native")]
+fn size_inkling_kv(
+    baseline: &ampweave_core::ampweave::Budget,
+    minimum: usize,
+    maximum: usize,
+    (free, total): (usize, usize),
+    fraction: f64,
+    limit: Option<u64>,
+) -> Result<(usize, u64)> {
+    use ampweave_core::ampweave::PAGE;
+    // Reserve a fraction of the whole device even when other allocations already occupy VRAM.
+    let reserve = total.saturating_sub((total as f64 * fraction) as usize);
+    let available = (free.saturating_sub(reserve) as u64).min(limit.unwrap_or(u64::MAX));
+    baseline.fit(available, None)?;
+    let page_bytes = baseline.global_kv / (minimum / PAGE) as u64;
+    let extra_pages = (available - baseline.required())
+        .checked_div(page_bytes)
+        .unwrap_or(u64::MAX)
+        .min(((maximum - minimum) / PAGE) as u64);
+    Ok((minimum + extra_pages as usize * PAGE, available))
+}
+
+#[cfg(all(test, feature = "native"))]
+#[test]
+fn inkling_auto_kv_leaves_device_headroom_and_respects_the_pool_floor() -> Result<()> {
+    use ampweave_core::ampweave::Budget;
+    const MIB: u64 = 1 << 20;
+    let baseline = Budget {
+        weights: 64 * MIB,
+        global_kv: 4 * MIB,
+        local_kv: 2 * MIB,
+        convolution: MIB,
+        workspace: 3 * MIB,
+    };
+    let device = (95 * MIB as usize, 100 * MIB as usize);
+    let size = |maximum, cap| size_inkling_kv(&baseline, 1024, maximum, device, 0.9, cap);
+    assert_eq!(size(8192, None)?, (3840, 85 * MIB));
+    assert_eq!(size(8192, Some(80 * MIB + 16))?, (2560, 80 * MIB + 16));
+    assert_eq!(size(2048, None)?, (2048, 85 * MIB));
+    assert!(size(8192, Some(73 * MIB)).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+async fn serve_hybrid_text(
+    model_dir: PathBuf,
+    seal: SnapshotSeal,
+    device: String,
+    context: usize,
+    slots: usize,
+    pool: usize,
+    idle_chunk: usize,
+    mixed_chunk: usize,
+    limit_mib: Option<u64>,
+    mul1_decode: bool,
+    mul1_batched: bool,
+    packed_head: bool,
+    flash_prefill: bool,
+    with_vision: bool,
+    draft_depth: usize,
+    mtp_rewind: bool,
+    mixed_draft: bool,
+    stream_weights: bool,
+    bind: SocketAddr,
+    token: Option<String>,
+    served_name: Option<String>,
+    aliases: Vec<String>,
+) -> Result<()> {
+    use ampweave_core::{chat::ChatTokenizer, qwen_hybrid::TextPack, scheduler::Scheduler, sha256};
+    use ampweave_cuda::native::{
+        Gpu,
+        qwen_hybrid::{Runner, Settings},
+    };
+    use std::sync::Arc;
+    let checked = if stream_weights {
+        TextPack::prepare_streaming(&model_dir, &seal)?
+    } else {
+        TextPack::open(&model_dir, Some(&seal))?
+    };
+    let mut scheduler =
+        Scheduler::new_qwen_hybrid(pool, slots, context, checked.config.max_position_embeddings)?;
+    scheduler.set_chunks(idle_chunk, mixed_chunk)?;
+    let rows = idle_chunk
+        .max(mixed_chunk + slots)
+        .max(slots * (draft_depth + 1));
+    let limit = vram_limit_bytes(limit_mib)?;
+    let mut chat = ChatTokenizer::load_qwen_hybrid(&model_dir)?;
+    let vision = if with_vision {
+        ensure!(
+            seal.sha256.contains_key("preprocessor_config.json"),
+            "unsealed vision processor"
+        );
+        let layout = ampweave_core::qwen_hybrid::vision::Layout::inspect(&checked, &model_dir)?;
+        chat = chat.with_qwen_vision(layout.processor.clone(), layout.special_ids)?;
+        Some(layout)
+    } else {
+        None
+    };
+    let chat = Arc::new(chat);
+    let mut eos = vec![checked.config.eos_token_id];
+    for word in ["<|im_end|>", "<|endoftext|>"] {
+        if let Some(id) = chat.id(word) {
+            eos.push(id);
+        }
+    }
+    let pack = sha256(&serde_json::to_vec(&seal)?);
+    serve_http(
+        bind,
+        token,
+        served_name.unwrap_or(seal.repo),
+        aliases,
+        context,
+        pack,
+        chat,
+        move |chat, rx, metrics| {
+            let gpu = Gpu::open_ampweave(&device)?;
+            metrics.report_startup(StartupStage::Weights, None);
+            let mut model = Runner::load(
+                gpu,
+                checked,
+                Settings {
+                    context,
+                    pool,
+                    slots,
+                    rows,
+                    vram_limit: limit,
+                    mul1_decode,
+                    mul1_batched,
+                    draft_depth,
+                    checkpoint_rewind: mtp_rewind,
+                    packed_head,
+                    flash_prefill,
+                    vision,
+                },
+            )?;
+            model.enable_mixed_draft(mixed_draft)?;
+            metrics.report_startup(StartupStage::Warmup, None);
+            model.warmup()?;
+            ampweave::worker::run(model, &chat, &eos, scheduler, rx, metrics)
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "native")]
+fn inkling_schedule(
+    pool: usize,
+    slots: usize,
+    context: usize,
+    model_limit: usize,
+    idle_chunk: usize,
+    mixed_chunk: usize,
+) -> Result<(ampweave_core::scheduler::Scheduler, usize)> {
+    let mut scheduler =
+        ampweave_core::scheduler::Scheduler::new_inkling(pool, slots, context, model_limit)?;
+    scheduler.set_chunks(idle_chunk, mixed_chunk)?;
+    Ok((scheduler, idle_chunk.max(mixed_chunk + slots)))
+}
+
+#[cfg(feature = "native")]
+impl ServingAllocation {
+    fn idle_chunk(&self) -> usize {
+        self.idle_chunk.unwrap_or(512)
+    }
+
+    fn schedule(&self, model_limit: usize) -> Result<(ampweave_core::scheduler::Scheduler, usize)> {
+        inkling_schedule(
+            self.kv_tokens,
+            self.max_running,
+            self.max_context,
+            model_limit,
+            self.idle_chunk(),
+            self.mixed_chunk,
+        )
+    }
+}
+
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+async fn serve_gguf(
+    file: PathBuf,
+    tokenizer_dir: PathBuf,
+    expected: Option<String>,
+    allocation: ServingAllocation,
+    device: String,
+    bind: SocketAddr,
+    token: Option<String>,
+    served_name: Option<String>,
+    aliases: Vec<String>,
+    gpu_greedy: bool,
+    int8_decode: bool,
+    pair_decode_replay: bool,
+) -> Result<()> {
+    use ampweave::worker;
+    use ampweave_core::{chat::ChatTokenizer, gguf::Archive};
+    use ampweave_cuda::native::{Gpu, inkling::InklingRunner};
+    use std::sync::Arc;
+    let archive = Archive::open(&file)?;
+    let config = archive.inkling_config()?;
+    ensure!(
+        !pair_decode_replay || allocation.max_running >= 2,
+        "pair decode replay requires two request slots"
+    );
+    let chat = Arc::new(ChatTokenizer::load_inkling_gguf(&tokenizer_dir, &archive)?);
+    let (scheduler, rows) = allocation.schedule(config.text_config.model_max_length)?;
+    let limit = vram_limit_bytes(allocation.vram_limit_mib)?;
+    let pack = archive.digest()?;
+    ensure!(
+        expected
+            .as_ref()
+            .is_none_or(|sha| sha.eq_ignore_ascii_case(&pack)),
+        "GGUF digest mismatch"
+    );
+    let eos = [config.eos_token_id];
+    let model = served_name.unwrap_or_else(|| {
+        file.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("inkling2-loop-gguf")
+            .to_owned()
+    });
+    let ServingAllocation {
+        max_context,
+        kv_tokens,
+        max_running,
+        ..
+    } = allocation;
+    serve_http(
+        bind,
+        token,
+        model,
+        aliases,
+        max_context,
+        pack,
+        chat,
+        move |chat, rx, metrics| {
+            let gpu = Gpu::open_ampweave(&device)?;
+            metrics.report_startup(StartupStage::Weights, None);
+            let mut runner = InklingRunner::load_gguf(
+                gpu,
+                archive,
+                config,
+                max_context,
+                kv_tokens,
+                max_running,
+                rows,
+                limit,
+                int8_decode,
+            )?;
+            if gpu_greedy {
+                runner.enable_gpu_greedy()?;
+            }
+            runner.set_pair_decode_replay(pair_decode_replay)?;
+            metrics.report_startup(StartupStage::Warmup, None);
+            runner.warmup(eos[0])?;
+            eprintln!(
+                "AmpWeave memory budget {}",
+                serde_json::to_string(runner.budget())?
+            );
+            worker::run(runner, &chat, &eos, scheduler, rx, metrics)
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+async fn serve_ampweave(
+    model_dir: PathBuf,
+    seal: SnapshotSeal,
+    device: String,
+    context: usize,
+    slots: usize,
+    pool: usize,
+    idle_chunk: usize,
+    mixed_chunk: usize,
+    mixed_prefill_target_ms: Option<u64>,
+    gpu_greedy: bool,
+    limit_mib: Option<u64>,
+    gpu_memory_utilization: Option<f64>,
+    stream_weights: bool,
+    bind: SocketAddr,
+    token: Option<String>,
+    served_name: Option<String>,
+    aliases: Vec<String>,
+) -> Result<()> {
+    use ampweave::worker;
+    use ampweave_core::{
+        ampweave::{Checkpoint, PAGE},
+        chat::ChatTokenizer,
+        scheduler::InklingPrefixPolicy,
+        sha256,
+    };
+    use ampweave_cuda::native::{Gpu, inkling::InklingRunner};
+    use std::sync::Arc;
+    let checked = if stream_weights
+        || model_dir
+            .join(ampweave_core::ampweave::stock::FILE)
+            .is_file()
+    {
+        Checkpoint::prepare_streaming(&model_dir, &seal)?
+    } else {
+        Checkpoint::open(&model_dir, &seal)?
+    };
+    let model_limit = checked.config.text_config.model_max_length;
+    let (mut scheduler, max_rows) =
+        inkling_schedule(pool, slots, context, model_limit, idle_chunk, mixed_chunk)?;
+    let limit = vram_limit_bytes(limit_mib)?;
+    let chat = Arc::new(ChatTokenizer::load_inkling(&model_dir)?);
+    let eos = vec![checked.config.eos_token_id];
+    let pack = sha256(&serde_json::to_vec(&seal)?);
+    let model = served_name.unwrap_or_else(|| {
+        if checked.is_stock_exl3() {
+            "Inkling-2-Mini-EXL3-8.6bpw".into()
+        } else {
+            "inkling-2-mini-derisked-ampweave-v1".into()
+        }
+    });
+    serve_http(
+        bind,
+        token,
+        model,
+        aliases,
+        context,
+        pack,
+        chat,
+        move |chat, rx, metrics| {
+            let gpu = Gpu::open_ampweave(&device)?;
+            let (pool, limit) = if let Some(fraction) = gpu_memory_utilization {
+                let plan = InklingRunner::memory_plan(
+                    &checked,
+                    context,
+                    pool,
+                    slots,
+                    max_rows,
+                    InklingPrefixPolicy::Exact,
+                )?;
+                let (sized, budget) = size_inkling_kv(
+                    &plan.budget,
+                    pool,
+                    (model_limit * slots).min(u16::MAX as usize * PAGE),
+                    gpu.memory()?,
+                    fraction,
+                    limit,
+                )?;
+                if sized != pool {
+                    scheduler = inkling_schedule(
+                        sized,
+                        slots,
+                        context,
+                        model_limit,
+                        idle_chunk,
+                        mixed_chunk,
+                    )?
+                    .0;
+                }
+                eprintln!("AmpWeave automatic KV: {sized} tokens within {budget} bytes");
+                (sized, Some(budget))
+            } else {
+                (pool, limit)
+            };
+            scheduler.set_mixed_prefill_target_ms(mixed_prefill_target_ms)?;
+            metrics.report_startup(StartupStage::Weights, None);
+            let mut model =
+                InklingRunner::load(gpu, checked, context, pool, slots, max_rows, limit)?;
+            if gpu_greedy {
+                model.enable_gpu_greedy()?;
+            }
+            metrics.report_startup(StartupStage::Warmup, None);
+            model.warmup(eos[0])?;
+            eprintln!(
+                "AmpWeave memory budget {}",
+                serde_json::to_string(model.budget())?
+            );
+            worker::run(model, &chat, &eos, scheduler, rx, metrics)
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+async fn serve_http(
+    bind: SocketAddr,
+    token: Option<String>,
+    model: String,
+    aliases: Vec<String>,
+    context: usize,
+    pack: String,
+    chat: std::sync::Arc<ampweave_core::chat::ChatTokenizer>,
+    work: impl FnOnce(
+        std::sync::Arc<ampweave_core::chat::ChatTokenizer>,
+        tokio::sync::mpsc::Receiver<ampweave::worker::Command>,
+        std::sync::Arc<ampweave::worker::Metrics>,
+    ) -> Result<()>
+    + Send
+    + 'static,
+) -> Result<()> {
+    use ampweave::{
+        http::Http,
+        worker::{self, Metrics},
+    };
+    use anyhow::Context;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
     let listener = tokio::net::TcpListener::bind(bind)
         .await
-        .context("bind Meshify HTTP server")?;
+        .context("bind AmpWeave HTTP server")?;
     let metrics = Arc::new(Metrics::default());
     let (tx, rx) = mpsc::channel(32);
-    let repo = seal.repo;
     let http = Http::new(
         chat.clone(),
         tx.clone(),
-        repo.clone(),
+        model,
         context,
         &pack,
         token.as_deref(),
         metrics.clone(),
-    );
+    )
+    .with_model_aliases(aliases);
     let m = metrics.clone();
     let (exit, mut exited) = tokio::sync::oneshot::channel();
     let owner = std::thread::Builder::new()
-        .name("meshify-cuda-owner".into())
+        .name("ampweave-cuda-owner".into())
         .spawn(move || {
-            let result = (|| {
-                let gpu = Gpu::open_released(&device)?;
-                let selected =
-                    options.resolve(&repo, eligible_cmp_profile && gpu.supports_cmp_residency()?);
-                if selected.idle_chunk != options.idle_chunk.unwrap_or(512) {
-                    scheduler.set_chunks(selected.idle_chunk, mixed_chunk)?;
-                }
-                selected.projection.configure_gpu(&gpu, verified.layout)?;
-                let mut model = Eager::load(
-                    gpu,
-                    verified,
-                    page,
-                    pool,
-                    slots,
-                    selected.idle_chunk.max(mixed_chunk),
-                    limit_mib * 1024 * 1024,
-                    selected.awq_resident_mib,
-                    selected.exl3_resident_mib,
-                    selected.projection.mode(),
-                    selected.gpu_greedy,
-                    options.exl3_wide_prefill,
-                )?;
-                model.warmup()?;
-                m.ready.store(true, Release);
-                worker::run(model, &chat, &eos, scheduler, rx, m.clone())
-            })();
-            m.ready.store(false, Release);
+            let cancel = m.load_cancel();
+            let result = match work(chat, rx, m) {
+                Err(error) if cancel.caused(&error) => Ok(()),
+                result => result,
+            };
             let _ = exit.send(());
             result
         })?;
     let server = axum::serve(listener, http.router()).with_graceful_shutdown(async move {
         tokio::select! {
             _ = shutdown_signal() => {
-                metrics.ready.store(false, Release);
+                metrics.request_shutdown();
                 let _ = tx.send(worker::Command::Shutdown).await;
             }
             _ = &mut exited => {}

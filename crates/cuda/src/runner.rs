@@ -2,13 +2,13 @@ use crate::{
     native::{Gpu, PageDims, PagePlan, Sequence},
     probes::{marlin_scales, marlin_zeros},
 };
-use anyhow::{Context, Result, ensure};
-use cudarc::driver::CudaSlice;
-use half::{bf16, f16};
-use meshify_core::{
+use ampweave_core::{
     model::{Dtype, Layout, Qwen3, Snapshot},
     scheduler::{Batch, RequestId, ScoreRow},
 };
+use anyhow::{Context, Result, ensure};
+use cudarc::driver::CudaSlice;
+use half::{bf16, f16};
 
 type Plane = CudaSlice<u16>;
 
@@ -558,16 +558,17 @@ impl Eager {
     }
 
     pub fn warmup(&mut self) -> Result<()> {
-        use meshify_core::scheduler::Work;
+        use ampweave_core::scheduler::Work;
         let batch = Batch {
             epoch: 0,
             items: vec![Work {
                 id: 0,
                 start_pos: 0,
                 tokens: vec![self.config.eos_token_id],
-                pages: vec![0],
+                pages: vec![0].into(),
                 logits: true,
                 prefill: true,
+                save_state: false,
             }],
         };
         let rows = self.score(&batch, true)?;
@@ -576,6 +577,7 @@ impl Eager {
                 && match &rows[0].1 {
                     ScoreRow::Logits(scores) => scores.iter().all(|x| x.is_finite()),
                     ScoreRow::Greedy(id) => *id < self.config.vocab_size as u32,
+                    ScoreRow::Invalid => false,
                 },
             "invalid model warmup logits"
         );
@@ -589,7 +591,7 @@ impl Eager {
             .into_iter()
             .map(|(id, row)| match row {
                 ScoreRow::Logits(scores) => Ok((id, scores)),
-                ScoreRow::Greedy(_) => anyhow::bail!("expected complete logits"),
+                _ => anyhow::bail!("expected complete logits"),
             })
             .collect()
     }
@@ -767,7 +769,7 @@ impl Eager {
             return Ok(logits
                 .into_iter()
                 .zip(ids)
-                .map(|((req, _), id)| (req, ScoreRow::Greedy(id)))
+                .map(|((req, _), id)| (req, ScoreRow::from_pick(id)))
                 .collect());
         }
         let host = gpu.download_prefix(&self.logits, indices.len() * m.vocab_size)?;

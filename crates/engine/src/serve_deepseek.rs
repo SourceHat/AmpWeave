@@ -1,0 +1,168 @@
+use ampweave::worker::{self, StartupStage};
+use ampweave_core::{
+    chat::{ChatTokenizer, deepseek41},
+    scheduler::Scheduler,
+    sha256,
+};
+use ampweave_cuda::native::deepseek::{
+    pipeline::{Checkpoint, LoadProgress, Pipeline, Settings, Transport},
+    serving::Serving,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+};
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Link {
+    Host,
+    RequirePeer,
+}
+
+#[derive(clap::Args)]
+pub(super) struct Args {
+    #[arg(long)]
+    model_dir: PathBuf,
+    #[arg(long)]
+    engram_dir: PathBuf,
+    /// Ordered GPU UUIDs, defaulting to CUDA_VISIBLE_DEVICES.
+    #[arg(long)]
+    device: Vec<String>,
+    #[arg(long, value_parser = super::parse_served_name)]
+    served_model_name: String,
+    #[arg(long, value_parser = super::parse_served_name)]
+    model_alias: Vec<String>,
+    #[command(flatten)]
+    allocation: super::ServingAllocation,
+    /// Use the checkpoint's built-in drafter for greedy decode.
+    #[arg(long)]
+    dspark: bool,
+    #[arg(long, value_enum, default_value = "host")]
+    transport: Link,
+    #[arg(long, default_value_t = 2048)]
+    workspace_mib: u64,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: IpAddr,
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    #[arg(long, default_value = "AMPWEAVE_API_TOKEN")]
+    api_token_env: String,
+    #[arg(long)]
+    allow_unauthenticated: bool,
+}
+
+pub(super) async fn serve(args: Args) -> Result<()> {
+    let token = std::env::var(&args.api_token_env)
+        .ok()
+        .filter(|s| !s.is_empty());
+    ensure!(
+        args.host.is_loopback() || token.is_some() || args.allow_unauthenticated,
+        "non-loopback serving requires an API token or --allow-unauthenticated"
+    );
+    let devices = if args.device.is_empty() {
+        std::env::var("CUDA_VISIBLE_DEVICES")
+            .context("supply --device or GPU UUIDs in CUDA_VISIBLE_DEVICES")?
+            .split(',')
+            .map(str::to_owned)
+            .collect()
+    } else {
+        args.device
+    };
+    ensure!(
+        !devices.is_empty() && devices.iter().all(|d| d.starts_with("GPU-")),
+        "DeepSeek device selection requires GPU UUIDs"
+    );
+    #[derive(serde::Deserialize)]
+    struct Special {
+        bos_token_id: u32,
+        eos_token_id: u32,
+    }
+    let config = fs::read(args.model_dir.join("config.json"))?;
+    let special: Special = serde_json::from_slice(&config)?;
+    let chat = ChatTokenizer::load_deepseek41(&args.model_dir)?;
+    ensure!(
+        chat.id(deepseek41::BOS) == Some(special.bos_token_id)
+            && chat.id(deepseek41::EOS) == Some(special.eos_token_id),
+        "DeepSeek checkpoint token IDs do not match the tokenizer"
+    );
+    let checkpoint = Checkpoint::open(&args.model_dir, args.dspark)?;
+    let d = checkpoint.draft_depth();
+    let a = args.allocation;
+    let mut scheduler = Scheduler::new_paged_recurrent(
+        a.kv_tokens,
+        a.max_running,
+        a.max_context,
+        checkpoint.context(),
+    )?;
+    scheduler.set_chunks(a.idle_chunk(), a.mixed_chunk)?;
+    let settings = Settings {
+        context: a.max_context,
+        kv_tokens: a.kv_tokens,
+        state_slots: if args.dspark {
+            Serving::state_slots_with_draft(a.max_running)
+        } else {
+            Serving::state_slots(a.max_running)
+        },
+        batch_rows: a
+            .idle_chunk()
+            .max(a.mixed_chunk + a.max_running - 1)
+            .max(a.max_running * (1 + d)),
+        workspace_bytes: args
+            .workspace_mib
+            .checked_mul(1 << 20)
+            .context("DeepSeek workspace overflow")?,
+        vram_limit: super::vram_limit_bytes(a.vram_limit_mib)?,
+    };
+    let transport = match args.transport {
+        Link::Host => Transport::Host,
+        Link::RequirePeer => Transport::RequirePeer,
+    };
+    let fingerprint = sha256(&serde_json::to_vec(&(
+        sha256(&config),
+        &chat.tokenizer_sha256,
+        &chat.template_sha256,
+        d,
+    ))?);
+    super::serve_http(
+        SocketAddr::new(args.host, args.port),
+        token,
+        args.served_model_name,
+        args.model_alias,
+        a.max_context,
+        fingerprint,
+        Arc::new(chat),
+        move |chat, rx, metrics| {
+            let cancel = metrics.load_cancel();
+            let pipeline = Pipeline::load_prepared_observed(
+                &devices,
+                checkpoint.with_load_cancel(cancel.clone()),
+                &args.engram_dir,
+                settings,
+                transport,
+                args.dspark.then_some(a.max_running),
+                &mut |update| match update {
+                    LoadProgress::Trunk { staged, expected } => {
+                        metrics.report_startup(StartupStage::Weights, Some((staged, expected)));
+                    }
+                    LoadProgress::Runtime => metrics.report_startup(StartupStage::Runtime, None),
+                },
+            )?;
+            cancel.check()?;
+            let mut model = Serving::new(pipeline, a.max_running)?;
+            metrics.report_startup(StartupStage::Warmup, None);
+            model.warmup(special.bos_token_id)?;
+            worker::run(
+                model,
+                &chat,
+                &[special.eos_token_id],
+                scheduler,
+                rx,
+                metrics,
+            )
+        },
+    )
+    .await
+}

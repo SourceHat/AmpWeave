@@ -1,6 +1,31 @@
 use super::{Projection, parse_exl3_resident_mib};
 use clap::Args;
 
+#[cfg(feature = "native")]
+pub(super) fn read_end_tokens(dir: &std::path::Path, vocab: usize) -> anyhow::Result<Vec<u32>> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Tokens {
+        One(u32),
+        Many(Vec<u32>),
+    }
+    #[derive(serde::Deserialize)]
+    struct Generation {
+        eos_token_id: Tokens,
+    }
+    let config: Generation =
+        serde_json::from_reader(std::fs::File::open(dir.join("generation_config.json"))?)?;
+    let end = match config.eos_token_id {
+        Tokens::One(id) => vec![id],
+        Tokens::Many(ids) => ids,
+    };
+    anyhow::ensure!(
+        !end.is_empty() && end.iter().all(|&id| (id as usize) < vocab),
+        "invalid end tokens"
+    );
+    Ok(end)
+}
+
 #[derive(Args, Default)]
 pub(crate) struct ServeOptions {
     #[arg(
@@ -45,7 +70,7 @@ pub(crate) fn full_geometry(context: usize, slots: usize, pool: usize, mixed: us
 }
 
 #[cfg(any(feature = "native", test))]
-pub(crate) fn supports_board(device: &meshify_cuda::DeviceInfo) -> bool {
+pub(crate) fn supports_board(device: &ampweave_cuda::DeviceInfo) -> bool {
     device.name == "NVIDIA CMP 170HX" && device.memory_mib == 65_536 && device.compute == "8.0"
 }
 
@@ -61,7 +86,7 @@ mod tests {
     fn options(flags: &[&str]) -> ServeOptions {
         let cli = Cli::try_parse_from(
             [
-                "meshify-engine",
+                "ampweave",
                 "serve",
                 "--model-dir",
                 "pack",
@@ -113,7 +138,7 @@ mod tests {
 
     #[test]
     fn profiles_keep_the_reference_on_other_boards_or_geometries() {
-        let mut device = meshify_cuda::DeviceInfo {
+        let mut device = ampweave_cuda::DeviceInfo {
             uuid: "GPU-checked".into(),
             name: "NVIDIA CMP 170HX".into(),
             driver: String::new(),
@@ -187,7 +212,7 @@ mod tests {
     #[test]
     fn trace_keeps_eager_without_residency() {
         let cli = Cli::try_parse_from([
-            "meshify-engine",
+            "ampweave",
             "trace",
             "--model-dir",
             "pack",

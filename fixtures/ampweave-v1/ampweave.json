@@ -1,0 +1,16 @@
+{
+  "format": "ampweave-v1",
+  "source_repo": "synthetic/ampweave-fixture",
+  "source_revision": "0000000000000000000000000000000000000000",
+  "calibration_sha256": "d2a837e962cfeb21eafb93fcaf1eb669239c6601376479353b3a7891a1476f0e",
+  "experts": {
+    "count": 1,
+    "hidden": 64,
+    "intermediate": 32,
+    "top_k": 1
+  },
+  "layers": [
+    0
+  ],
+  "weight_bytes": 8960
+}

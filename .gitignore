@@ -1,7 +1,8 @@
 /.work/
 /target/
 /runs/
-/fixtures/
+/fixtures/*
+!/fixtures/ampweave-v1/
 *.local.toml
 *.local.json
 __pycache__/

@@ -1,0 +1,254 @@
+use super::{AttentionLayout, CachePool, Compression, Fp8MlaPages, WindowShape};
+use crate::{
+    glm5::placement::{Budget, Stage, partition_where},
+    model::WeightArchive,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct CacheUse {
+    pub owner: usize,
+    pub mode: Compression,
+    pub writes: bool,
+    pub index_keys: bool,
+}
+
+/// Latents and index keys are retained across batches. Selected rows and
+/// candidate blocks only cross a stage boundary for the current batch.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct Dependencies {
+    pub caches: Vec<CacheUse>,
+    pub remote_selections: Vec<usize>,
+    pub remote_candidates: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Rank {
+    #[serde(flatten)]
+    pub stage: Stage,
+    pub dependencies: Dependencies,
+}
+
+impl AttentionLayout {
+    pub fn dependencies(&self, range: Range<usize>) -> Result<Dependencies> {
+        ensure!(
+            !range.is_empty() && range.end <= self.layers.len(),
+            "invalid DeepSeek stage range"
+        );
+        let mut caches = BTreeMap::new();
+        let mut selections = BTreeSet::new();
+        let mut candidates = None;
+        for layer in &self.layers[range.clone()] {
+            let Some(shared) = layer.shared else { continue };
+            let use_ = caches.entry(shared.kv_source).or_insert(CacheUse {
+                owner: shared.kv_source,
+                mode: shared.compression,
+                writes: range.contains(&shared.kv_source),
+                index_keys: false,
+            });
+            use_.index_keys |= layer.selects_rows();
+            if !range.contains(&shared.index_source) {
+                selections.insert(shared.index_source);
+            }
+            if layer.selects_rows()
+                && let Some(spec) = self.candidates
+                && layer.layer > spec.source
+                && !range.contains(&spec.source)
+            {
+                candidates = Some(spec.source);
+            }
+        }
+        Ok(Dependencies {
+            caches: caches.into_values().collect(),
+            remote_selections: selections.into_iter().collect(),
+            remote_candidates: candidates,
+        })
+    }
+
+    /// Pin weights and cache mirrors to the rank that consumes them.
+    /// Caller budgets account for workspace, allocator headroom and any
+    /// components outside the main checkpoint.
+    pub fn place(
+        &self,
+        weights: &WeightArchive,
+        pool: CachePool,
+        window: WindowShape,
+        window_page: usize,
+        budgets: &[Budget],
+    ) -> Result<Vec<Rank>> {
+        self.place_with_capture(weights, pool, window, window_page, budgets, None)
+    }
+
+    pub fn place_with_capture(
+        &self,
+        weights: &WeightArchive,
+        pool: CachePool,
+        window: WindowShape,
+        window_page: usize,
+        budgets: &[Budget],
+        first_capture_layer: Option<usize>,
+    ) -> Result<Vec<Rank>> {
+        ensure!(
+            window_page > 0
+                && window.width() == self.window
+                && window.context() <= self.context
+                && first_capture_layer.is_none_or(|i| i < self.layers.len()),
+            "invalid DeepSeek stage cache geometry"
+        );
+        let window_bytes =
+            Fp8MlaPages::new(window.rows().div_ceil(window_page), window_page)?.bytes() as u64;
+        let mut trunk = vec![window_bytes; self.layers.len()];
+        let mut first = 0u64;
+        let mut last = 0u64;
+        for (name, tensor) in &weights.tensors {
+            let bin = if let Some(suffix) = name.strip_prefix("layers.") {
+                let (layer, _) = suffix
+                    .split_once('.')
+                    .context("unindexed DeepSeek layer tensor")?;
+                trunk
+                    .get_mut(layer.parse::<usize>()?)
+                    .context("DeepSeek layer outside trunk")?
+            } else if name.starts_with("mtp.") || name.starts_with("head.") || name == "norm.weight"
+            {
+                &mut last
+            } else {
+                &mut first
+            };
+            *bin = bin
+                .checked_add(tensor.byte_len())
+                .context("DeepSeek weight size overflow")?;
+        }
+        let mut sums = vec![0u64];
+        for bytes in trunk {
+            sums.push(
+                sums.last()
+                    .unwrap()
+                    .checked_add(bytes)
+                    .context("DeepSeek trunk size overflow")?,
+            );
+        }
+        partition_where(
+            self.layers.len(),
+            budgets,
+            |range| {
+                let mut bytes = sums[range.end] - sums[range.start];
+                let mut add = |extra: u64| -> Result<()> {
+                    bytes = bytes
+                        .checked_add(extra)
+                        .context("DeepSeek stage size overflow")?;
+                    Ok(())
+                };
+                if range.start == 0 {
+                    add(first)?;
+                }
+                if range.end == self.layers.len() {
+                    add(last)?;
+                }
+                for used in self.dependencies(range)?.caches {
+                    add(pool.latent(used.mode)?.bytes() as u64)?;
+                    if used.index_keys {
+                        add(pool.index(used.mode)?.bytes() as u64)?;
+                    }
+                    if used.writes && used.mode == Compression::GatedPair {
+                        add((window.slots() * 2 * self.head_dim * size_of::<f32>()) as u64)?;
+                    }
+                }
+                Ok(bytes)
+            },
+            |r| r.end < self.layers.len() || first_capture_layer.is_none_or(|i| r.start <= i),
+        )?
+        .into_iter()
+        .map(|stage| {
+            let dependencies = self.dependencies(stage.layers.clone())?;
+            Ok(Rank {
+                stage,
+                dependencies,
+            })
+        })
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deepseek::{CandidateBlocks, LayerAttention, SharedAttention};
+
+    #[test]
+    fn downstream_ranks_import_only_the_state_they_use() -> Result<()> {
+        let mode = Compression::PerToken;
+        let layers = (0..6)
+            .map(|layer| LayerAttention {
+                layer,
+                shared: (layer != 0).then_some(SharedAttention {
+                    compression: mode,
+                    kv_source: 1,
+                    index_source: if layer < 4 { 1 } else { 4 },
+                }),
+            })
+            .collect();
+        let layout = AttentionLayout {
+            hidden: 6144,
+            context: 524288,
+            query_heads: 64,
+            head_dim: 512,
+            rotary_dim: 64,
+            query_rank: 512,
+            output_rank: 512,
+            output_groups: 8,
+            window: 1024,
+            epsilon: 1e-6,
+            index_heads: 64,
+            index_dim: 128,
+            index_top: 256,
+            candidates: Some(CandidateBlocks {
+                source: 1,
+                size: 8,
+                top: 2048,
+            }),
+            layers,
+        };
+        assert_eq!(
+            layout.dependencies(0..2)?.caches,
+            [CacheUse {
+                owner: 1,
+                mode,
+                writes: true,
+                index_keys: true,
+            }]
+        );
+        assert_eq!(
+            layout.dependencies(2..4)?,
+            Dependencies {
+                caches: vec![CacheUse {
+                    owner: 1,
+                    mode,
+                    writes: false,
+                    index_keys: false
+                }],
+                remote_selections: vec![1],
+                remote_candidates: None,
+            }
+        );
+        assert_eq!(
+            layout.dependencies(4..6)?,
+            Dependencies {
+                caches: vec![CacheUse {
+                    owner: 1,
+                    mode,
+                    writes: false,
+                    index_keys: true
+                }],
+                remote_selections: vec![],
+                remote_candidates: Some(1),
+            }
+        );
+        assert!(layout.dependencies(4..7).is_err());
+        Ok(())
+    }
+}

@@ -9,6 +9,11 @@ pub mod probes;
 #[cfg(feature = "native")]
 pub mod runner;
 
+#[cfg(feature = "native")]
+pub const INKLING_ARCHS: &str = env!("AMPWEAVE_INKLING_CUDA_ARCHS");
+#[cfg(not(feature = "native"))]
+pub const INKLING_ARCHS: &str = "";
+
 #[derive(Debug, Serialize)]
 pub struct DeviceInfo {
     pub uuid: String,

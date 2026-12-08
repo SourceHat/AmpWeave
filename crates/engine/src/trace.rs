@@ -1,12 +1,11 @@
+use ampweave_core::scheduler::{Pending, Scheduler, ScoreRow};
+use ampweave_cuda::runner::Eager;
 use anyhow::{Context, Result, ensure};
-use meshify_core::scheduler::{Pending, Scheduler, ScoreRow};
-use meshify_cuda::runner::Eager;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
-    sync::Arc,
     time::Instant,
 };
 
@@ -91,13 +90,13 @@ impl Lane {
     ) -> Result<Self> {
         let input = std::mem::take(&mut case.input_ids);
         let input_tokens = input.len();
-        let input_sha256 = meshify_core::hash_ids(&input);
+        let input_sha256 = ampweave_core::hash_ids(&input);
         scheduler
             .submit(Pending {
                 id: request_id,
-                prompt: Arc::from(input),
+                prompt: input.to_vec().into(),
                 max_output: case.steps,
-                scope: meshify_core::sha_bytes(&request_id.to_le_bytes()),
+                scope: ampweave_core::sha_bytes(&request_id.to_le_bytes()),
                 received: started,
             })
             .map_err(|e| anyhow::anyhow!("trace admission failed: {e:?}"))?;
@@ -128,6 +127,7 @@ impl Lane {
                 (id, Some(best), Some(second), Some(best - next))
             }
             ScoreRow::Greedy(id) => (id, None, None, None),
+            ScoreRow::Invalid => anyhow::bail!("non-finite device logits"),
         };
         let selected = self
             .case
@@ -176,7 +176,7 @@ pub fn run(
         }
         let mut first_turn = true;
         while lanes.iter().any(|lane| !lane.done) {
-            let turn = scheduler.next_turn(Instant::now())?;
+            let turn = scheduler.next_turn()?;
             if first_turn {
                 ensure!(
                     turn.admitted.len() == width,
@@ -184,7 +184,6 @@ pub fn run(
                 );
                 first_turn = false;
             }
-            ensure!(turn.expired.is_empty(), "trace request expired");
             let batch = turn.batch.context("trace has no runnable batch")?;
             let items = &batch.items;
             let prefill = items
@@ -246,7 +245,7 @@ pub fn run(
                 &mut output,
                 &serde_json::json!({
                     "id": lane.case.id, "input_tokens": lane.input_tokens, "input_sha256": lane.input_sha256,
-                    "forced_ids_sha256": meshify_core::hash_ids(&lane.case.forced_ids), "steps": lane.steps,
+                    "forced_ids_sha256": ampweave_core::hash_ids(&lane.case.forced_ids), "steps": lane.steps,
                     "prefill_ms": lane.prefill_ms, "first_eos": lane.first_eos, "elapsed_ms": elapsed_ms,
                     "decode_width": width,
                 }),

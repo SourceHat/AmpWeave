@@ -1,6 +1,22 @@
+pub mod ampweave;
 pub mod chat;
+pub mod deepseek;
+mod engram_io;
+pub mod exl3;
+pub mod flash_next;
+pub mod gguf;
+pub mod glm5;
+pub mod hy4;
+pub mod ltx;
+pub mod mimo;
+pub mod minimax_h3;
 pub mod model;
+pub mod qwen3vl;
+pub mod qwen_hybrid;
+pub mod qwen_image;
 pub mod scheduler;
+pub mod w4a8;
+pub mod wan;
 
 use sha2::{Digest, Sha256};
 use std::{

@@ -1,8 +1,11 @@
-# Session handoff - 2026-11-25
+# AmpWeave development handoff
 
-The development results below are from the first CMP session. The checkout
-is hosted privately at `SourceHat/meshify-engine`. The project license is
-still undecided. Start with
+The engine is AmpWeave, with the `ampweave`, `ampweave-tools`, and
+`ampweave-replay` commands. The private repository uses the original
+`SourceHat/meshify-engine` URL. The project license is still undecided.
+For Inkling and the checkpoint converter, see [AmpWeave v1](docs/ampweave-v1.md).
+
+The results below are from the first Qwen CMP session on 2026-11-25. Start with
 [status](STATUS.md), [CMP results](CMP_SCREEN.md), the [approved
 plan](APPROVED_PLAN.md), and the exact pins in
 [`configs/pins.json`](configs/pins.json).
@@ -51,7 +54,7 @@ this machine's `.work/` tree; preserve it for the local restart.
    pages. Keep the two weight tiers separate.
 3. Use the observed warm misses to guide prefix retention work, and use the
    first divergent output IDs to investigate Marlin parity. On this host
-   stage SGLang with `--cuda-glibc-shim`. `meshify-tools sweep` aborts scored runs
+   stage SGLang with `--cuda-glibc-shim`. `ampweave-tools sweep` aborts scored runs
    if other GPUs become active; `--diagnostic-peers` produces unscored receipts.
 
 The later [CMP diagnostics](CMP_SCREEN.md#exact-awq-eager-unpacking) are

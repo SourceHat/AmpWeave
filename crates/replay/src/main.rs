@@ -1,12 +1,12 @@
-use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
-use meshify_core::chat::ChatTokenizer;
-use meshify_replay::{
+use ampweave_core::chat::ChatTokenizer;
+use ampweave_replay::{
     fixtures::{Generate, Manifest, Split, Suite, generate, verify_manifests},
     receipt::ArmLock,
     report,
     run::{ClientConfig, Route, replay},
 };
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     collections::HashSet,
     fs::File,
@@ -19,7 +19,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Versioned Meshify workload generator and OpenAI SSE replay"
+    about = "Versioned AmpWeave workload generator and OpenAI SSE replay"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -295,7 +295,7 @@ async fn main() -> Result<()> {
         ),
         Command::Boundary { design } => println!(
             "{}",
-            serde_json::to_string_pretty(&meshify_replay::boundary::evaluate(&design)?)?
+            serde_json::to_string_pretty(&ampweave_replay::boundary::evaluate(&design)?)?
         ),
     }
     Ok(())

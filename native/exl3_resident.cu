@@ -66,7 +66,7 @@ __global__ void finish(const float* partial, half* out, int splits, int n) {
 }
 }
 
-extern "C" int meshify_exl3_resident_mlp(cudaStream_t stream, const uint16_t* a,
+extern "C" int ampweave_exl3_resident_mlp(cudaStream_t stream, const uint16_t* a,
     const uint16_t* w, uint16_t* out, float* partial, int m, int k, int n) {
     if (!stream || !a || !w || !out || !partial || k < 128 || n < 128 ||
         k % 128 || n % 128 || k / 128 > 65535)

@@ -1,10 +1,10 @@
-# Meshify Engine: Rust inference server
+# AmpWeave: Rust inference server
 
 ## Product and launch
 
 Build a standalone engine for coding assistants and tool-using agents on one NVIDIA GPU. The promise is **more requests served per GPU within the same latency limits**, especially when long prompts arrive while other requests are generating.
 
-Keep development private until Meshify beats **vLLM and SGLang on the same AWQ weights, and Tabby on the same EXL3 weights**. Require all three wins on an owned 64 GiB CMP card, then reproduce them on the RTX 5090. Qualify the 48 GiB CMP and RTX 5060 Ti separately; make performance claims only for tested configurations. A repeatable 2% gain counts. A 15% gain is a product target, not a release requirement.
+Keep development private until AmpWeave beats **vLLM and SGLang on the same AWQ weights, and Tabby on the same EXL3 weights**. Require all three wins on an owned 64 GiB CMP card, then reproduce them on the RTX 5090. Qualify the 48 GiB CMP and RTX 5060 Ti separately; make performance claims only for tested configurations. A repeatable 2% gain counts. A 15% gain is a product target, not a release requirement.
 
 The first release supports Linux x86-64, one text model per GPU, streaming chat, function calls, prefix reuse, and a 32,768-token request limit on the 14B profile. The 5060 Ti gets a smaller profile. Multi-GPU serving, CPU offload, media, and a broad model catalog come later. Rust owns scheduling, memory, and execution; existing CUDA kernels give us a baseline we can improve.
 

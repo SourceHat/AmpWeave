@@ -3,10 +3,10 @@ use crate::{
     process::{ManagedChild, Stop, exit_code},
     root, snapshot, venv,
 };
+use ampweave_core::{model::SnapshotSeal, sha256, sha256_file};
+use ampweave_replay::receipt::{Allocation, ArmLock, Device, Pack, create_json};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
-use meshify_core::{model::SnapshotSeal, sha256, sha256_file};
-use meshify_replay::receipt::{Allocation, ArmLock, Device, Pack, create_json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{

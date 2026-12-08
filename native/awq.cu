@@ -3,7 +3,7 @@
 #include "marlin_template.h"
 #include "repack.cuh"
 
-extern "C" int meshify_marlin_repack(cudaStream_t stream, const uint32_t* in, uint32_t* out,
+extern "C" int ampweave_marlin_repack(cudaStream_t stream, const uint32_t* in, uint32_t* out,
                                     int k, int n) {
     if (!stream || !in || !out || k <= 0 || n <= 0 || k % 128 || n % 64)
         return cudaErrorInvalidValue;
@@ -35,7 +35,7 @@ static cudaError_t marlin_slice(cudaStream_t stream, const int4* a, const void* 
     return cudaPeekAtLastError();
 }
 
-extern "C" int meshify_marlin_bf16(cudaStream_t stream, const void* a, const void* w,
+extern "C" int ampweave_marlin_bf16(cudaStream_t stream, const void* a, const void* w,
                                    const void* s, const void* z, void* out, void* reduce,
                                    int* locks, int m, int k, int n, int sms, int shared) {
     if (!stream || !a || !w || !s || !z || !out || !reduce || !locks ||

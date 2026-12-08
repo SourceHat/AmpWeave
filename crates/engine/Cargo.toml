@@ -1,5 +1,5 @@
 [package]
-name = "meshify-engine"
+name = "ampweave"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,17 +7,22 @@ publish.workspace = true
 
 [features]
 default = []
-native = ["meshify-cuda/native"]
+native = ["ampweave-cuda/native", "axum/multipart", "dep:base64", "dep:half", "dep:image"]
 
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64 = { version = "0.22", optional = true }
 clap.workspace = true
 futures-util.workspace = true
-meshify-core = { path = "../core" }
-meshify-cuda = { path = "../cuda" }
+half = { version = "2.7", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "webp"] }
+libc.workspace = true
+ampweave-core = { path = "../core" }
+ampweave-cuda = { path = "../cuda" }
 rand.workspace = true
 rand_chacha.workspace = true
+rayon = "1.12"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -26,3 +31,12 @@ tokio.workspace = true
 [dev-dependencies]
 reqwest.workspace = true
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "ltx_playback"
+required-features = ["native"]
+
+[[example]]
+name = "qwen4_long_fast_paths"
+required-features = ["native"]

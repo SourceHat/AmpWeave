@@ -7,7 +7,7 @@ handoff](HANDOFF.md) for the restart point. The raw receipts are in
 `.work/runs/20261125-cmp0`.
 
 The repository's build and benchmark tools are now Rust. The native inputs
-staged by `meshify-tools` matched the previous pinned tree byte for byte,
+staged by `ampweave-tools` matched the previous pinned tree byte for byte,
 including its notices. The rebuilt server passed the Qwen3-4B projection,
 paged attention, and 8K retrieval checks on a 64 GiB CMP. The compact
 checkpoint seal matched the previous seal, and all three comparator

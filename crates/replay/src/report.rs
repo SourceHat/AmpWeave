@@ -3,8 +3,8 @@ use crate::{
     receipt::{ArmLock, create_json},
     run::{Observation, RunReceipt},
 };
+use ampweave_core::sha256_file;
 use anyhow::{Context, Result, ensure};
-use meshify_core::sha256_file;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -404,10 +404,10 @@ mod tests {
     fn locked_run(dir: &Path, rate: usize) -> Result<ArmLock> {
         let (mut receipt, rows) = mixed_fixture()?;
         let lock: ArmLock = serde_json::from_value(json!({
-            "schema": 1, "lane": "awq", "engine": "meshify", "version": "test",
+            "schema": 1, "lane": "awq", "engine": "ampweave", "version": "test",
             "source_revision": "a".repeat(40), "artifact_sha256": "a".repeat(64),
             "dependencies_sha256": "b".repeat(64), "launch_config_sha256": "c".repeat(64),
-            "allocation_evidence_sha256": "d".repeat(64), "launch_argv": ["meshify-engine"],
+            "allocation_evidence_sha256": "d".repeat(64), "launch_argv": ["ampweave"],
             "pack": {
                 "repo": "Qwen/Qwen3-14B-AWQ", "revision": "31c69efc29464b6bb0aee1398b5a7b50a99340c3",
                 "files_sha256": "e".repeat(64),

@@ -1,3 +1,4 @@
+mod ampweave;
 mod comparator;
 mod fixed_replays;
 mod forward_load;
@@ -17,7 +18,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about = "Meshify native build and benchmark tools")]
+#[command(version, about = "AmpWeave native build and benchmark tools")]
 struct Cli {
     #[command(subcommand)]
     command: Tool,
@@ -25,6 +26,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Tool {
+    AmpweavePack(ampweave::Pack),
     PrepareNative(native::Prepare),
     SealSnapshot(snapshot::Seal),
     Comparator {
@@ -41,6 +43,7 @@ enum Tool {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Tool::AmpweavePack(args) => ampweave::pack(&args),
         Tool::PrepareNative(args) => native::prepare(&args),
         Tool::SealSnapshot(args) => snapshot::seal(&args).await,
         Tool::Comparator { command } => command.run().await,

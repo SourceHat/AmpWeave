@@ -1,0 +1,412 @@
+//! Scheduler integration for DeepSeek's resident target and Engram lookback.
+use super::pipeline::{Pipeline, Segment, segment_span};
+use ampweave_core::{
+    ampweave::PAGE,
+    scheduler::{
+        Batch, GenerationRow, InklingPrefixPolicy, RequestId, ScoreRow, SnapshotKey, Work,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Default)]
+struct History {
+    position: usize,
+    tail: Vec<u32>,
+}
+
+impl History {
+    fn commit(&mut self, tokens: &[u32], lookback: usize) {
+        self.position += tokens.len();
+        let suffix = &tokens[tokens.len().saturating_sub(lookback)..];
+        let previous = lookback - suffix.len();
+        self.tail.drain(..self.tail.len().saturating_sub(previous));
+        self.tail.extend_from_slice(suffix);
+    }
+}
+
+struct State {
+    slot: usize,
+    history: History,
+}
+
+impl State {
+    fn segment<'a>(&'a self, item: &'a Work, context: usize) -> Result<Segment<'a>> {
+        let end = item
+            .start_pos
+            .checked_add(item.tokens.len())
+            .context("DeepSeek batch position overflow")?;
+        ensure!(
+            item.start_pos == self.history.position
+                && !item.tokens.is_empty()
+                && end <= context
+                && item.pages.len() == end.div_ceil(PAGE),
+            "DeepSeek batch does not match the request state"
+        );
+        Ok(Segment {
+            slot: self.slot,
+            position: self.history.position,
+            preceding: &self.history.tail,
+            tokens: &item.tokens,
+            pages: &item.pages,
+            score: item.logits,
+        })
+    }
+}
+
+pub struct Serving {
+    pipeline: Pipeline,
+    active: usize,
+    live: BTreeMap<RequestId, State>,
+    saved: BTreeMap<SnapshotKey, State>,
+}
+
+impl Serving {
+    pub const fn state_slots(active: usize) -> usize {
+        active + InklingPrefixPolicy::Exact.rings()
+    }
+
+    pub const fn state_slots_with_draft(active: usize) -> usize {
+        Self::state_slots(active) + active
+    }
+
+    pub fn new(pipeline: Pipeline, active: usize) -> Result<Self> {
+        let slots = if pipeline.draft_depth() > 0 {
+            Self::state_slots_with_draft(active)
+        } else {
+            Self::state_slots(active)
+        };
+        ensure!(
+            (1..=8).contains(&active) && pipeline.state_slots() == slots,
+            "DeepSeek allocation does not match the scheduler's state slots"
+        );
+        Ok(Self {
+            pipeline,
+            active,
+            live: BTreeMap::new(),
+            saved: BTreeMap::new(),
+        })
+    }
+
+    pub fn warmup(&mut self, id: u32) -> Result<()> {
+        let scores = self.pipeline.forward(&[Segment {
+            slot: 0,
+            position: 0,
+            preceding: &[],
+            tokens: &[id],
+            pages: &[0],
+            score: true,
+        }])?;
+        self.pipeline.reset(0)?;
+        ensure!(
+            scores.len() == 1 && !scores[0].is_empty() && scores[0].iter().all(|s| s.is_finite()),
+            "DeepSeek warmup returned invalid logits"
+        );
+        Ok(())
+    }
+
+    pub fn schedule(
+        &mut self,
+        live: &[RequestId],
+        restore: &[(RequestId, SnapshotKey)],
+        retained: &[SnapshotKey],
+    ) -> Result<()> {
+        self.live.retain(|id, _| live.contains(id));
+        for &id in live {
+            if self.live.contains_key(&id) {
+                continue;
+            }
+            let slot = (0..self.active)
+                .find(|&slot| !self.live.values().any(|s| s.slot == slot))
+                .context("no DeepSeek active window slot")?;
+            self.pipeline.reset(slot)?;
+            self.live.insert(
+                id,
+                State {
+                    slot,
+                    history: History::default(),
+                },
+            );
+        }
+        for &(id, key) in restore {
+            let snapshot = self
+                .saved
+                .get(&key)
+                .context("missing DeepSeek prefix snapshot")?;
+            let request = self
+                .live
+                .get_mut(&id)
+                .context("missing DeepSeek restore request")?;
+            ensure!(
+                request.history.position == 0 && snapshot.history.position == key.tokens,
+                "invalid DeepSeek prefix restore"
+            );
+            self.pipeline.restore_prefix(snapshot.slot, request.slot)?;
+            request.history.clone_from(&snapshot.history);
+        }
+        self.saved.retain(|key, _| retained.contains(key));
+        Ok(())
+    }
+
+    pub fn snapshot(&mut self, key: SnapshotKey) -> Result<()> {
+        let state = self
+            .live
+            .get(&key.request)
+            .context("missing DeepSeek snapshot request")?;
+        ensure!(
+            state.history.position == key.tokens
+                && key.tokens > 0
+                && key.tokens.is_multiple_of(PAGE),
+            "unaligned DeepSeek snapshot"
+        );
+        let dest = (self.active..Self::state_slots(self.active))
+            .find(|&slot| !self.saved.values().any(|s| s.slot == slot))
+            .context("no DeepSeek prefix slot")?;
+        self.pipeline.restore_prefix(state.slot, dest)?;
+        self.saved.insert(
+            key,
+            State {
+                slot: dest,
+                history: state.history.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn forward(&mut self, batch: &Batch) -> Result<Vec<(RequestId, Vec<f32>)>> {
+        self.forward_scored(batch, false)?
+            .into_iter()
+            .map(|(id, score)| match score {
+                ScoreRow::Logits(row) => Ok((id, row)),
+                _ => anyhow::bail!("DeepSeek returned an unexpected generation row"),
+            })
+            .collect()
+    }
+
+    pub fn draft_depth(&self) -> usize {
+        self.pipeline.draft_depth()
+    }
+
+    fn forward_scored(
+        &mut self,
+        batch: &Batch,
+        greedy: bool,
+    ) -> Result<Vec<(RequestId, ScoreRow)>> {
+        // Compressed FP8 cache pages stay shared. Only the rolling windows and
+        // the last tokens needed by Engram are copied at a prefix boundary.
+        let context = self.pipeline.context();
+        let jobs = batch
+            .items
+            .iter()
+            .map(|item| {
+                self.live
+                    .get(&item.id)
+                    .context("missing DeepSeek request state")?
+                    .segment(item, context)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut rows = self.pipeline.forward_committed(&jobs, greedy)?.into_iter();
+        let lookback = self.pipeline.lookback();
+        let mut scored = Vec::new();
+        for item in &batch.items {
+            let score = item
+                .logits
+                .then(|| rows.next().context("missing DeepSeek logits row"))
+                .transpose()?;
+            if let Some(score) = score {
+                let invalid = matches!(score, ScoreRow::Invalid);
+                scored.push((item.id, score));
+                if invalid {
+                    continue;
+                }
+            }
+            self.live
+                .get_mut(&item.id)
+                .context("missing DeepSeek request at commit")?
+                .history
+                .commit(&item.tokens, lookback);
+            if let Some(key) = item.snapshot_key() {
+                self.snapshot(key)?;
+            }
+        }
+        ensure!(rows.next().is_none(), "excess DeepSeek logits rows");
+        Ok(scored)
+    }
+
+    fn generate_single(
+        &mut self,
+        batch: &Batch,
+        greedy: bool,
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        Ok(self
+            .forward_scored(batch, greedy)?
+            .into_iter()
+            .map(|(id, row)| (id, GenerationRow::Single(row)))
+            .collect())
+    }
+
+    pub fn generate(
+        &mut self,
+        batch: &Batch,
+        greedy: bool,
+        limits: &[usize],
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        let depth = self.draft_depth();
+        ensure!(
+            limits.is_empty()
+                || (greedy
+                    && depth > 0
+                    && limits.len() == batch.items.len()
+                    && limits.iter().all(|&n| n <= depth)),
+            "invalid DeepSeek draft limits"
+        );
+        if limits.iter().all(|&n| n == 0) {
+            return self.generate_single(batch, greedy);
+        }
+        let context = self.pipeline.context();
+        let base = batch
+            .items
+            .iter()
+            .map(|item| {
+                ensure!(
+                    !item.prefill && !item.save_state && item.logits && item.tokens.len() == 1,
+                    "DeepSeek speculation requires a decode batch"
+                );
+                self.live
+                    .get(&item.id)
+                    .context("missing DeepSeek decode state")?
+                    .segment(item, context)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let limits = base
+            .iter()
+            .zip(limits)
+            .map(|(s, &n)| {
+                ensure!(
+                    (s.position + 1 + n).div_ceil(PAGE) == s.pages.len()
+                        && s.position + 1 + n <= context,
+                    "DeepSeek speculative verification leaves the private cache page"
+                );
+                Ok(if s.position + depth <= context { n } else { 0 })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (slots, anchors): (Vec<_>, Vec<_>) = base
+            .iter()
+            .zip(&limits)
+            .filter_map(|(s, &n)| (n > 0).then_some(((s.slot, s.position), s.tokens[0])))
+            .unzip();
+        if slots.is_empty() {
+            return self.generate_single(batch, greedy);
+        }
+        let mut proposals = self.pipeline.propose(&slots, &anchors)?.into_iter();
+        let backup_base = Self::state_slots(self.active);
+        let mut input = Vec::with_capacity(base.len());
+        for (s, &n) in base.iter().zip(&limits) {
+            let mut ids = s.tokens.to_vec();
+            if n > 0 {
+                let draft = proposals.next().context("missing DeepSeek proposal")?;
+                ensure!(draft.len() <= depth, "invalid DeepSeek proposal length");
+                ids.extend(draft.into_iter().take(n));
+                if ids.len() > 1 {
+                    self.pipeline.fork_slot(s.slot, backup_base + s.slot)?;
+                }
+            }
+            input.push(ids);
+        }
+        ensure!(proposals.next().is_none(), "excess DeepSeek proposals");
+        let verification = base
+            .iter()
+            .zip(&input)
+            .map(|(s, tokens)| Segment { tokens, ..*s })
+            .collect::<Vec<_>>();
+        let (winners, features) = self.pipeline.verify(&verification)?;
+        let mut committed = Vec::new();
+        let mut selected = Vec::new();
+        let mut replay = Vec::new();
+        let mut offset = 0usize;
+        let mut output = Vec::with_capacity(base.len());
+        let mut lengths = Vec::with_capacity(base.len());
+        for (item, s) in batch.items.iter().zip(&verification) {
+            let end = offset + s.tokens.len();
+            let predictions = winners
+                .get(offset..end)
+                .context("missing DeepSeek verifier rows")?;
+            let (row, used) = GenerationRow::verify_greedy(&s.tokens[1..], predictions)?;
+            output.push((item.id, row));
+            lengths.push(used);
+            if used == s.tokens.len() {
+                committed.push(segment_span(s));
+                selected.extend((offset..end).map(|r| r as i32));
+            } else if used != 0 {
+                self.pipeline.fork_slot(backup_base + s.slot, s.slot)?;
+                replay.push(Segment {
+                    tokens: &s.tokens[..used],
+                    score: false,
+                    ..*s
+                });
+            }
+            offset = end;
+        }
+        ensure!(offset == winners.len(), "excess DeepSeek verifier rows");
+        if !committed.is_empty() {
+            let pick = (selected.len() != offset).then_some(selected.as_slice());
+            self.pipeline.commit_features(&committed, &features, pick)?;
+        }
+        if !replay.is_empty() {
+            // Rejected keys remain outside the visible cursor on each
+            // request's privately owned tail page.
+            self.pipeline.forward_committed(&replay, true)?;
+        }
+        let lookback = self.pipeline.lookback();
+        for ((item, ids), used) in batch.items.iter().zip(&input).zip(lengths) {
+            if used == 0 {
+                continue;
+            }
+            self.live
+                .get_mut(&item.id)
+                .context("missing DeepSeek commit request")?
+                .history
+                .commit(&ids[..used], lookback);
+        }
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independently_restored_branches_use_full_ngram_history() -> Result<()> {
+        let slots = [10, 11, 12];
+        let mut initial = History::default();
+        initial.commit(&[10], 3);
+        initial.commit(&[11, 12], 3);
+        let mut a = State {
+            slot: 0,
+            history: initial.clone(),
+        };
+        let b = State {
+            slot: 1,
+            history: initial,
+        };
+        let work = |id, token| Work {
+            id,
+            start_pos: 3,
+            tokens: vec![token],
+            pages: vec![0].into(),
+            logits: true,
+            prefill: false,
+            save_state: false,
+        };
+        let (left, right) = (work(0, 13), work(1, 14));
+        let segment = a.segment(&left, 32)?;
+        assert_eq!(segment.preceding, slots);
+        a.history.commit(&left.tokens, 3);
+        assert_eq!(a.history.tail, [11, 12, 13]);
+        let segment = b.segment(&right, 32)?;
+        assert_eq!(segment.preceding, slots);
+        assert!(a.segment(&left, 32).is_err());
+        Ok(())
+    }
+}

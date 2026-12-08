@@ -17,7 +17,10 @@ type Snapshot = BTreeMap<Key, [Option<u64>; 2]>;
 fn read_metrics(text: &str) -> Result<Snapshot> {
     let mut values = Snapshot::new();
     for line in text.lines() {
-        let Some(line) = line.strip_prefix("meshify_forward_") else {
+        let Some(line) = line
+            .strip_prefix("ampweave_forward_")
+            .or_else(|| line.strip_prefix("meshify_forward_"))
+        else {
             continue;
         };
         let (slot, rest) = if let Some(rest) = line.strip_prefix("batches_total{") {
@@ -162,8 +165,8 @@ mod tests {
     #[test]
     fn rejects_decreasing_forward_counters() {
         let before = read_metrics(concat!(
-            "meshify_forward_batches_total{prefill=\"true\",decode_width=\"2\"} 12\n",
-            "meshify_forward_us_total{prefill=\"true\",decode_width=\"2\"} 880000\n"
+            "ampweave_forward_batches_total{prefill=\"true\",decode_width=\"2\"} 12\n",
+            "ampweave_forward_us_total{prefill=\"true\",decode_width=\"2\"} 880000\n"
         ))
         .unwrap();
         let after = read_metrics(concat!(
