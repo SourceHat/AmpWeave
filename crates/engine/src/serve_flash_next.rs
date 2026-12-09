@@ -101,6 +101,9 @@ pub(super) struct Args {
     /// Nucleus probability for thinking requests that omit top_p.
     #[arg(long)]
     default_thinking_top_p: Option<f64>,
+    /// Top-k cutoff for thinking requests that omit top_k.
+    #[arg(long)]
+    default_thinking_top_k: Option<u32>,
     /// Trial: use the original packed weights directly in fixed-order projections.
     #[arg(long)]
     packed_fixed_projections: bool,
@@ -124,7 +127,8 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let thinking_sampling = ampweave::http::ThinkingSamplingDefaults::new(
         args.default_thinking_temperature,
         args.default_thinking_top_p,
-    )?;
+    )?
+    .with_top_k(args.default_thinking_top_k);
     let token = std::env::var(&args.api_token_env)
         .ok()
         .filter(|s| !s.is_empty());

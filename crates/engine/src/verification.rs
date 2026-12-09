@@ -15,6 +15,7 @@ thread_local! {
 pub(crate) struct CompactState {
     pub temperature: f64,
     pub top_p: f64,
+    pub top_k: Option<usize>,
     pub rng: ChaCha8Rng,
 }
 
@@ -31,8 +32,13 @@ pub(crate) fn verify_compact(
             let state = states.get(lane.index)?.as_ref()?;
             let mut rng = state.rng.clone();
             let verified = lane.verify(|row| {
-                let token =
-                    sampler.sample_compact(row, state.temperature, state.top_p, &mut rng)?;
+                let token = sampler.sample_compact_with_top_k(
+                    row,
+                    state.temperature,
+                    state.top_p,
+                    state.top_k,
+                    &mut rng,
+                )?;
                 Some(DraftPick {
                     token,
                     terminal: eos.contains(&token),
@@ -50,6 +56,7 @@ pub(crate) struct Task<'a> {
     pub lane: DraftLane<'a>,
     pub temperature: f64,
     pub top_p: f64,
+    pub top_k: Option<usize>,
     pub rng: ChaCha8Rng,
 }
 
@@ -57,7 +64,13 @@ impl Task<'_> {
     fn verify(&mut self, sampler: &mut Sampler, eos: &[u32]) -> DraftVerification {
         self.lane.verify(|scores| {
             let token = sampler
-                .sample(scores, self.temperature, self.top_p, &mut self.rng)
+                .sample_with_top_k(
+                    scores,
+                    self.temperature,
+                    self.top_p,
+                    self.top_k,
+                    &mut self.rng,
+                )
                 .ok()?;
             Some(DraftPick {
                 token,

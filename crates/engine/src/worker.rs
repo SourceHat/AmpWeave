@@ -953,10 +953,11 @@ struct Running<'a> {
 impl<'a> Running<'a> {
     fn sample(&mut self, sampler: &mut Sampler, scores: &[f32]) -> Option<u32> {
         sampler
-            .sample(
+            .sample_with_top_k(
                 scores,
                 self.options.temperature,
                 self.options.top_p,
+                self.options.top_k,
                 &mut self.rng,
             )
             .ok()
@@ -1459,6 +1460,7 @@ pub fn run(
                     Some(verification::CompactState {
                         temperature: state.options.temperature,
                         top_p: state.options.top_p,
+                        top_k: state.options.top_k,
                         rng: state.rng.clone(),
                     })
                 })
@@ -1496,6 +1498,7 @@ pub fn run(
                                 lane,
                                 temperature: state.options.temperature,
                                 top_p: state.options.top_p,
+                                top_k: state.options.top_k,
                                 rng: state.rng.clone(),
                             })
                         })
@@ -1852,6 +1855,7 @@ mod tests {
                     choices: std::num::NonZeroU32::MIN,
                     temperature,
                     top_p: 1.,
+                    top_k: None,
                     seed: Some(1),
                     speculative_decoding,
                     stops: vec![],

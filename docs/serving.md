@@ -61,11 +61,14 @@ formats are listed by `ampweave <command> --help`.
 For additional commands, run `ampweave --help`.
 
 For thinking requests on `serve-qwen4` or `serve-flash-next`, set
-`--default-thinking-temperature` and `--default-thinking-top-p` to choose
-model-specific sampling defaults. Both `/v1/chat/completions` and
+`--default-thinking-temperature`, `--default-thinking-top-p`, or
+`--default-thinking-top-k` to choose model-specific sampling defaults.
+Both `/v1/chat/completions` and
 `/v1/responses` use these values when the corresponding request field is
-omitted. Explicit request settings, including temperature zero, take
-precedence. Non-thinking requests keep their usual defaults.
+omitted. Explicit settings take precedence; temperature zero remains
+greedy, and `top_k=0` or `top_k=-1` disables the cutoff. When both are
+set, nucleus sampling uses the mass of the top-k candidates. Non-thinking
+requests keep their usual defaults.
 
 ## Memory and concurrency
 

@@ -45,6 +45,7 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct ThinkingSamplingDefaults {
     temperature: Option<f64>,
     top_p: Option<f64>,
+    top_k: Option<u32>,
 }
 
 impl ThinkingSamplingDefaults {
@@ -57,7 +58,16 @@ impl ThinkingSamplingDefaults {
             top_p.is_none_or(|value| value > 0. && value <= 1.),
             "default thinking top_p must be greater than zero and at most one"
         );
-        Ok(Self { temperature, top_p })
+        Ok(Self {
+            temperature,
+            top_p,
+            top_k: None,
+        })
+    }
+
+    pub fn with_top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
     }
 
     fn fill_missing(self, object: &mut serde_json::Map<String, Value>) {
@@ -67,6 +77,11 @@ impl ThinkingSamplingDefaults {
             {
                 object.insert(name.to_owned(), json!(value));
             }
+        }
+        if let Some(value) = self.top_k
+            && object.get("top_k").is_none_or(Value::is_null)
+        {
+            object.insert("top_k".into(), json!(value));
         }
     }
 }
@@ -1522,33 +1537,39 @@ fn qwen_hybrid_preserves_reasoning_history_and_resolves_effort() -> anyhow::Resu
 #[cfg(test)]
 #[test]
 fn thinking_sampling_fills_missing_options_for_chat_and_responses() -> anyhow::Result<()> {
-    let defaults = ThinkingSamplingDefaults::new(Some(0.6), Some(0.95))?;
+    let defaults = ThinkingSamplingDefaults::new(Some(0.6), Some(0.95))?.with_top_k(Some(20));
     let check = |body| {
         checked_reasoning_chat(body, ToolDialect::Qwen4, defaults, |id| id == "qwen")
-            .map(|(_, options)| (options.temperature, options.top_p))
+            .map(|(_, options)| (options.temperature, options.top_p, options.top_k))
     };
     let chat = json!({
         "model":"qwen",
         "messages":[{"role":"user","content":"Continue."}],
         "reasoning_effort":"high",
     });
-    assert_eq!(check(chat.clone())?, (0.6, 0.95));
+    assert_eq!(check(chat.clone())?, (0.6, 0.95, Some(20)));
     let mut override_chat = chat.clone();
     override_chat["temperature"] = json!(0.0);
-    assert_eq!(check(override_chat)?, (0.0, 0.95));
+    override_chat["top_k"] = json!(-1);
+    assert_eq!(check(override_chat)?, (0.0, 0.95, None));
     let mut nonthinking = chat;
     nonthinking["enable_thinking"] = json!(false);
-    assert_eq!(check(nonthinking)?, (0.0, 1.0));
+    assert_eq!(check(nonthinking)?, (0.0, 1.0, None));
     let (responses_chat, _) = responses::normalize(json!({
         "model":"qwen", "input":"Continue.", "store":false,
-        "reasoning":{"effort":"xhigh"}, "temperature":null, "top_p":0.8,
+        "reasoning":{"effort":"xhigh"}, "temperature":null, "top_p":0.8, "top_k":40,
     }))?;
-    assert_eq!(check(responses_chat)?, (0.6, 0.8));
+    assert_eq!(check(responses_chat)?, (0.6, 0.8, Some(40)));
+    let (responses_default, _) = responses::normalize(json!({
+        "model":"qwen", "input":"Continue.", "store":false,
+        "reasoning":{"effort":"xhigh"},
+    }))?;
+    assert_eq!(check(responses_default)?, (0.6, 0.95, Some(20)));
     let (responses_off, _) = responses::normalize(json!({
         "model":"qwen", "input":"Continue.", "store":false,
         "reasoning":{"effort":"none"},
     }))?;
-    assert_eq!(check(responses_off)?, (0.0, 1.0));
+    assert_eq!(check(responses_off)?, (0.0, 1.0, None));
     assert!(ThinkingSamplingDefaults::new(Some(f64::NAN), None).is_err());
     assert!(ThinkingSamplingDefaults::new(None, Some(0.0)).is_err());
     Ok(())

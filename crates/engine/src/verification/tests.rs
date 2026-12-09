@@ -35,6 +35,7 @@ fn compact_retry_keeps_the_other_lane_and_its_random_draws() {
         Some(CompactState {
             temperature: 1.0,
             top_p: 0.5,
+            top_k: None,
             rng: ChaCha8Rng::seed_from_u64(47),
         })
     });
@@ -108,6 +109,7 @@ impl Fixture {
             },
             temperature: 0.8,
             top_p: 0.95,
+            top_k: None,
             rng: ChaCha8Rng::seed_from_u64(self.seed),
         }
     }

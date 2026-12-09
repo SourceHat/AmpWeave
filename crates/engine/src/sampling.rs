@@ -242,12 +242,24 @@ pub(crate) struct Sampler {
 }
 
 impl Sampler {
-    /// Certify the same sample from a compact score row or leave the RNG untouched.
+    #[cfg(test)]
     pub(crate) fn sample_compact(
         &mut self,
         row: CompactScoreRow<'_>,
         temperature: f64,
         top_p: f64,
+        rng: &mut ChaCha8Rng,
+    ) -> Option<u32> {
+        self.sample_compact_with_top_k(row, temperature, top_p, None, rng)
+    }
+
+    /// Certify the same sample from a compact score row or leave the RNG untouched.
+    pub(crate) fn sample_compact_with_top_k(
+        &mut self,
+        row: CompactScoreRow<'_>,
+        temperature: f64,
+        top_p: f64,
+        top_k: Option<usize>,
         rng: &mut ChaCha8Rng,
     ) -> Option<u32> {
         let n = row.entries.len() / 2;
@@ -277,6 +289,14 @@ impl Sampler {
                 .push((sparse_rank(value, id), weight(value, row.best, temperature)));
         }
         self.sort_sparse_weights();
+        if let Some(k) = top_k.filter(|&k| k > 0 && k < row.vocabulary) {
+            // Omitted scores cannot beat those retained by the compact cutoff.
+            if n < k {
+                return None;
+            }
+            self.sparse.truncate(k);
+            return Some(self.sample_truncated(top_p, rng));
+        }
         if top_p == 1.0 {
             let mut tentative = rng.clone();
             let token = self.certified_full_draw(row.vocabulary, tentative.random::<f64>())?;
@@ -784,6 +804,57 @@ impl Sampler {
         self.sample_after_scan(values, best_logit(values)?, temperature, top_p, rng)
     }
 
+    pub(crate) fn sample_with_top_k(
+        &mut self,
+        values: &[f32],
+        temperature: f64,
+        top_p: f64,
+        top_k: Option<usize>,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<u32> {
+        let Some(k) = top_k.filter(|&k| temperature > 0. && k > 0 && k < values.len()) else {
+            return self.sample(values, temperature, top_p, rng);
+        };
+        let (_, best) = best_logit(values)?;
+        let count = u32::try_from(values.len())?;
+        self.order.clear();
+        self.order
+            .extend((0..count).zip(values).map(|(id, &value)| RankedToken {
+                key: rank_key(value),
+                id,
+            }));
+        let rank = |v: &RankedToken| (v.key, v.id);
+        let (chosen, _, _) = self
+            .order
+            .select_nth_unstable_by(k, |a, b| rank(a).cmp(&rank(b)));
+        chosen.sort_unstable_by_key(rank);
+        self.sparse.clear();
+        self.sparse.extend(chosen.iter().map(|token| {
+            let id = token.id as usize;
+            let value = values[id];
+            (sparse_rank(value, id), weight(value, best, temperature))
+        }));
+        Ok(self.sample_truncated(top_p, rng))
+    }
+
+    fn sample_truncated(&self, top_p: f64, rng: &mut ChaCha8Rng) -> u32 {
+        let cutoff = self.sparse.iter().map(|&(_, w)| w).sum::<f64>() * top_p;
+        let mut mass = 0.;
+        let mut span = 0;
+        for &(_, w) in &self.sparse {
+            mass += w;
+            span += 1;
+            if mass >= cutoff {
+                break;
+            }
+        }
+        Self::select(
+            self.sparse[..span].iter().map(|&(key, w)| (key as u32, w)),
+            mass,
+            rng,
+        )
+    }
+
     fn sample_after_scan(
         &mut self,
         values: &[f32],
@@ -859,6 +930,62 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
     use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn top_k_normalizes_nucleus_over_selected_scores_and_matches_compact() -> Result<()> {
+        let values = [0.0_f32, 1., 0.5, -25., 0.5];
+        let entries = [
+            4,
+            values[4].to_bits(),
+            0,
+            values[0].to_bits(),
+            2,
+            values[2].to_bits(),
+            1,
+            values[1].to_bits(),
+        ];
+        let row = CompactScoreRow {
+            vocabulary: values.len(),
+            best: 1.,
+            cutoff: compact_cutoff(1.),
+            entries: &entries,
+        };
+        let mut sampler = Sampler::default();
+        for seed in 0..32 {
+            let mut full = ChaCha8Rng::seed_from_u64(seed);
+            let mut fast = full.clone();
+            // Among the best two scores the first alone exceeds 60% mass.
+            assert_eq!(
+                sampler.sample_with_top_k(&values, 1., 0.6, Some(2), &mut full)?,
+                1
+            );
+            assert_eq!(
+                sampler.sample_compact_with_top_k(row, 1., 0.6, Some(2), &mut fast),
+                Some(1)
+            );
+            assert_eq!(fast.get_word_pos(), full.get_word_pos());
+            let tied = sampler.sample_with_top_k(&values, 1., 1., Some(2), &mut full)?;
+            assert!(tied == 1 || tied == 2);
+            assert_eq!(
+                sampler.sample_compact_with_top_k(row, 1., 1., Some(2), &mut fast),
+                Some(tied)
+            );
+            assert_eq!(fast.get_word_pos(), full.get_word_pos());
+        }
+        let entries = [1, 1_f32.to_bits(), 2, 0.5_f32.to_bits()];
+        let too_few = CompactScoreRow {
+            entries: &entries,
+            ..row
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        assert!(
+            sampler
+                .sample_compact_with_top_k(too_few, 1., 0.95, Some(3), &mut rng)
+                .is_none()
+        );
+        assert_eq!(rng.get_word_pos(), 0);
+        Ok(())
+    }
 
     #[test]
     fn compact_draw_matches_full_scores_and_leaves_ambiguous_rng_untouched() -> Result<()> {

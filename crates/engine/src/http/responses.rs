@@ -217,6 +217,7 @@ pub(super) fn normalize(body: Value) -> Result<(Value, Format)> {
                 | "max_output_tokens"
                 | "temperature"
                 | "top_p"
+                | "top_k"
                 | "seed"
                 | "stop"
                 | "parallel_tool_calls"
@@ -801,6 +802,16 @@ mod tests {
             messages[2]["tool_calls"][1]["id"],
             messages[4]["tool_call_id"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn top_k_reaches_sampling_options_in_responses() -> Result<()> {
+        for (top_k, expected) in [(20, Some(20)), (0, None), (-1, None)] {
+            let (chat, _) = normalize(json!({"model":"fixture","input":"text","top_k":top_k}))?;
+            let request: crate::protocol::ChatRequest = serde_json::from_value(chat)?;
+            assert_eq!(request.checked()?.1.top_k, expected);
+        }
         Ok(())
     }
 
