@@ -43,10 +43,11 @@ __global__ void pack(const Bf *key, const Bf *value, InklingQ8 out, int count) {
 
 constexpr float H32Norm = 0.17677669529663688f;
 
-// Flash Next uses a normalized Hadamard rotation before Q8 quantization.
-// One warp writes each group directly to its physical page.
+// One warp rotates and writes each packed group directly to its physical page.
+template<int Bits>
 __global__ void pack_rotated_paged(const half *key, const half *value, InklingQ8 out,
     const int *pages, int base, int width, int count) {
+    static_assert(Bits == 6 || Bits == 8);
     const int lane = threadIdx.x % 32;
     const int group = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (group >= count) return;
@@ -63,18 +64,35 @@ __global__ void pack_rotated_paged(const half *key, const half *value, InklingQ8
         float scale = fabsf(x) + 1e-10f;
         for (int bit = 16; bit; bit >>= 1)
             scale = fmaxf(scale, __shfl_xor_sync(0xffffffff, scale, bit));
-        const int word = __float2int_rd(fmaf(x * (1.f / scale), 128.f, 128.f));
-        static_cast<uint8_t *>(v ? out.value : out.key)[dst] = uint8_t(max(0, min(255, word)));
+        constexpr int Mid = 1 << (Bits - 1);
+        const int word = max(0, min(2 * Mid - 1,
+            __float2int_rd(fmaf(x * (1.f / scale), float(Mid), float(Mid)))));
+        auto *plane = v ? out.value : out.key;
+        if constexpr (Bits == 8) {
+            static_cast<uint8_t *>(plane)[dst] = uint8_t(word);
+        } else {
+            auto *group_words = static_cast<uint32_t *>(plane) + (dst / ScaleGroup) * 6;
+            uint32_t upper = uint32_t(word >> 2) << ((lane & 7) * 4);
+            uint32_t lower = uint32_t(word & 3) << ((lane & 15) * 2);
+            #pragma unroll
+            for (int bit = 1; bit < 16; bit <<= 1) {
+                if (bit < 8) upper |= __shfl_xor_sync(0xffffffffu, upper, bit);
+                lower |= __shfl_xor_sync(0xffffffffu, lower, bit);
+            }
+            if (!(lane & 7)) group_words[lane / 8] = upper;
+            if (!(lane & 15)) group_words[4 + lane / 16] = lower;
+        }
         if (lane == 0)
             static_cast<half *>(v ? out.value_scale : out.key_scale)[dst / ScaleGroup] =
                 __float2half_rn(scale);
     }
 }
 
+template<int Mid = 128>
 __device__ __forceinline__ void rotate4_local(uint32_t q, float scale, float *x) {
     #pragma unroll
     for (int i = 0; i < 4; ++i)
-        x[i] = (float(uint8_t(q >> (8 * i))) - 127.5f) * (scale * H32Norm / 128.f);
+        x[i] = (float(uint8_t(q >> (8 * i))) - (Mid - .5f)) * (scale * H32Norm / Mid);
     const float a = x[0] + x[1], b = x[0] - x[1];
     const float c = x[2] + x[3], d = x[2] - x[3];
     x[0] = a + c;
@@ -83,9 +101,22 @@ __device__ __forceinline__ void rotate4_local(uint32_t q, float scale, float *x)
     x[3] = b - d;
 }
 
+__device__ __forceinline__ uint32_t load_q6_codes4(const void *data, size_t idx) {
+    const auto *packed = static_cast<const uint32_t *>(data) + (idx / ScaleGroup) * 6;
+    const unsigned d = unsigned(idx % ScaleGroup);
+    const uint32_t hi = __ldg(packed + d / 8) >> ((d & 7) * 4);
+    const uint32_t lo = __ldg(packed + 4 + d / 16) >> ((d & 15) * 2);
+    uint32_t codes = 0;
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+        codes |= ((((hi >> (4 * j)) & 15u) << 2) | ((lo >> (2 * j)) & 3u)) << (8 * j);
+    return codes;
+}
+
+template<int Mid = 128>
 __device__ void unpack_rotated4(uint32_t q, float scale, half *dst) {
     float x[4];
-    rotate4_local(q, scale, x);
+    rotate4_local<Mid>(q, scale, x);
     // Eight adjacent threads own a 32-value group. Each warp stays within
     // one key, so a short final tile never partially masks these shuffles.
     #pragma unroll
@@ -306,7 +337,8 @@ __device__ int selected_token(PooledSelection s, int row, int visible, int index
 template<int TileQueries, bool RequestedRegisters = false, bool RequestedPadding = false,
          int HeadDim = D, int ValueDim = HeadDim, typename T = Bf, bool HeadSinks = false,
          bool Selected = false, bool Rotated = false, bool Partitioned = false, bool DecodeRows = false,
-         bool NarrowSelection = false, Window Cached = Window::None, bool WarpCopy = false, bool Grouped = false>
+         bool NarrowSelection = false, Window Cached = Window::None, bool WarpCopy = false,
+         bool Grouped = false, bool PackedQ6 = false>
 __global__ void attend(const T *query, const T *relative, const T *sink,
     InklingQ8 old, InklingQ8 pending, const int *pages, T *output, float *partials,
     float *maxima, float *denom, InklingAttention a, PooledSelection selection = {},
@@ -323,6 +355,7 @@ __global__ void attend_bundled(const T *query, const T *relative, const T *sink,
     InklingQ8 old, InklingQ8 pending, const int *pages, T *output, float *partials,
     float *maxima, float *denom, InklingAttention a, PooledSelection selection = {},
     int partition_keys = 0, DecodeSplits decode = {}, HalfWindow window = {}, int group_log2 = 0) {
+    constexpr bool PackedQ6 = false;
 #include "inkling_attention_scan.cuh"
 }
 #undef AMPWEAVE_QSA_BUNDLED
@@ -853,7 +886,7 @@ extern "C" int ampweave_append_paged_q8(void *raw, const void *k, const void *v,
     auto stream = static_cast<cudaStream_t>(raw);
     int groups = rows * kv_heads * (head_dim / ScaleGroup);
     if (rotated) {
-        pack_rotated_paged<<<(groups + 3) / 4, 128, 0, stream>>>(
+        pack_rotated_paged<8><<<(groups + 3) / 4, 128, 0, stream>>>(
             static_cast<const half *>(k), static_cast<const half *>(v), *old,
             pages, base, kv_heads * head_dim, groups);
         return cudaGetLastError();
@@ -869,6 +902,44 @@ extern "C" int ampweave_append_paged_q8(void *raw, const void *k, const void *v,
         commit<256><<<dim3((kv_heads + 1) / 2, rows), 128, 0, stream>>>(
             *old, *pending, pages, rows, kv_heads, base, 0, nullptr);
     }
+    return cudaGetLastError();
+}
+
+extern "C" int ampweave_sensenova_paged_q6(void *raw, const void *q, const void *k, const void *v,
+    const InklingQ8 *cache, const int32_t *pages, void *output, float *partial,
+    float *maxima, float *denom, const InklingAttention *shape) {
+    if (!raw || !q || !k || !v || !cache || !pages || !output || !shape)
+        return cudaErrorInvalidValue;
+    const auto a = *shape;
+    if (a.rows < 1 || a.rows > 4096 || a.q_heads != 16 || a.kv_heads != 4 ||
+        a.base < 0 || a.base > 2097152 - a.rows || a.window || a.relative_extent || a.position ||
+        a.splits < 1 || a.splits > 256 || (a.splits > 1 && (!partial || !maxima || !denom)))
+        return cudaErrorInvalidValue;
+    const auto stream = static_cast<cudaStream_t>(raw);
+    const int groups = a.rows * a.kv_heads * (256 / ScaleGroup);
+    pack_rotated_paged<6><<<(groups + 3) / 4, 128, 0, stream>>>(
+        static_cast<const half *>(k), static_cast<const half *>(v), *cache,
+        pages, a.base, a.kv_heads * 256, groups);
+    auto error = cudaGetLastError();
+    if (error != cudaSuccess) return error;
+    const auto *query = static_cast<const half *>(q);
+    auto *out = static_cast<half *>(output);
+    const int queries = a.rows * (a.q_heads / a.kv_heads);
+    if (a.rows >= 8) {
+        attend<16, true, false, 256, 256, half, false, false, false, false, false,
+               false, Window::None, false, false, true>
+            <<<dim3((queries + 15) / 16, a.kv_heads, a.splits), 128, 0, stream>>>(
+                query, nullptr, nullptr, *cache, {}, pages, out, partial, maxima, denom, a);
+    } else {
+        attend<DecodeQueries, false, false, 256, 256, half, false, false, false, false, false,
+               false, Window::None, false, false, true>
+            <<<dim3((queries + 7) / 8, a.kv_heads, a.splits), 128, 0, stream>>>(
+                query, nullptr, nullptr, *cache, {}, pages, out, partial, maxima, denom, a);
+    }
+    error = cudaGetLastError();
+    if (error != cudaSuccess || a.splits == 1) return error;
+    combine<256, half><<<a.rows * a.q_heads, 256, 0, stream>>>(
+        partial, maxima, denom, out, a.splits, a.rows * a.q_heads);
     return cudaGetLastError();
 }
 

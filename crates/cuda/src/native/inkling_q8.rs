@@ -237,6 +237,19 @@ unsafe extern "C" {
         head_dim: i32,
         rotated: i32,
     ) -> i32;
+    fn ampweave_sensenova_paged_q6(
+        stream: Ptr,
+        query: Const,
+        key: Const,
+        value: Const,
+        cache: *const Rows,
+        pages: Const,
+        output: Ptr,
+        partial: Ptr,
+        maxima: Ptr,
+        denom: Ptr,
+        shape: *const Shape,
+    ) -> i32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,6 +372,48 @@ impl Q8 {
             )?;
         }
         Ok(())
+    }
+}
+
+pub(super) struct Q6 {
+    capacity: usize,
+    key: CudaSlice<u32>,
+    value: CudaSlice<u32>,
+    key_scale: CudaSlice<u16>,
+    value_scale: CudaSlice<u16>,
+}
+
+impl Q6 {
+    pub(super) const QUERY_HEADS: usize = 16;
+    pub(super) const KV_HEADS: usize = 4;
+    pub(super) const HEAD_DIM: usize = 256;
+    const KV_GROUPS: usize = Self::KV_HEADS * Self::HEAD_DIM / GROUP;
+    const WORDS: usize = 6;
+    pub(super) const BYTES_PER_TOKEN: usize =
+        2 * Self::KV_GROUPS * (Self::WORDS * size_of::<u32>() + size_of::<u16>());
+
+    pub(super) fn new(gpu: &Gpu, capacity: usize) -> Result<Self> {
+        ensure!(
+            (PAGE..=2_097_152).contains(&capacity) && capacity.is_multiple_of(PAGE),
+            "invalid SenseNova Q6 cache capacity"
+        );
+        let groups = capacity * Self::KV_GROUPS;
+        Ok(Self {
+            capacity,
+            key: gpu.zeros(groups * Self::WORDS)?,
+            value: gpu.zeros(groups * Self::WORDS)?,
+            key_scale: gpu.zeros(groups)?,
+            value_scale: gpu.zeros(groups)?,
+        })
+    }
+
+    fn raw(&mut self, gpu: &Gpu) -> Rows {
+        Rows {
+            key: gpu.write(&mut self.key),
+            value: gpu.write(&mut self.value),
+            key_scale: gpu.write(&mut self.key_scale),
+            value_scale: gpu.write(&mut self.value_scale),
+        }
     }
 }
 
@@ -497,6 +552,73 @@ impl<'a> QsaReduction<'a> {
 }
 
 impl AttentionScratch {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_paged_q6(
+        &mut self,
+        gpu: &Gpu,
+        cache: &mut Q6,
+        query: &CudaSlice<u16>,
+        key: &CudaSlice<u16>,
+        value: &CudaSlice<u16>,
+        output: &mut CudaSlice<u16>,
+        token_rows: Range<usize>,
+        base: usize,
+        pages: &PageTable,
+    ) -> Result<()> {
+        let rows = token_rows.len();
+        let end = base.checked_add(rows).context("Q6 position overflow")?;
+        let q_width = Q6::QUERY_HEADS * Q6::HEAD_DIM;
+        let kv_width = Q6::KV_HEADS * Q6::HEAD_DIM;
+        ensure!(
+            (1..=self.pending.capacity).contains(&rows)
+                && token_rows.end <= query.len().min(output.len()) / q_width
+                && token_rows.end <= key.len().min(value.len()) / kv_width
+                && cache.capacity == pages.capacity
+                && end <= cache.capacity
+                && end.div_ceil(PAGE) <= pages.len(),
+            "invalid SenseNova Q6 attention spans"
+        );
+        let available = (self.maxima.len().min(self.denom.len()))
+            .min(self.partial.len() / Q6::HEAD_DIM)
+            / (rows * Q6::QUERY_HEADS);
+        let splits = if rows <= 4 {
+            decode_splits(gpu, Q6::KV_HEADS, end).min(available.max(1))
+        } else {
+            1
+        };
+        let shape = Shape {
+            rows: rows.try_into()?,
+            q_heads: Q6::QUERY_HEADS as i32,
+            kv_heads: Q6::KV_HEADS as i32,
+            base: base.try_into()?,
+            window: 0,
+            relative_extent: 0,
+            splits: splits.try_into()?,
+            position: std::ptr::null(),
+        };
+        let q_offset = token_rows.start * q_width * size_of::<u16>();
+        let kv_offset = token_rows.start * kv_width * size_of::<u16>();
+        let packed = cache.raw(gpu);
+        status(
+            unsafe {
+                ampweave_sensenova_paged_q6(
+                    gpu.raw(),
+                    gpu.read(query).wrapping_byte_add(q_offset),
+                    gpu.read(key).wrapping_byte_add(kv_offset),
+                    gpu.read(value).wrapping_byte_add(kv_offset),
+                    &packed,
+                    gpu.read_view(&pages.device_view()),
+                    gpu.write(output).wrapping_byte_add(q_offset),
+                    gpu.write(&mut self.partial),
+                    gpu.write(&mut self.maxima),
+                    gpu.write(&mut self.denom),
+                    &shape,
+                )
+            },
+            "SenseNova paged Q6 attention",
+        )
+    }
+
     pub(super) fn set_ordered(&mut self, ordered: bool) {
         self.ordered = ordered;
     }
@@ -1251,6 +1373,102 @@ mod tests {
         Ok(())
     }
     use half::{bf16, f16};
+
+    #[test]
+    #[ignore = "requires one Meshify-admitted CUDA device"]
+    fn sensenova_q6_paged_attention_preserves_causal_restore() -> Result<()> {
+        let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
+        ensure!(uuid.starts_with("GPU-") && !uuid.contains(','));
+        let gpu = Gpu::open_ampweave(&uuid)?;
+        let (qh, kvh, d) = (Q6::QUERY_HEADS, Q6::KV_HEADS, Q6::HEAD_DIM);
+        let cold = PAGE + 2;
+        let rows = cold + 2;
+        let capacity = PAGE * 3;
+        let pages = PageTable::new(&gpu, &[2, 0, 1], capacity)?;
+        let mut cache = Q6::new(&gpu, capacity)?;
+        let mut scratch = AttentionScratch::with_head_dim(&gpu, qh, kvh, d, cold)?;
+        let key_value = |row: usize, h: usize| ((row * 3 + h) % 11) as f64 / 4. - 1.25;
+        let value = |row: usize, h: usize| ((row * 7 + h * 2) % 17) as f64 / 4. - 2.;
+        let query_value = |row: usize, h: usize| ((row + h * 3) % 8 + 1) as f64 / 2.;
+        let f16_bits = |x| f16::from_f64(x).to_bits();
+        let mut q = vec![0_u16; rows * qh * d];
+        let mut k = vec![0_u16; rows * kvh * d];
+        let mut v = vec![0_u16; rows * kvh * d];
+        for r in 0..rows {
+            for h in 0..qh {
+                q[(r * qh + h) * d] = f16_bits(query_value(r, h));
+            }
+            for h in 0..kvh {
+                let at = (r * kvh + h) * d;
+                k[at] = f16_bits(key_value(r, h));
+                v[at] = f16_bits(value(r, h));
+                v[at + 32] = f16_bits(value(r, h) / 2.);
+            }
+        }
+        let (q, k, v) = (gpu.upload(&q)?, gpu.upload(&k)?, gpu.upload(&v)?);
+        let mut result = gpu.zeros::<u16>(rows * qh * d)?;
+        scratch.forward_paged_q6(
+            &gpu,
+            &mut cache,
+            &q,
+            &k,
+            &v,
+            &mut result,
+            0..cold,
+            0,
+            &pages,
+        )?;
+        for r in cold..rows {
+            scratch.forward_paged_q6(
+                &gpu,
+                &mut cache,
+                &q,
+                &k,
+                &v,
+                &mut result,
+                r..r + 1,
+                r,
+                &pages,
+            )?;
+        }
+        let actual = gpu.download_prefix(&result, rows * qh * d)?;
+        // A pulse produces 32 equal rotated coefficients. Undoing the rotation
+        // gives one value at the same index, with midpoint and FP16 scale rounding.
+        let norm = 1. / 32_f64.sqrt();
+        let decoded = |x: f64| {
+            let scale = f16::from_f64(x.abs() * norm).to_f64();
+            f16::from_f64(31.5 * x.signum() * scale * norm).to_f64()
+        };
+        let mut worst = 0_f64;
+        for r in 0..rows {
+            for h in 0..qh {
+                let kh = h / (qh / kvh);
+                let (mut mass, mut first, mut second) = (0., 0., 0.);
+                for t in 0..=r {
+                    let weight = (query_value(r, h) * decoded(key_value(t, kh)) / 16.).exp();
+                    mass += weight;
+                    first += weight * decoded(value(t, kh));
+                    second += weight * decoded(value(t, kh) / 2.);
+                }
+                for j in 0..d {
+                    let target = match j {
+                        0 => first / mass,
+                        32 => second / mass,
+                        _ => 0.,
+                    };
+                    let actual = f16::from_bits(actual[(r * qh + h) * d + j]).to_f64();
+                    ensure!(actual.is_finite(), "non-finite Q6 attention");
+                    worst = worst.max((actual - target).abs());
+                }
+            }
+        }
+        ensure!(
+            worst < 0.004,
+            "Q6 causal parity failed: max absolute error {worst}"
+        );
+        println!("Q6 max absolute error {worst}, {} values", rows * qh * d);
+        Ok(())
+    }
 
     fn fixture(len: usize, salt: u32, encoding: Encoding) -> Vec<u16> {
         (0..len)

@@ -436,6 +436,13 @@ enum Command {
         /// Use segmented FlashInfer prefill for long Qwen hybrid attention, keeping the Q8 cache.
         #[arg(long, requires = "experimental_hybrid_text")]
         hybrid_q8_prefill: bool,
+        /// Use packed Q6 KV for a supported SenseNova Loop checkpoint.
+        #[arg(
+            long,
+            requires = "experimental_hybrid_text",
+            conflicts_with = "hybrid_q8_prefill"
+        )]
+        hybrid_q6_cache: bool,
         /// Load the sealed native image tower for a SenseNova Loop checkpoint.
         #[arg(long, requires = "experimental_hybrid_text")]
         hybrid_vision: bool,
@@ -1247,6 +1254,7 @@ async fn main() -> Result<()> {
             hybrid_mul1_batched,
             hybrid_packed_head,
             hybrid_q8_prefill,
+            hybrid_q6_cache,
             hybrid_vision,
             mtp_depth,
             mtp_rewind,
@@ -1317,6 +1325,7 @@ async fn main() -> Result<()> {
                     hybrid_mul1_batched,
                     hybrid_packed_head,
                     hybrid_q8_prefill,
+                    hybrid_q6_cache,
                     hybrid_vision,
                     mtp_depth as usize,
                     mtp_rewind,
@@ -1617,6 +1626,7 @@ async fn serve_hybrid_text(
     mul1_batched: bool,
     packed_head: bool,
     flash_prefill: bool,
+    q6_cache: bool,
     with_vision: bool,
     draft_depth: usize,
     mtp_rewind: bool,
@@ -1630,7 +1640,7 @@ async fn serve_hybrid_text(
     use ampweave_core::{chat::ChatTokenizer, qwen_hybrid::TextPack, scheduler::Scheduler, sha256};
     use ampweave_cuda::native::{
         Gpu,
-        qwen_hybrid::{Runner, Settings},
+        qwen_hybrid::{CacheMode, Runner, Settings},
     };
     use std::sync::Arc;
     let checked = if stream_weights {
@@ -1676,7 +1686,7 @@ async fn serve_hybrid_text(
         move |chat, rx, metrics| {
             let gpu = Gpu::open_ampweave(&device)?;
             metrics.report_startup(StartupStage::Weights, None);
-            let mut model = Runner::load(
+            let mut model = Runner::load_with_cache(
                 gpu,
                 checked,
                 Settings {
@@ -1692,6 +1702,11 @@ async fn serve_hybrid_text(
                     packed_head,
                     flash_prefill,
                     vision,
+                },
+                if q6_cache {
+                    CacheMode::Q6
+                } else {
+                    CacheMode::Q8
                 },
             )?;
             model.enable_mixed_draft(mixed_draft)?;

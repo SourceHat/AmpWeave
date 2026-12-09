@@ -15,6 +15,7 @@
     constexpr int D = HeadDim;
     constexpr int V = ValueDim;
     static_assert(V <= D);
+    static_assert(!PackedQ6 || (!Selected && !Rotated && D == 256 && V == 256 && std::is_same_v<T, half>));
     if (a.position) a.base = *a.position;
     const int t = threadIdx.x, lane = t % 32, warp = t / 32;
     const int heads = a.q_heads / a.kv_heads;
@@ -254,13 +255,16 @@
                         continue;
                     }
                 }
-                bool fresh = !Selected && pos >= a.base;
+                bool fresh = !Selected && !PackedQ6 && pos >= a.base;
                 InklingQ8 cache = fresh ? pending : old;
                 int row = fresh ? pos - a.base : physical(pos, a.window, pages);
                 size_t idx = (size_t(row) * a.kv_heads + group) * D + d;
-                uint32_t kk = __ldg(reinterpret_cast<const uint32_t *>(static_cast<const int8_t *>(cache.key) + idx));
+                uint32_t kk = PackedQ6 ? load_q6_codes4(cache.key, idx)
+                    : __ldg(reinterpret_cast<const uint32_t *>(static_cast<const int8_t *>(cache.key) + idx));
                 float sk = __half2float(static_cast<const __half *>(cache.key_scale)[idx / ScaleGroup]);
-                if constexpr (Rotated) {
+                if constexpr (PackedQ6) {
+                    unpack_rotated4<32>(kk, sk, k + ki);
+                } else if constexpr (Rotated) {
                     static_assert(Selected && D == 256 && V == 256 && std::is_same_v<T, half>);
                     unpack_rotated4(kk, sk, k + ki);
                 } else {
@@ -270,9 +274,12 @@
                 }
                 if (d < V) {
                     size_t val = (size_t(row) * a.kv_heads + group) * V + d;
-                    uint32_t vv = __ldg(reinterpret_cast<const uint32_t *>(static_cast<const int8_t *>(cache.value) + val));
+                    uint32_t vv = PackedQ6 ? load_q6_codes4(cache.value, val)
+                        : __ldg(reinterpret_cast<const uint32_t *>(static_cast<const int8_t *>(cache.value) + val));
                     float sv = __half2float(static_cast<const __half *>(cache.value_scale)[val / ScaleGroup]);
-                    if constexpr (Rotated) {
+                    if constexpr (PackedQ6) {
+                        unpack_rotated4<32>(vv, sv, v + vi);
+                    } else if constexpr (Rotated) {
                         unpack_rotated4(vv, sv, v + vi);
                     } else {
                         #pragma unroll

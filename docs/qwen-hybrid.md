@@ -12,6 +12,13 @@ to verify the payload too. Serving requires that lock, the
 settings. The engine accepts a selected UUID in `--device` or a single UUID
 in `CUDA_VISIBLE_DEVICES`. Use `--vram-limit-mib` to bound allocation.
 
+SenseNova Loop checkpoints with 16 query heads, four KV heads, and a head
+width of 256 can select packed KV storage with `--hybrid-q6-cache`. Use
+this with `--experimental-hybrid-text` and leave `--hybrid-q8-prefill`
+unset. Q8 remains the default. The CUDA test verifies causal attention
+across shuffled pages and after prefix restore; full model fit depends on
+the checkpoint, cache pool, and available VRAM.
+
 For Qwen text, `--stream-weights` hashes the original shards while uploading
 weights in file order. The model becomes ready only after every sealed
 digest passes and warmup succeeds. The size check includes the packed and

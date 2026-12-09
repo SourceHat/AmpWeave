@@ -13,7 +13,7 @@ mod fixed_projection_test;
 use super::{
     Gpu,
     exl3::PackedLinear,
-    inkling_q8::{AttentionScratch, PageTable, Q8, ResidentPageTable},
+    inkling_q8::{AttentionScratch, PageTable, Q6, Q8, ResidentPageTable},
     qwen_attention,
     qwen_gdn::{self, Inputs},
 };
@@ -193,6 +193,7 @@ enum Attention {
 
 enum VisitState {
     Full(Q8),
+    FullQ6(Q6),
     Contiguous(qwen_attention::ContiguousKv),
     Recurrent {
         state: qwen_gdn::State,
@@ -282,6 +283,36 @@ impl Layer {
                     )?;
                 }
                 b.gate(gpu, cfg, rows)?;
+                l.o.apply(gpu, &b.gated, &mut s.hidden, &mut s.linear, rows)?;
+            }
+            (Attention::Full(l), VisitState::FullQ6(cache)) => {
+                let b = &mut s.attention;
+                l.q.apply(gpu, &s.normalized, &mut b.q, &mut s.linear, rows)?;
+                l.k.apply(gpu, &s.normalized, &mut b.k, &mut s.linear, rows)?;
+                l.v.apply(gpu, &s.normalized, &mut b.v, &mut s.linear, rows)?;
+                b.prepare_format(
+                    gpu,
+                    cfg,
+                    &l.q_norm,
+                    &l.k_norm,
+                    positions,
+                    mrope_positions,
+                    true,
+                )?;
+                for job in plan {
+                    s.paged.forward_paged_q6(
+                        gpu,
+                        cache,
+                        &b.q_ready,
+                        &b.k_ready,
+                        &b.v_ready,
+                        &mut b.attended,
+                        job.rows.clone(),
+                        job.pos,
+                        &job.pages,
+                    )?;
+                }
+                b.gate_format(gpu, cfg, rows, true)?;
                 l.o.apply(gpu, &b.gated, &mut s.hidden, &mut s.linear, rows)?;
             }
             (Attention::Recurrent(l), VisitState::Recurrent { state, rewind }) => {
@@ -519,6 +550,12 @@ pub struct Runner {
     images: BTreeMap<RequestId, Vec<vision::StoredImage>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheMode {
+    Q8,
+    Q6,
+}
+
 pub struct Settings {
     pub context: usize,
     pub pool: usize,
@@ -536,6 +573,15 @@ pub struct Settings {
 
 impl Runner {
     pub fn load(gpu: Gpu, pack: TextPack, settings: Settings) -> Result<Self> {
+        Self::load_with_cache(gpu, pack, settings, CacheMode::Q8)
+    }
+
+    pub fn load_with_cache(
+        gpu: Gpu,
+        pack: TextPack,
+        settings: Settings,
+        cache_mode: CacheMode,
+    ) -> Result<Self> {
         let Settings {
             context,
             pool,
@@ -563,6 +609,13 @@ impl Runner {
         ensure!(
             !sense || (draft_depth == 0 && !packed_head),
             "SenseNova text uses its BF16 head and target-only decode"
+        );
+        ensure!(
+            cache_mode == CacheMode::Q8
+                || (sense
+                    && !flash_prefill
+                    && (q_heads, kv_heads, d) == (Q6::QUERY_HEADS, Q6::KV_HEADS, Q6::HEAD_DIM)),
+            "Q6 KV requires SenseNova with 16 query heads, four KV heads, width 256 and no Q8 prefill flag"
         );
         ensure!(vision.is_none() || sense, "unsupported hybrid vision model");
         ensure!(draft_depth <= 3, "Qwen MTP depth must be at most three");
@@ -634,7 +687,11 @@ impl Runner {
             2 * PackedLinear::logit_workspace(spec, score_rows)
         });
         let projection_elements = dense_elements.max(packed_head_elements);
-        let global = (pack.execution.q8_bytes_per_token(cfg) as u64) * pool as u64;
+        let kv_bytes_per_token = match cache_mode {
+            CacheMode::Q8 => pack.execution.q8_bytes_per_token(cfg),
+            CacheMode::Q6 => pack.execution.attention_visits() * Q6::BYTES_PER_TOKEN,
+        };
+        let global = kv_bytes_per_token as u64 * pool as u64;
         let states = (pack.execution.recurrent_bytes_per_slot(cfg) as u64) * state_slots as u64;
         let half_workspace = projection_elements
             + rows * 3 * h
@@ -767,6 +824,9 @@ impl Runner {
             .iter()
             .map(|&physical| {
                 let state = match cfg.layer_types[physical] {
+                    LayerKind::FullAttention if cache_mode == CacheMode::Q6 => {
+                        VisitState::FullQ6(Q6::new(&gpu, pool)?)
+                    }
                     LayerKind::FullAttention => {
                         VisitState::Full(Q8::with_head_dim(&gpu, kv_heads, d, pool)?)
                     }
