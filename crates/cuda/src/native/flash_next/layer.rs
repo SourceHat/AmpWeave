@@ -123,6 +123,7 @@ pub enum Boundary<'a> {
 
 struct Recurrent {
     qkv: Matrix,
+    resident_qkv: Option<Half>,
     z: Matrix,
     output: Matrix,
     a: Half,
@@ -332,6 +333,7 @@ impl Layer {
                 archive.require(&conv, Dtype::Bf16, &[qkv, 1, text.linear_conv_kernel_dim])?;
                 Attention::Recurrent(Box::new(Recurrent {
                     qkv: matrix("in_proj_qkv", h, qkv)?,
+                    resident_qkv: None,
                     z: matrix("in_proj_z", h, v)?,
                     output: matrix("out_proj", v, h)?,
                     a: ab("a")?,
@@ -371,6 +373,20 @@ impl Layer {
             )?,
             layout,
         })
+    }
+
+    pub(super) fn cache_recurrent_qkv(&mut self, gpu: &Gpu) -> Result<u64> {
+        let Attention::Recurrent(l) = &mut self.attention else {
+            return Ok(0);
+        };
+        ensure!(
+            l.resident_qkv.is_none(),
+            "recurrent QKV is already resident"
+        );
+        let weights = l.qkv.reconstruct_fp16_basis(gpu)?;
+        let bytes = (weights.len() * std::mem::size_of::<u16>()) as u64;
+        l.resident_qkv = Some(weights);
+        Ok(bytes)
     }
 
     pub(super) fn select_draft_int8(&mut self, on: bool) -> Result<()> {
@@ -783,7 +799,18 @@ impl Layer {
                                     "Qwen4 paired recurrent input projections",
                                 )?;
                             } else {
-                                l.qkv.half(gpu, p, &work.input, qkv, rows)?;
+                                if let Some(weights) = l.resident_qkv.as_ref() {
+                                    gpu.gemm(
+                                        &work.input,
+                                        weights,
+                                        qkv,
+                                        (rows, t.hidden_size, t.conv_width()),
+                                        true,
+                                        false,
+                                    )?;
+                                } else {
+                                    l.qkv.half(gpu, p, &work.input, qkv, rows)?;
+                                }
                                 l.z.half(gpu, p, &work.input, z, rows)?;
                             }
                             if paired_gates {

@@ -988,6 +988,64 @@ impl Pipeline {
         Ok(())
     }
 
+    pub fn enable_resident_recurrent_qkv(&mut self) -> Result<()> {
+        let text = &self.layout.text;
+        ensure!(
+            !self.layout.is_qwen4_moe()
+                && self.ranks.len() == 2
+                && (text.hidden_size, text.conv_width()) == (2560, 10240)
+                && self.ranks.iter().all(|rank| rank.gpu.stable_fp16_matmul
+                    && rank.gpu.compute_capability().is_ok_and(|cc| cc == (8, 0))),
+            "resident recurrent QKV requires the two-rank Flash Next SM80 layout"
+        );
+        let counts = self
+            .ranks
+            .iter()
+            .map(|rank| {
+                rank.layers
+                    .iter()
+                    .filter(|(idx, _, _)| text.layer_types[*idx] == LayerKind::LinearAttention)
+                    .count()
+            })
+            .collect::<Vec<_>>();
+        ensure!(
+            counts.iter().all(|&c| c != 0) && counts.iter().sum::<usize>() == 36,
+            "unsupported recurrent QKV layer placement"
+        );
+
+        let per_layer = (text.hidden_size * text.conv_width() * std::mem::size_of::<u16>()) as u64;
+        for (i, ((rank, count), &initial_free)) in self
+            .ranks
+            .iter_mut()
+            .zip(counts)
+            .zip(&self.input_memory)
+            .enumerate()
+        {
+            rank.gpu.ctx.bind_to_thread()?;
+            let planned = count as u64 * per_layer;
+            let minimum_free = initial_free.saturating_sub(self.limits.budget(initial_free));
+            let before = rank.gpu.memory()?.0 as u64;
+            ensure!(
+                before.saturating_sub(minimum_free) >= planned,
+                "resident recurrent QKV would exceed the VRAM budget on rank {i}"
+            );
+            let mut actual = 0;
+            for (_, layer, _) in &mut rank.layers {
+                actual += layer.cache_recurrent_qkv(&rank.gpu)?;
+            }
+            rank.gpu.synchronize()?;
+            let after = rank.gpu.memory()?.0 as u64;
+            ensure!(
+                actual == planned && after >= minimum_free,
+                "resident recurrent QKV exceeded planned bytes or rank reserve on rank {i}"
+            );
+            eprintln!(
+                "AmpWeave resident recurrent QKV: rank {i}, {count} layers, {actual} bytes; {after} bytes free"
+            );
+        }
+        Ok(())
+    }
+
     fn forward_inner(
         &mut self,
         segments: &[Segment<'_>],

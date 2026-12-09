@@ -107,6 +107,9 @@ pub(super) struct Args {
     /// Trial: use the original packed weights directly in fixed-order projections.
     #[arg(long)]
     packed_fixed_projections: bool,
+    /// Retain reconstructed FP16 recurrent QKV weights on the two Flash Next SM80 ranks.
+    #[arg(long, conflicts_with_all = ["gpu_memory_utilization", "packed_fixed_projections", "partitioned_projections"])]
+    resident_recurrent_qkv: bool,
     #[arg(long)]
     vision: bool,
     #[arg(long, value_enum, default_value = "prefer-peer")]
@@ -188,6 +191,11 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         || thin_projections
         || args.fused_residual_mix
         || args.packed_fixed_projections;
+    ensure!(
+        !args.resident_recurrent_qkv
+            || (!model.is_qwen4_moe() && stable_matmul && devices.len() == 2),
+        "--resident-recurrent-qkv requires Flash Next with two GPUs and fixed-order matmul"
+    );
     // Do not change projection precision or override an explicitly selected alternative.
     let auto_exact = model.is_qwen4_moe()
         && stable_matmul
@@ -215,6 +223,14 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     ))?);
     let fingerprint = if args.recurrent_fast_path {
         sha256(&serde_json::to_vec(&(&fingerprint, "recurrent-fast-path"))?)
+    } else {
+        fingerprint
+    };
+    let fingerprint = if args.resident_recurrent_qkv {
+        sha256(&serde_json::to_vec(&(
+            &fingerprint,
+            "resident-recurrent-qkv",
+        ))?)
     } else {
         fingerprint
     };
@@ -337,6 +353,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             let mut scheduler = scheduler(pool, active, context, model_limit)?;
             scheduler.configure_recurrent_prefixes(retained)?;
             pipeline.set_stable_matmul(stable_matmul);
+            if args.resident_recurrent_qkv {
+                pipeline.enable_resident_recurrent_qkv()?;
+            }
             let auto_kernels = auto_exact && pipeline.supports_qwen4_auto_kernels();
             let idle_chunk = if tune_prefill && auto_kernels {
                 pipeline.recommended_idle_chunk()

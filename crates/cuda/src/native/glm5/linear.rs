@@ -322,6 +322,15 @@ impl Matrix {
         }
     }
 
+    pub(in crate::native) fn reconstruct_fp16_basis(&self, gpu: &Gpu) -> Result<CudaSlice<u16>> {
+        let Storage::Packed(weight) = &self.data else {
+            anyhow::bail!("FP16 basis reconstruction requires packed weights");
+        };
+        let mut dense = gpu.zeros(self.input * self.output)?;
+        weight.reconstruct(gpu, &mut dense, 0..self.output)?;
+        Ok(dense)
+    }
+
     pub fn half(
         &self,
         gpu: &Gpu,

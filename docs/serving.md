@@ -60,6 +60,11 @@ formats are listed by `ampweave <command> --help`.
 
 For additional commands, run `ampweave --help`.
 
+Flash Next's two GPU SM80 layout can use `--resident-recurrent-qkv` with a
+fixed KV pool and fixed-order matmul. It keeps about 1.76 GiB of reconstructed
+FP16 weights across both GPUs to avoid repeating the reconstruction. The
+server checks each GPU's configured memory budget before allocating the cache.
+
 For thinking requests on `serve-qwen4` or `serve-flash-next`, set
 `--default-thinking-temperature`, `--default-thinking-top-p`, or
 `--default-thinking-top-k` to choose model-specific sampling defaults.
