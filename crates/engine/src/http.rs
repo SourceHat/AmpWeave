@@ -328,6 +328,10 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
         ("computed_prompt_tokens_total", &m.computed),
         ("generated_tokens_total", &m.generated),
         ("encoded_images_total", &m.encoded_images),
+        (
+            "draft_proposal_budget_tokens_total",
+            &m.draft_proposal_budget,
+        ),
         ("draft_proposed_tokens_total", &m.draft_proposed),
         (
             "prompt_lookup_proposed_tokens_total",
@@ -347,6 +351,7 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
     ] {
         out.scalar(name, number.load(Relaxed));
     }
+    out.scalar("draft_depth_tokens", m.draft_depth() as u64);
     let (page_size, pages_by_state) = m.kv_pages();
     out.family(
         "length_stops_total",

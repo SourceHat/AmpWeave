@@ -706,6 +706,7 @@ pub struct Metrics {
     pub computed: AtomicU64,
     pub generated: AtomicU64,
     pub encoded_images: AtomicU64,
+    pub draft_proposal_budget: AtomicU64,
     pub draft_proposed: AtomicU64,
     pub prompt_lookup_proposed: AtomicU64,
     pub generated_lookup_proposed: AtomicU64,
@@ -1574,6 +1575,12 @@ pub fn run(
         );
         let us = elapsed.as_micros() as u64;
         metrics.record_forward(&batch, us);
+        let proposal_budget = limits.iter().sum::<usize>();
+        if proposal_budget != 0 {
+            metrics
+                .draft_proposal_budget
+                .fetch_add(proposal_budget as u64, Relaxed);
+        }
         let lookup = backend.take_prompt_lookup_proposals();
         if lookup != 0 {
             metrics.prompt_lookup_proposed.fetch_add(lookup, Relaxed);
@@ -1969,6 +1976,9 @@ mod tests {
         sample_done?;
         assert!(seen.load(Relaxed));
         assert!(observed.draft_accepted.load(Relaxed) >= 2);
+        assert!(
+            observed.draft_proposal_budget.load(Relaxed) >= observed.draft_proposed.load(Relaxed)
+        );
         commands.send(Command::Shutdown).await?;
         owner.join().expect("worker panicked")?;
         Ok(())
@@ -2033,14 +2043,17 @@ mod tests {
             observed,
             owner,
         } = fixture(Sampled, false)?;
-        let mut accepted = 0;
+        let (mut budget, mut accepted) = (0, 0);
         for (id, enabled) in [(1, true), (2, false)] {
             let (read, ack) =
                 enqueue_temperature(&commands, pending(id, 1, 8), 16, vec![], 0.8, enabled).await?;
             ensure!(timeout(Duration::from_secs(3), ack).await??.is_ok());
             expect_text(read, 8).await?;
             let proposed_acceptances = observed.draft_accepted.load(Relaxed);
+            let proposal_budget = observed.draft_proposal_budget.load(Relaxed);
             assert_eq!(proposed_acceptances > accepted, enabled);
+            assert_eq!(proposal_budget > budget, enabled);
+            budget = proposal_budget;
             accepted = proposed_acceptances;
         }
         commands.send(Command::Shutdown).await?;
