@@ -21,6 +21,16 @@ use std::{collections::BTreeSet, path::Path};
 type Plane = CudaSlice<u16>;
 
 unsafe extern "C" {
+    fn ampweave_deepseek_draft_norm(
+        stream: Ptr,
+        x: Ptr,
+        gamma: Const,
+        scales: Const,
+        rows: i32,
+        width: i32,
+        eps: f32,
+    ) -> i32;
+
     fn ampweave_deepseek_rms_bf16(
         stream: Ptr,
         x: Ptr,
@@ -51,6 +61,34 @@ pub(super) fn norm(g: &Gpu, x: &mut Plane, gamma: &Plane, rows: usize, eps: f32)
     )
 }
 
+pub(super) fn context_norm(
+    g: &Gpu,
+    x: &mut Plane,
+    gamma: &Plane,
+    scales: &CudaSlice<f32>,
+    rows: usize,
+    eps: f32,
+) -> Result<()> {
+    ensure!(
+        rows <= scales.len() && rows.checked_mul(gamma.len()) == Some(x.len()),
+        "invalid DSpark normalization span"
+    );
+    status(
+        unsafe {
+            ampweave_deepseek_draft_norm(
+                g.raw(),
+                g.write(x),
+                g.read(gamma),
+                g.read(scales),
+                rows.try_into()?,
+                gamma.len().try_into()?,
+                eps,
+            )
+        },
+        "DSpark projected context RMSNorm",
+    )
+}
+
 pub struct Draft {
     layout: DraftLayout,
     layers: Vec<Layer>,
@@ -67,6 +105,7 @@ pub struct Workspace {
     requests: usize,
     layer: LayerWorkspace,
     combine: PackedWorkspace,
+    context_scales: CudaSlice<f32>,
     keys: Vec<LatentPages>,
     window: WindowShape,
     next: Vec<usize>,
@@ -193,6 +232,7 @@ impl Draft {
                 d.context_width(),
                 d.hidden,
             )?,
+            context_scales: unsafe { g.overwritten(context)? },
             keys: (0..d.layers)
                 .map(|_| LatentPages::new(g, pages, &self.rotary, false))
                 .collect::<Result<Vec<_>>>()?,
@@ -401,9 +441,17 @@ impl Draft {
                 && features.len() == rows * d.context_width(),
             "invalid DSpark feature span"
         );
-        w.combine.input(g, features, rows, d.context_width())?;
+        w.combine
+            .draft_input(g, features, &mut w.context_scales, rows, d.context_width())?;
         let mut x = w.combine.bf16(g, &self.combine, rows, d.hidden)?;
-        norm(g, &mut x, &self.combine_norm, rows, self.epsilon)?;
+        context_norm(
+            g,
+            &mut x,
+            &self.combine_norm,
+            &w.context_scales,
+            rows,
+            self.epsilon,
+        )?;
         observe(&x)?;
         for (layer, page) in self.layers.iter().zip(&mut w.keys) {
             let k = layer

@@ -1,5 +1,7 @@
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <float.h>
 #include <stdint.h>
 
 namespace {
@@ -12,8 +14,32 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
+// DSpark concatenates unnormalized target residuals. Preserve the largest
+// representable power-of-two scale per row before the packed FP16 projection.
+__global__ void draft_input(const Bf* x, half* dst, float* scales, int width) {
+    const size_t offset = size_t(blockIdx.x) * width;
+    unsigned peak = 0;
+    for (int i = threadIdx.x; i < width; i += Threads) {
+        const unsigned bits = __bfloat16_as_ushort(x[offset + i]) & 0x7fff;
+        if (bits < 0x7f80) peak = max(peak, bits);
+    }
+    __shared__ unsigned parts[Threads / 32];
+    const int lane = threadIdx.x & 31;
+    for (int d = 16; d; d >>= 1) peak = max(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    if (!lane) parts[threadIdx.x / 32] = peak;
+    __syncthreads();
+    peak = lane < Threads / 32 ? parts[lane] : 0;
+    for (int d = 16; d; d >>= 1) peak = max(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    // BF16 mantissas fit in FP16. Exponent 15 covers values up to 65280.
+    const int shift = max(0, int(peak >> 7) - 127 - 15);
+    const float scale = __int_as_float((127 - shift) << 23);
+    if (!threadIdx.x) scales[blockIdx.x] = scale;
+    for (int i = threadIdx.x; i < width; i += Threads)
+        dst[offset + i] = __float2half_rn(__bfloat162float(x[offset + i]) * scale);
+}
+
 __global__ void norm_pair(Bf* q, Bf* kv, const Bf* q_gamma, const Bf* kv_gamma,
-        int rank, float eps) {
+        int rank, float eps, const float* scales = nullptr) {
     const bool key = blockIdx.y != 0;
     const int width = key ? Head : rank;
     Bf* row = (key ? kv : q) + size_t(blockIdx.x) * width;
@@ -30,6 +56,12 @@ __global__ void norm_pair(Bf* q, Bf* kv, const Bf* q_gamma, const Bf* kv_gamma,
     if (!lane) parts[warp] = sum;
     __syncthreads();
     const float total = warp_sum(lane < Threads / 32 ? parts[lane] : 0.f);
+    if (scales) {
+        // RMSNorm(s*x, eps*s^2) = RMSNorm(x, eps). Keep zero rows defined
+        // even when an extreme BF16 exponent makes the adjusted eps underflow.
+        const float s = scales[blockIdx.x];
+        eps = fmaxf(FLT_MIN, eps * s * s);
+    }
     const float inv = rsqrtf(total / width + eps);
     for (int i = threadIdx.x; i < width; i += Threads) {
         const float value = __bfloat162float(row[i]);
@@ -70,6 +102,21 @@ __global__ void aux_mean(const Bf* src, const uint32_t* select, Bf* dst,
     for (int s = 0; s < streams; ++s) sum += __bfloat162float(x[s * width]);
     dst[row * stride + col] = __float2bfloat16_rn(sum / streams);
 }
+}
+
+extern "C" int ampweave_deepseek_draft_input(cudaStream_t stream, const Bf* x, half* dst,
+        float* scales, int rows, int width) {
+    if (!stream || !x || !dst || !scales || rows < 1 || width < 1) return cudaErrorInvalidValue;
+    draft_input<<<rows, Threads, 0, stream>>>(x, dst, scales, width);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_deepseek_draft_norm(cudaStream_t stream, Bf* x, const Bf* gamma,
+        const float* scales, int rows, int width, float eps) {
+    if (!stream || !x || !gamma || !scales || rows < 1 || width < 1 || !(eps > 0.f))
+        return cudaErrorInvalidValue;
+    norm_pair<<<rows, Threads, 0, stream>>>(x, nullptr, gamma, nullptr, width, eps, scales);
+    return cudaPeekAtLastError();
 }
 
 extern "C" int ampweave_deepseek_attention_norm(cudaStream_t stream, Bf* q, Bf* kv,

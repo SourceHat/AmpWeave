@@ -16,7 +16,19 @@ use std::ops::Range;
 const LATENT: usize = 512;
 const HEAD: usize = Fp8IndexPages::HEAD;
 
+#[cfg(test)]
+mod draft_range_test;
+
 unsafe extern "C" {
+    fn ampweave_deepseek_draft_input(
+        stream: Ptr,
+        src: Const,
+        dst: Ptr,
+        scales: Ptr,
+        rows: i32,
+        width: i32,
+    ) -> i32;
+
     fn ampweave_deepseek_index_cast(
         stream: Ptr,
         src: Const,
@@ -140,6 +152,36 @@ impl PackedWorkspace {
         width: usize,
     ) -> Result<()> {
         self.input_rows(gpu, x, 0..rows, width)
+    }
+
+    pub(super) fn draft_input(
+        &mut self,
+        gpu: &Gpu,
+        x: &CudaSlice<u16>,
+        scales: &mut CudaSlice<f32>,
+        rows: usize,
+        width: usize,
+    ) -> Result<()> {
+        ensure!(
+            (1..=self.rows.min(scales.len())).contains(&rows)
+                && width > 0
+                && rows.checked_mul(width) == Some(x.len())
+                && x.len() <= self.input.len(),
+            "invalid DSpark projection input"
+        );
+        status(
+            unsafe {
+                ampweave_deepseek_draft_input(
+                    gpu.raw(),
+                    gpu.read(x),
+                    gpu.write(&mut self.input),
+                    gpu.write(scales),
+                    rows.try_into()?,
+                    width.try_into()?,
+                )
+            },
+            "DSpark scaled projection input",
+        )
     }
 
     pub(super) fn input_rows(
