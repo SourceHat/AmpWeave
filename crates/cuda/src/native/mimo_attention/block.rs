@@ -237,7 +237,9 @@ impl Block {
                 "MiMo partial RoPE",
             )?;
         }
-        let pending = w.attention.begin(
+        // Reuse the dense projection buffer until the output projection.
+        // Both operations are ordered on the same CUDA stream.
+        let pending = w.attention.begin_with_workspace(
             gpu,
             cache,
             Inputs {
@@ -249,6 +251,7 @@ impl Block {
             },
             seq,
             &mut w.attended,
+            Some(&mut w.dense),
         )?;
         if rows <= 4
             && let Some(partials) = &mut w.packed
