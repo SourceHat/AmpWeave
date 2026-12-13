@@ -110,6 +110,9 @@ pub(super) struct Args {
     /// Retain reconstructed FP16 recurrent QKV weights on the two Flash Next SM80 ranks.
     #[arg(long, conflicts_with_all = ["gpu_memory_utilization", "packed_fixed_projections", "partitioned_projections"])]
     resident_recurrent_qkv: bool,
+    /// Also retain the reconstructed recurrent output projection on both ranks.
+    #[arg(long, requires = "resident_recurrent_qkv")]
+    resident_recurrent_output: bool,
     #[arg(long)]
     vision: bool,
     #[arg(long, value_enum, default_value = "prefer-peer")]
@@ -230,6 +233,14 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         sha256(&serde_json::to_vec(&(
             &fingerprint,
             "resident-recurrent-qkv",
+        ))?)
+    } else {
+        fingerprint
+    };
+    let fingerprint = if args.resident_recurrent_output {
+        sha256(&serde_json::to_vec(&(
+            &fingerprint,
+            "resident-recurrent-output",
         ))?)
     } else {
         fingerprint
@@ -355,6 +366,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             pipeline.set_stable_matmul(stable_matmul);
             if args.resident_recurrent_qkv {
                 pipeline.enable_resident_recurrent_qkv()?;
+            }
+            if args.resident_recurrent_output {
+                pipeline.enable_resident_recurrent_output()?;
             }
             let auto_kernels = auto_exact && pipeline.supports_qwen4_auto_kernels();
             let idle_chunk = if tune_prefill && auto_kernels {

@@ -124,6 +124,7 @@ pub enum Boundary<'a> {
 struct Recurrent {
     qkv: Matrix,
     resident_qkv: Option<Half>,
+    resident_output: Option<Half>,
     z: Matrix,
     output: Matrix,
     a: Half,
@@ -334,6 +335,7 @@ impl Layer {
                 Attention::Recurrent(Box::new(Recurrent {
                     qkv: matrix("in_proj_qkv", h, qkv)?,
                     resident_qkv: None,
+                    resident_output: None,
                     z: matrix("in_proj_z", h, v)?,
                     output: matrix("out_proj", v, h)?,
                     a: ab("a")?,
@@ -386,6 +388,20 @@ impl Layer {
         let weights = l.qkv.reconstruct_fp16_basis(gpu)?;
         let bytes = (weights.len() * std::mem::size_of::<u16>()) as u64;
         l.resident_qkv = Some(weights);
+        Ok(bytes)
+    }
+
+    pub(super) fn cache_recurrent_output(&mut self, gpu: &Gpu) -> Result<u64> {
+        let Attention::Recurrent(l) = &mut self.attention else {
+            return Ok(0);
+        };
+        ensure!(
+            l.resident_output.is_none(),
+            "recurrent output projection is already resident"
+        );
+        let weights = l.output.reconstruct_fp16_basis(gpu)?;
+        let bytes = (weights.len() * std::mem::size_of::<u16>()) as u64;
+        l.resident_output = Some(weights);
         Ok(bytes)
     }
 
@@ -1100,7 +1116,18 @@ impl Layer {
                         ends[job.slot] = Some(job.position + job.rows.len());
                     }
                 }
-                l.output.float(gpu, p, gated, &mut work.update, rows)?;
+                if let Some(weights) = l.resident_output.as_ref() {
+                    gpu.gemm(
+                        gated,
+                        weights,
+                        &mut work.update,
+                        (rows, t.linear_v_width(), t.hidden_size),
+                        true,
+                        false,
+                    )?;
+                } else {
+                    l.output.float(gpu, p, gated, &mut work.update, rows)?;
+                }
             }
             _ => anyhow::bail!("Flash Next layer state and workspace differ"),
         }
