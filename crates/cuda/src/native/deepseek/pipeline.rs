@@ -15,6 +15,7 @@ use ampweave_core::{
     glm5::placement::Budget,
     model::{LoadCancel, WeightArchive},
     scheduler::ScoreRow,
+    transport::{Links, Route},
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::CudaSlice;
@@ -92,6 +93,7 @@ pub enum Transport {
     #[default]
     Host,
     RequirePeer,
+    PreferPeer,
 }
 
 struct DeviceRank {
@@ -119,7 +121,7 @@ pub struct Pipeline {
     hash: EngramHash,
     shape: WindowShape,
     pool: CachePool,
-    transport: Transport,
+    links: Links,
     draft: Option<DraftState>,
 }
 
@@ -265,18 +267,38 @@ impl Pipeline {
             .iter()
             .map(|r| r.stage.layers.clone())
             .collect::<Vec<_>>();
-        if transport == Transport::RequirePeer {
-            let mut edges = relay_edges(&attention, &ranges)?;
-            if draft_requests.is_some() && gpus.len() > 1 {
-                edges.insert((0, gpus.len() - 1));
-            }
-            for (from, to) in edges {
-                weights.check_load()?;
-                let pattern = peer::sample(&gpus[from])?;
-                peer::verify(&gpus[to], &pattern)
-                    .with_context(|| format!("DeepSeek peer link rank {from} to rank {to}"))?;
-            }
+        let mut edges = relay_edges(&attention, &ranges)?;
+        if draft_requests.is_some() && gpus.len() > 1 {
+            edges.insert((0, gpus.len() - 1));
         }
+        let links = Links::new(
+            edges
+                .into_iter()
+                .map(|(from, to)| -> Result<_> {
+                    weights.check_load()?;
+                    let route = if transport == Transport::Host {
+                        Route::Host
+                    } else {
+                        let pattern = peer::sample(&gpus[from])?;
+                        match peer::verify(&gpus[to], &pattern) {
+                            Ok(()) => Route::Peer,
+                            Err(error)
+                                if transport == Transport::PreferPeer
+                                    && peer::access_unavailable(&error) =>
+                            {
+                                Route::HostFallback
+                            }
+                            Err(error) => {
+                                return Err(error).with_context(|| {
+                                    format!("DeepSeek peer link rank {from} to rank {to}")
+                                });
+                            }
+                        }
+                    };
+                    Ok(((from, to), route))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        );
         let expected = attention.layers.len();
         let mut staged = 0;
         observe(LoadProgress::Trunk { staged, expected });
@@ -344,15 +366,11 @@ impl Pipeline {
         staging.finish()?;
         last.synchronize()?;
         let mut host_relays = HostRelays::new();
-        if transport == Transport::Host && ranks.len() > 1 {
-            let mut edges = relay_edges(&attention, &ranges)?;
-            if draft.is_some() {
-                edges.insert((0, ranks.len() - 1));
-            }
-            for (from, to) in edges {
-                if let Some(relay) = HostRelay::available(&ranks[from].gpu, &ranks[to].gpu)? {
-                    host_relays.insert((from, to), relay);
-                }
+        for ((from, to), link) in links.iter() {
+            if !link.route().is_peer()
+                && let Some(relay) = HostRelay::available(&ranks[from].gpu, &ranks[to].gpu)?
+            {
+                host_relays.insert((from, to), relay);
             }
         }
         Ok(Self {
@@ -367,13 +385,17 @@ impl Pipeline {
             hash,
             shape,
             pool,
-            transport,
+            links,
             draft,
         })
     }
 
     pub fn placement(&self) -> &[Rank] {
         &self.plan
+    }
+
+    pub fn transport_links(&self) -> &Links {
+        &self.links
     }
 
     pub fn context(&self) -> usize {
@@ -527,13 +549,13 @@ impl Pipeline {
         first.ctx.bind_to_thread()?;
         let mut hidden = self.input.forward(first, &ids)?;
         if self.ranks.len() > 1 {
-            hidden = transfer(
-                self.transport,
-                self.host_relays.get_mut(&(0, self.ranks.len() - 1)),
-                &hidden,
-                first,
-                last,
-            )?;
+            let to = self.ranks.len() - 1;
+            let link = self
+                .links
+                .get(0, to)
+                .context("unplanned DeepSeek draft link")?;
+            hidden =
+                hidden.transfer_routed(first, last, link, self.host_relays.get_mut(&(0, to)))?;
         }
         last.ctx.bind_to_thread()?;
         block.propose_embedded(
@@ -627,15 +649,13 @@ impl Pipeline {
         let first = &self.ranks[0].gpu;
         first.ctx.bind_to_thread()?;
         let mut residual = self.input.forward(first, &ids)?;
-        let mut link = match self.transport {
-            Transport::Host => StageLink::new_queued_host(
-                &cache,
-                &self.attention,
-                &self.ranges,
-                &mut self.host_relays,
-            )?,
-            Transport::RequirePeer => StageLink::new_device(&cache, &self.attention, &self.ranges)?,
-        };
+        let mut link = StageLink::new_routed(
+            &cache,
+            &self.attention,
+            &self.ranges,
+            &self.links,
+            &mut self.host_relays,
+        )?;
         for index in 0..self.ranks.len() {
             let (earlier, rest) = self.ranks.split_at_mut(index);
             let rank = &mut rest[0];
@@ -678,20 +698,6 @@ impl Pipeline {
         }
         link.finish()?;
         Ok(residual)
-    }
-}
-
-fn transfer(
-    mode: Transport,
-    relay: Option<&mut HostRelay>,
-    batch: &ResidualBatch,
-    source: &Gpu,
-    dest: &Gpu,
-) -> Result<ResidualBatch> {
-    match (mode, relay) {
-        (Transport::Host, Some(relay)) => relay.transfer(dest, batch),
-        (Transport::Host, None) => batch.transfer(source, dest),
-        (Transport::RequirePeer, _) => batch.transfer_device(dest),
     }
 }
 

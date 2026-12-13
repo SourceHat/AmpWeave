@@ -1,5 +1,6 @@
 //! MiMo's original MOPD head. The target owns the shared vocabulary edges.
 use super::{Cache, Checkpoint, DRAFT, Gpu, Layer, Sequence};
+use crate::native::glm5::peer::{DraftLink, Embeddings};
 use crate::native::glm5::{
     edge::{HiddenWorkspace, Output},
     linear::{Matrix, Projections, floats, normalize},
@@ -46,7 +47,7 @@ pub(super) struct Lesson<'a> {
     pub committed: usize,
     /// The proposal already filled the first row of draft KV.
     pub skip: usize,
-    pub embeddings: &'a [u16],
+    pub embeddings: &'a Embeddings,
 }
 
 impl Resident {
@@ -94,12 +95,19 @@ impl Resident {
         }
     }
 
-    pub fn propose(&mut self, gpu: &Gpu, slot: usize, base: usize, embed: &[u16]) -> Result<&Half> {
+    pub fn propose(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        base: usize,
+        embed: &Embeddings,
+        link: &mut DraftLink,
+    ) -> Result<&Half> {
         ensure!(
             slot < self.cache.len() && base > 0 && embed.len() == self.width,
             "invalid MiMo MOPD proposal"
         );
-        gpu.stream.memcpy_htod(embed, &mut self.embeddings)?;
+        link.copy(gpu, embed, &mut self.embeddings, self.width)?;
         self.model.forward(
             gpu,
             &mut self.work,
@@ -117,6 +125,7 @@ impl Resident {
         output: &Output,
         residual: &CudaSlice<f32>,
         lesson: Lesson<'_>,
+        link: &mut DraftLink,
     ) -> Result<()> {
         let Lesson {
             slot,
@@ -136,7 +145,7 @@ impl Resident {
         );
         let rows = committed - skip;
         ensure!(
-            embeddings.len() == rows * w,
+            embeddings.len() >= rows * w,
             "invalid MiMo draft embeddings"
         );
         let select = (0..committed)
@@ -144,7 +153,7 @@ impl Resident {
             .collect::<Result<Vec<_>, _>>()?;
         let target = output.normalize_rows(gpu, &mut self.hidden, residual, &select)?;
         if rows > 0 {
-            gpu.stream.memcpy_htod(embeddings, &mut self.embeddings)?;
+            link.copy(gpu, embeddings, &mut self.embeddings, rows * w)?;
             let mut first = self.shifted.slice_mut(..w);
             if skip != 0 {
                 gpu.stream.memcpy_dtod(&target.slice(..w), &mut first)?;

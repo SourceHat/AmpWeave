@@ -1,7 +1,8 @@
 //! Transfer activations from the source stream directly into the next GPU.
 use super::super::{Const, Gpu, Ptr, status};
+use ampweave_core::transport::Link;
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{CudaEvent, CudaSlice, DevicePtr, DeviceRepr, sys};
+use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtr, DeviceRepr, sys};
 use std::{ptr, sync::Arc};
 
 const PROBE_FLOATS: usize = 16_384;
@@ -24,6 +25,10 @@ impl std::fmt::Display for Unusable {
 }
 
 impl std::error::Error for Unusable {}
+
+pub(in crate::native) fn access_unavailable(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<Unusable>(), Some(Unusable::Access))
+}
 
 fn enable(result: sys::CUresult) -> Result<()> {
     match result {
@@ -167,8 +172,12 @@ pub(in crate::native) struct Handoff {
 
 impl Handoff {
     pub(in crate::native) fn new(source: &Gpu, dest: &Gpu) -> Result<Self> {
+        Self::for_streams(&source.stream, dest)
+    }
+
+    pub(in crate::native) fn for_streams(source: &CudaStream, dest: &Gpu) -> Result<Self> {
         Ok(Self {
-            source_done: source.ctx.new_event(None)?,
+            source_done: source.context().new_event(None)?,
             destination_ready: dest.ctx.new_event(None)?,
         })
     }
@@ -205,6 +214,83 @@ impl Handoff {
         }
         result
     }
+}
+
+pub(in crate::native) enum Embeddings {
+    Host(Vec<u16>),
+    Peer(Arc<CudaSlice<u16>>, usize),
+}
+
+impl Embeddings {
+    pub(in crate::native) fn len(&self) -> usize {
+        match self {
+            Self::Host(data) => data.len(),
+            Self::Peer(_, words) => *words,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::native) struct DraftLink {
+    pub(in crate::native) route: Option<Link>,
+    handoff: Option<Handoff>,
+}
+
+impl DraftLink {
+    pub(in crate::native) fn copy(
+        &mut self,
+        gpu: &Gpu,
+        source: &Embeddings,
+        destination: &mut CudaSlice<u16>,
+        words: usize,
+    ) -> Result<()> {
+        ensure!(
+            words <= source.len() && words <= destination.len(),
+            "invalid draft embedding span"
+        );
+        match source {
+            Embeddings::Host(data) => {
+                ensure!(
+                    !self
+                        .route
+                        .as_ref()
+                        .is_some_and(|link| link.route().is_peer()),
+                    "unexpected host draft payload"
+                );
+                gpu.stream
+                    .memcpy_htod(&data[..words], &mut destination.slice_mut(..words))?;
+            }
+            Embeddings::Peer(data, _) => {
+                ensure!(
+                    self.route
+                        .as_ref()
+                        .is_some_and(|link| link.route().is_peer()),
+                    "unexpected peer draft payload"
+                );
+                handoff(&mut self.handoff, data.stream(), gpu)?.copy(
+                    gpu,
+                    data,
+                    destination,
+                    words,
+                )?;
+            }
+        }
+        if let Some(link) = &self.route {
+            link.record(words * size_of::<u16>());
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::native) fn handoff<'a>(
+    handoff: &'a mut Option<Handoff>,
+    source: &CudaStream,
+    destination: &Gpu,
+) -> Result<&'a mut Handoff> {
+    if handoff.is_none() {
+        *handoff = Some(Handoff::for_streams(source, destination)?);
+    }
+    Ok(handoff.as_mut().unwrap())
 }
 
 fn enqueue_write<T: DeviceRepr>(

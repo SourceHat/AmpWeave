@@ -5,16 +5,20 @@ use super::{
     rank::{Limits, Rank},
     vision,
 };
-use crate::native::glm5::edge::{Embedding, Output, OutputWorkspace};
+use crate::native::glm5::{
+    edge::{Embedding, Output, OutputWorkspace},
+    peer::{self, DraftLink, Embeddings},
+};
 use ampweave_core::{
     ampweave::vision::{ImageInput, ImageRejection},
     glm5::placement::{self, Budget},
     mimo::vision::Layout,
     scheduler::{GenerationRow, ScoreRow},
+    transport::Link,
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::CudaSlice;
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 const INPUT: &str = "model.embed_tokens.weight";
 const NORM: &str = "model.norm.weight";
@@ -76,6 +80,7 @@ pub(super) fn plan_with_vision(
 pub enum Value {
     Tokens(Vec<u32>),
     Residual(Vec<f32>),
+    PeerResidual(Arc<CudaSlice<f32>>),
     Score(GenerationRow),
     Done,
 }
@@ -93,7 +98,7 @@ pub(super) struct Turn {
     pub work: Work,
     pub greedy: bool,
     pub proposal: Option<u32>,
-    pub embeddings: Vec<u16>,
+    pub embeddings: Embeddings,
 }
 
 struct Head {
@@ -122,12 +127,16 @@ impl Head {
 pub struct Stage {
     rank: Rank,
     embedding: Option<Embedding>,
-    lookup: Option<CudaSlice<u16>>,
+    lookup: Option<Arc<CudaSlice<u16>>>,
     head: Option<Head>,
     vision: Option<vision::Encoder>,
     images: BTreeMap<usize, Vec<StoredImage>>,
     pub(super) image_budget: usize,
-    residual: CudaSlice<f32>,
+    residual: Arc<CudaSlice<f32>>,
+    pub(super) incoming: Option<Link>,
+    pub(super) outgoing: Option<Link>,
+    pub(super) draft_link: DraftLink,
+    residual_handoff: Option<peer::Handoff>,
     hidden: usize,
     gpu: Gpu,
 }
@@ -211,14 +220,18 @@ impl Stage {
         Ok(Self {
             gpu,
             rank,
-            residual,
+            residual: Arc::new(residual),
             embedding,
-            lookup,
+            lookup: lookup.map(Arc::new),
             head,
             vision,
             images: BTreeMap::new(),
             image_budget: 0,
             hidden: l.hidden_size,
+            incoming: None,
+            outgoing: None,
+            draft_link: DraftLink::default(),
+            residual_handoff: None,
         })
     }
 
@@ -237,12 +250,13 @@ impl Stage {
             n > 0 && n <= self.residual.len(),
             "MiMo transfer exceeds the arena"
         );
+        let residual = Arc::get_mut(&mut self.residual).context("MiMo residual still exported")?;
         match value {
             Value::Tokens(ids) if ids.len() == work.rows => {
                 self.embedding
                     .as_ref()
                     .context("MiMo input stage is missing")?
-                    .expand(g, &ids, &mut self.residual)?;
+                    .expand(g, &ids, residual)?;
                 if let Some(images) = self.images.get(&work.slot) {
                     let h = self.hidden;
                     for img in images {
@@ -250,7 +264,7 @@ impl Stage {
                             vision::expand(
                                 g,
                                 g.read(&img.values).wrapping_byte_add(2 * from.start * h),
-                                g.write(&mut self.residual).wrapping_byte_add(4 * at * h),
+                                g.write(residual).wrapping_byte_add(4 * at * h),
                                 from.len(),
                                 h,
                             )?;
@@ -259,18 +273,28 @@ impl Stage {
                 }
             }
             Value::Residual(data) if self.embedding.is_none() && data.len() == n => {
-                g.stream.memcpy_htod(&data, &mut self.residual)?;
+                let link = self
+                    .incoming
+                    .as_ref()
+                    .context("missing MiMo residual link")?;
+                ensure!(!link.route().is_peer(), "unexpected MiMo host residual");
+                g.stream.memcpy_htod(&data, residual)?;
+                link.record(n * size_of::<f32>());
+            }
+            Value::PeerResidual(data) if self.embedding.is_none() => {
+                let link = self
+                    .incoming
+                    .as_ref()
+                    .context("missing MiMo residual link")?;
+                ensure!(link.route().is_peer(), "unexpected MiMo peer residual");
+                peer::handoff(&mut self.residual_handoff, data.stream(), g)?
+                    .copy(g, &data, residual, n)?;
+                link.record(n * size_of::<f32>());
             }
             _ => anyhow::bail!("unexpected MiMo rank input"),
         }
-        self.rank.forward(
-            g,
-            &mut self.residual,
-            work.slot,
-            work.base,
-            work.rows,
-            &work.pages,
-        )?;
+        self.rank
+            .forward(g, residual, work.slot, work.base, work.rows, &work.pages)?;
         if let Some(h) = &mut self.head {
             let mut committed = work.rows;
             let out = if work.logits {
@@ -279,7 +303,7 @@ impl Stage {
                     .map(u32::try_from)
                     .collect::<Result<Vec<_>, _>>()?;
                 h.output
-                    .score(g, &mut h.workspace, &self.residual, &select, &mut h.logits)?;
+                    .score(g, &mut h.workspace, residual, &select, &mut h.logits)?;
                 let row = if turn.greedy {
                     let ids = h.greedy(g, score_rows)?;
                     let (row, used) = GenerationRow::verify_greedy(turn.proposal.as_slice(), &ids)?;
@@ -301,37 +325,48 @@ impl Stage {
                 && let Some(draft) = &mut h.draft
             {
                 let skip = usize::from(turn.proposal.is_some());
-                let count = (committed - skip) * self.hidden;
-                let embeddings = turn
-                    .embeddings
-                    .get(..count)
-                    .context("MiMo draft lesson is missing embeddings")?;
                 draft.teach(
                     g,
                     &h.output,
-                    &self.residual,
+                    residual,
                     Lesson {
                         slot: work.slot,
                         base: work.base,
                         committed,
                         skip,
-                        embeddings,
+                        embeddings: &turn.embeddings,
                     },
+                    &mut self.draft_link,
                 )?;
             }
             g.synchronize()?;
             Ok(out)
+        } else if self
+            .outgoing
+            .as_ref()
+            .context("missing MiMo output link")?
+            .route()
+            .is_peer()
+        {
+            Ok(Value::PeerResidual(self.residual.clone()))
         } else {
-            Ok(Value::Residual(g.download_prefix(&self.residual, n)?))
+            Ok(Value::Residual(g.download_prefix(residual, n)?))
         }
     }
 
-    pub(super) fn embed(&mut self, ids: &[u32], slot: usize, base: usize) -> Result<Vec<u16>> {
+    pub(super) fn embed(
+        &mut self,
+        ids: &[u32],
+        slot: usize,
+        base: usize,
+        direct: bool,
+    ) -> Result<Embeddings> {
         let table = self
             .embedding
             .as_ref()
             .context("MiMo input stage is missing")?;
-        let lookup = self.lookup.as_mut().context("MiMo draft is disabled")?;
+        let shared = self.lookup.as_mut().context("MiMo draft is disabled")?;
+        let lookup = Arc::get_mut(shared).context("MiMo embeddings still exported")?;
         table.lookup(&self.gpu, ids, lookup)?;
         if let Some(images) = self.images.get(&slot) {
             let h = self.hidden;
@@ -344,7 +379,12 @@ impl Stage {
                 }
             }
         }
-        self.gpu.download_prefix(lookup, ids.len() * self.hidden)
+        let words = ids.len() * self.hidden;
+        if direct {
+            Ok(Embeddings::Peer(shared.clone(), words))
+        } else {
+            Ok(Embeddings::Host(self.gpu.download_prefix(lookup, words)?))
+        }
     }
 
     pub(super) fn prepare_images(&mut self, slot: usize, images: Vec<ImageInput>) -> Result<()> {
@@ -387,11 +427,11 @@ impl Stage {
         &mut self,
         slot: usize,
         base: usize,
-        embedding: &[u16],
+        embedding: &Embeddings,
     ) -> Result<Option<u32>> {
         let head = self.head.as_mut().context("MiMo output stage is missing")?;
         let draft = head.draft.as_mut().context("MiMo draft is disabled")?;
-        let hidden = draft.propose(&self.gpu, slot, base, embedding)?;
+        let hidden = draft.propose(&self.gpu, slot, base, embedding, &mut self.draft_link)?;
         head.output.score_normalized(
             &self.gpu,
             &mut head.workspace,

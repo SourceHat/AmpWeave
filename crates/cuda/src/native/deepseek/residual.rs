@@ -122,6 +122,30 @@ impl ResidualBatch {
         Self::new(self.layout, self.rows, words, previous)
     }
 
+    pub(super) fn transfer_routed(
+        &self,
+        source: &Gpu,
+        dest: &Gpu,
+        link: &ampweave_core::transport::Link,
+        host: Option<&mut super::host_relay::HostRelay>,
+    ) -> Result<Self> {
+        let copied = if link.route().is_peer() {
+            self.transfer_device(dest)?
+        } else if let Some(relay) = host {
+            relay.transfer(dest, self)?
+        } else {
+            self.transfer(source, dest)?
+        };
+        let bytes = self.rows
+            * (self.layout.stream_width() * size_of::<u16>()
+                + self
+                    .previous
+                    .as_ref()
+                    .map_or(0, |_| self.layout.streams() * size_of::<f32>()));
+        link.record(bytes);
+        Ok(copied)
+    }
+
     pub fn stream_values_mut(&mut self) -> &mut CudaSlice<u16> {
         &mut self.streams
     }

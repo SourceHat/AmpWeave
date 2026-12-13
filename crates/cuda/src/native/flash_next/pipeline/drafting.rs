@@ -1173,6 +1173,10 @@ impl Pipeline {
                 _ => &mut self.draft_handoff,
             };
             handoff.copy(&input.gpu, &last.gpu, staging, &mut d.embedding, count)?;
+            self.links
+                .get(0, ranks.len())
+                .context("unplanned Flash Next draft embedding transfer")?
+                .record(count * size_of::<u16>());
         } else {
             last.gpu.ctx.bind_to_thread()?;
             last.embed

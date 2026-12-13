@@ -1,7 +1,10 @@
 //! Transfer just the FP8 cache rows produced by the current batch.
 use super::{Gpu, host_relay::HostRelay};
 use crate::native::glm5::peer;
-use ampweave_core::deepseek::{Fp8IndexPages, Fp8MlaPages};
+use ampweave_core::{
+    deepseek::{Fp8IndexPages, Fp8MlaPages},
+    transport::Link,
+};
 use anyhow::{Result, ensure};
 use cudarc::driver::{CudaSlice, DeviceRepr};
 use std::ops::Range;
@@ -28,6 +31,7 @@ pub(super) enum Payload<T: DeviceRepr> {
 pub(super) enum Receive<'a> {
     Device,
     Host(Option<&'a mut HostRelay>),
+    Routed(&'a Link, Option<&'a mut HostRelay>),
 }
 
 impl<T: DeviceRepr> Payload<T> {
@@ -48,6 +52,20 @@ impl<T: DeviceRepr> Payload<T> {
 
     pub fn import(&self, g: &Gpu, receive: &mut Receive<'_>) -> Result<CudaSlice<T>> {
         match (self, receive) {
+            (Self::Device(x), Receive::Routed(link, host)) => {
+                let copy = if link.route().is_peer() {
+                    copy_device(g, x, x.len())?
+                } else if let Some(relay) = host {
+                    relay.copy_slice(g, x)?
+                } else {
+                    g.upload(&x.stream().clone_dtoh(x)?)?
+                };
+                link.record(x.len() * size_of::<T>());
+                Ok(copy)
+            }
+            (Self::Host(_), Receive::Routed(..)) => {
+                anyhow::bail!("routed DeepSeek payload must originate on its producer GPU")
+            }
             (Self::Host(x), _) => g.upload(x),
             (Self::Device(x), Receive::Device) => copy_device(g, x, x.len()),
             (Self::Device(x), Receive::Host(Some(relay))) => relay.copy_slice(g, x),

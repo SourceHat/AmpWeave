@@ -1,16 +1,19 @@
-//! A host-staged MiMo pipeline. Each CUDA stream stays on its owner thread.
+//! A MiMo pipeline with each CUDA stream on its owner thread.
 use super::{
     Checkpoint, Gpu,
     rank::Limits,
     stage::{Stage, Turn, Value, Work, plan_with_vision},
 };
+use crate::native::glm5::peer::{self, Embeddings};
 use ampweave_core::{
     ampweave::{PAGE, vision::ImageInput},
     glm5::placement::{Budget, Stage as Placement},
     mimo::vision::Layout,
     scheduler::{GenerationRow, ScoreRow},
+    transport::{Link, Links, Route},
 };
 use anyhow::{Context, Result, ensure};
+use cudarc::driver::CudaSlice;
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -30,11 +33,21 @@ enum Command {
         Reply<u64>,
     ),
     Forward(Value, Arc<Turn>, Reply<Value>),
-    Embed(Vec<u32>, usize, usize, Reply<Vec<u16>>),
+    Embed(Vec<u32>, usize, usize, bool, Reply<Embeddings>),
     Images(usize, Vec<ImageInput>, Reply<()>),
     ReleaseImages(Vec<usize>, Reply<()>),
-    Propose(usize, usize, Vec<u16>, Reply<Option<u32>>),
+    Propose(usize, usize, Embeddings, Reply<Option<u32>>),
     Copy(usize, usize, Reply<()>),
+    PeerSample(Reply<CudaSlice<f32>>),
+    VerifyPeer(CudaSlice<f32>, Reply<()>),
+    SetLinks(Option<Link>, Option<Link>, Option<Link>, Reply<()>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Transport {
+    Host,
+    P2p,
+    Auto,
 }
 
 struct Owner {
@@ -86,20 +99,20 @@ impl Owner {
                             })();
                             done.send(loaded).is_ok()
                         }
-                        Command::Forward(value, turn, done) => done
+                        Command::Forward(value, turn, done) => {
+                            let result = stage
+                                .as_mut()
+                                .context("MiMo stage is not loaded")
+                                .and_then(|s| s.forward(value, &turn));
+                            drop(turn);
+                            done.send(result).is_ok()
+                        }
+                        Command::Embed(ids, slot, base, direct, done) => done
                             .send(
                                 stage
                                     .as_mut()
                                     .context("MiMo stage is not loaded")
-                                    .and_then(|s| s.forward(value, &turn)),
-                            )
-                            .is_ok(),
-                        Command::Embed(ids, slot, base, done) => done
-                            .send(
-                                stage
-                                    .as_mut()
-                                    .context("MiMo stage is not loaded")
-                                    .and_then(|s| s.embed(&ids, slot, base)),
+                                    .and_then(|s| s.embed(&ids, slot, base, direct)),
                             )
                             .is_ok(),
                         Command::Images(slot, images, done) => done
@@ -118,14 +131,14 @@ impl Owner {
                                     .map(|s| s.release_images(&slots)),
                             )
                             .is_ok(),
-                        Command::Propose(slot, base, embedding, done) => done
-                            .send(
-                                stage
-                                    .as_mut()
-                                    .context("MiMo stage is not loaded")
-                                    .and_then(|s| s.propose(slot, base, &embedding)),
-                            )
-                            .is_ok(),
+                        Command::Propose(slot, base, embedding, done) => {
+                            let result = stage
+                                .as_mut()
+                                .context("MiMo stage is not loaded")
+                                .and_then(|s| s.propose(slot, base, &embedding));
+                            drop(embedding);
+                            done.send(result).is_ok()
+                        }
                         Command::Copy(from, to, done) => done
                             .send(
                                 stage
@@ -133,6 +146,29 @@ impl Owner {
                                     .context("MiMo stage is not loaded")
                                     .and_then(|s| s.copy_local_state(from, to)),
                             )
+                            .is_ok(),
+                        Command::PeerSample(done) => done
+                            .send(
+                                unused
+                                    .as_ref()
+                                    .context("MiMo peer check after load")
+                                    .and_then(peer::sample),
+                            )
+                            .is_ok(),
+                        Command::VerifyPeer(sample, done) => done
+                            .send(
+                                unused
+                                    .as_ref()
+                                    .context("MiMo peer check after load")
+                                    .and_then(|gpu| peer::verify(gpu, &sample)),
+                            )
+                            .is_ok(),
+                        Command::SetLinks(incoming, outgoing, draft, done) => done
+                            .send(stage.as_mut().context("MiMo stage is not loaded").map(|s| {
+                                s.incoming = incoming;
+                                s.outgoing = outgoing;
+                                s.draft_link.route = draft;
+                            }))
                             .is_ok(),
                     };
                     if !result {
@@ -178,6 +214,7 @@ pub struct Runner {
     owners: Vec<Owner>,
     limits: Limits,
     vision: bool,
+    links: Links,
     pub placement: Vec<Placement>,
     pub resident_bytes: Vec<u64>,
 }
@@ -199,6 +236,17 @@ impl Runner {
         budgets: &[Budget],
         vision: Option<Arc<Layout>>,
     ) -> Result<Self> {
+        Self::load_with_transport(devices, pack, limits, budgets, vision, Transport::Auto)
+    }
+
+    pub fn load_with_transport(
+        devices: &[String],
+        pack: Checkpoint,
+        limits: Limits,
+        budgets: &[Budget],
+        vision: Option<Arc<Layout>>,
+        transport: Transport,
+    ) -> Result<Self> {
         ensure!(
             !devices.is_empty()
                 && devices.len() == budgets.len()
@@ -212,6 +260,44 @@ impl Runner {
             .iter()
             .map(|uuid| Owner::open(uuid))
             .collect::<Result<Vec<_>>>()?;
+        let last = owners.len() - 1;
+        let mut edges = (0..last).map(|i| (i, i + 1)).collect::<BTreeSet<_>>();
+        if limits.draft && last > 0 {
+            edges.insert((0, last));
+        }
+        let links = Links::new(
+            edges
+                .into_iter()
+                .map(|(src, dst)| -> Result<_> {
+                    let route = if transport == Transport::Host {
+                        Route::Host
+                    } else {
+                        let sample = owners[src]
+                            .ask(Command::PeerSample)?
+                            .recv()
+                            .context("MiMo peer source exited")??;
+                        match owners[dst]
+                            .ask(|done| Command::VerifyPeer(sample, done))?
+                            .recv()
+                            .context("MiMo peer destination exited")?
+                        {
+                            Ok(()) => Route::Peer,
+                            Err(error)
+                                if transport == Transport::Auto
+                                    && peer::access_unavailable(&error) =>
+                            {
+                                Route::HostFallback
+                            }
+                            Err(error) => {
+                                return Err(error)
+                                    .with_context(|| format!("MiMo peer edge {src} to {dst}"));
+                            }
+                        }
+                    };
+                    Ok(((src, dst), route))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        );
         let budgets = owners
             .iter()
             .zip(budgets)
@@ -253,10 +339,30 @@ impl Runner {
                     .with_context(|| format!("MiMo stage {i}"))
             })
             .collect::<Result<Vec<_>>>()?;
+        for (i, owner) in owners.iter().enumerate() {
+            owner
+                .ask(|done| {
+                    Command::SetLinks(
+                        i.checked_sub(1)
+                            .and_then(|source| links.get(source, i))
+                            .cloned(),
+                        links.get(i, i + 1).cloned(),
+                        if i == last && limits.draft {
+                            links.get(0, i).cloned()
+                        } else {
+                            None
+                        },
+                        done,
+                    )
+                })?
+                .recv()
+                .context("MiMo owner exited while binding routes")??;
+        }
         Ok(Self {
             owners,
             limits,
             vision: vision.is_some(),
+            links,
             placement,
             resident_bytes,
         })
@@ -274,9 +380,17 @@ impl Runner {
         usize::from(self.limits.draft)
     }
 
-    fn embed(&self, tokens: &[u32], slot: usize, base: usize) -> Result<Vec<u16>> {
+    pub fn transport_links(&self) -> &Links {
+        &self.links
+    }
+
+    fn embed(&self, tokens: &[u32], slot: usize, base: usize) -> Result<Embeddings> {
+        let direct = self
+            .links
+            .get(0, self.owners.len() - 1)
+            .is_some_and(|link| link.route().is_peer());
         self.owners[0]
-            .ask(|done| Command::Embed(tokens.to_vec(), slot, base, done))?
+            .ask(|done| Command::Embed(tokens.to_vec(), slot, base, direct, done))?
             .recv()
             .context("MiMo embedding owner exited")?
     }
@@ -343,7 +457,7 @@ impl Runner {
             let skip = usize::from(proposal.is_some());
             self.embed(&tokens[skip..], work.slot, work.base + skip)?
         } else {
-            Vec::new()
+            Embeddings::Host(Vec::new())
         };
         let wants_scores = work.logits;
         let turn = Arc::new(Turn {

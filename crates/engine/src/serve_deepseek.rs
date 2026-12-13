@@ -20,6 +20,7 @@ use std::{
 enum Link {
     Host,
     RequirePeer,
+    PreferPeer,
 }
 
 #[derive(clap::Args)]
@@ -119,6 +120,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let transport = match args.transport {
         Link::Host => Transport::Host,
         Link::RequirePeer => Transport::RequirePeer,
+        Link::PreferPeer => Transport::PreferPeer,
     };
     let fingerprint = sha256(&serde_json::to_vec(&(
         sha256(&config),
@@ -151,6 +153,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 },
             )?;
             cancel.check()?;
+            metrics.set_transport_links(pipeline.transport_links());
             let mut model = Serving::new(pipeline, a.max_running)?;
             metrics.report_startup(StartupStage::Warmup, None);
             model.warmup(special.bos_token_id)?;

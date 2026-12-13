@@ -685,6 +685,7 @@ pub(crate) struct ForwardMetrics {
 pub struct Metrics {
     phase: AtomicU8,
     startup: Mutex<StartupProgress>,
+    transport_links: Mutex<ampweave_core::transport::Links>,
     load_cancel: LoadCancel,
     slots: AtomicU8,
     context: AtomicU64,
@@ -806,6 +807,17 @@ fn startup_cannot_publish_readiness_after_stop() {
 }
 
 impl Metrics {
+    pub fn set_transport_links(&self, links: &ampweave_core::transport::Links) {
+        *self.transport_links.lock().expect("transport metrics lock") = links.clone();
+    }
+
+    pub(crate) fn transport_links(&self) -> ampweave_core::transport::Links {
+        self.transport_links
+            .lock()
+            .expect("transport metrics lock")
+            .clone()
+    }
+
     pub(crate) fn length_stops(&self) -> [(&'static str, u64); 3] {
         [
             ("client_budget", LengthLimit::Client),

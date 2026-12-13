@@ -13,6 +13,7 @@ use ampweave_core::{
         ResidualLayout, Rotary, WindowShape, placement::Dependencies,
     },
     model::WeightArchive,
+    transport::Links,
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::CudaSlice;
@@ -63,8 +64,8 @@ struct CacheDelta {
 
 enum LinkTransport<'a> {
     Host,
-    QueuedHost(&'a mut HostRelays),
     Device,
+    Routed(&'a Links, &'a mut HostRelays),
 }
 
 impl LinkTransport<'_> {
@@ -77,12 +78,15 @@ impl LinkTransport<'_> {
         Ok(match self {
             Self::Host => mirror::Receive::Host(None),
             Self::Device => mirror::Receive::Device,
-            Self::QueuedHost(relays) => {
+            Self::Routed(links, relays) => {
                 let source = stages[..target]
                     .iter()
                     .position(|(range, _)| range.contains(&layer))
                     .context("missing DeepSeek relay publisher")?;
-                mirror::Receive::Host(relays.get_mut(&(source, target)))
+                let path = links
+                    .get(source, target)
+                    .context("unplanned DeepSeek transfer")?;
+                mirror::Receive::Routed(path, relays.get_mut(&(source, target)))
             }
         })
     }
@@ -109,17 +113,19 @@ impl<'a, 'p> StageLink<'a, 'p> {
         Self::build(cache, attention, ranges, LinkTransport::Host)
     }
 
-    pub(super) fn new_queued_host(
+    pub(super) fn new_routed(
         cache: &'a CacheBatch<'p>,
         attention: &AttentionLayout,
         ranges: &[Range<usize>],
+        links: &'a Links,
         relays: &'a mut HostRelays,
     ) -> Result<Self> {
-        if relays.is_empty() {
-            Self::new(cache, attention, ranges)
-        } else {
-            Self::build(cache, attention, ranges, LinkTransport::QueuedHost(relays))
-        }
+        Self::build(
+            cache,
+            attention,
+            ranges,
+            LinkTransport::Routed(links, relays),
+        )
     }
 
     /// Keep packed relays on the owner device. The caller verifies each
@@ -179,11 +185,15 @@ impl<'a, 'p> StageLink<'a, 'p> {
         match &mut self.transport {
             LinkTransport::Host => batch.transfer(source, dest),
             LinkTransport::Device => batch.transfer_device(dest),
-            LinkTransport::QueuedHost(relays) => {
-                match relays.get_mut(&(self.next - 1, self.next)) {
-                    Some(relay) => relay.transfer(dest, batch),
-                    None => batch.transfer(source, dest),
-                }
+            LinkTransport::Routed(links, relays) => {
+                let from = self
+                    .next
+                    .checked_sub(1)
+                    .context("missing DeepSeek source rank")?;
+                let link = links
+                    .get(from, self.next)
+                    .context("unplanned DeepSeek residual")?;
+                batch.transfer_routed(source, dest, link, relays.get_mut(&(from, self.next)))
             }
         }
     }

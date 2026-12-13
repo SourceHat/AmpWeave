@@ -19,13 +19,17 @@ fn exercise(model: &Path, site: &mut &'static str) -> Result<Value> {
     ensure!(stages[3].1.remote_candidates == Some(20));
     let relay = HostRelay::available(&source, &dest)?.context("portable pinned relay")?;
     let mut relays = HostRelays::from([((1, 3), relay)]);
-    let mut transport = LinkTransport::QueuedHost(&mut relays);
+    let links = Links::new([
+        ((1, 2), ampweave_core::transport::Route::Host),
+        ((1, 3), ampweave_core::transport::Route::HostFallback),
+    ]);
+    let mut transport = LinkTransport::Routed(&links, &mut relays);
     ensure!(matches!(
         transport.receive(&stages, 20, 2)?,
-        mirror::Receive::Host(None)
+        mirror::Receive::Routed(_, None)
     ));
     let mut path = transport.receive(&stages, 20, 3)?;
-    let mirror::Receive::Host(Some(residual_relay)) = &mut path else {
+    let mirror::Receive::Routed(_, Some(residual_relay)) = &mut path else {
         anyhow::bail!("skip rank did not select the queued host relay");
     };
     let hidden = (0..79 * residual_layout.stream_width())

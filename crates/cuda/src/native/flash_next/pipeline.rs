@@ -26,6 +26,7 @@ use ampweave_core::{
         vision::{ImageSpan, Layout as VisionLayout},
     },
     scheduler::{PageIds, RecurrentPrefixRetention},
+    transport::{Links, Route},
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaSlice, DeviceRepr};
@@ -235,6 +236,7 @@ pub struct Pipeline {
     plan: Vec<Stage>,
     handoffs: Vec<RankLink>,
     draft_handoff: RankLink,
+    links: Links,
     layout: Arc<DecoderLayout>,
     limits: Limits,
     input_memory: Vec<u64>,
@@ -365,6 +367,7 @@ impl Pipeline {
             plan: vec![stage],
             handoffs: Vec::new(),
             draft_handoff: RankLink::Blocking,
+            links: Links::default(),
             layout,
             limits,
             input_memory: vec![free],
@@ -647,6 +650,7 @@ impl Pipeline {
             }
         }
         let mut handoffs = Vec::with_capacity(ranks.len().saturating_sub(1));
+        let mut routes = Vec::new();
         for edge in 0..ranks.len().saturating_sub(1) {
             let (left, right) = ranks.split_at_mut(edge + 1);
             let (source, dest) = (&mut left[edge], &mut right[0]);
@@ -667,11 +671,12 @@ impl Pipeline {
                 match result {
                     Ok(handoff) => {
                         handoffs.push(RankLink::Peer(handoff));
+                        routes.push(((edge, edge + 1), Route::Peer));
                         continue;
                     }
                     Err(error)
                         if matches!(transport, Transport::PreferPeer)
-                            && error.downcast_ref::<peer::Unusable>().is_some() => {}
+                            && peer::access_unavailable(&error) => {}
                     Err(error) => return Err(error.context("verify Flash Next rank transport")),
                 }
             }
@@ -680,9 +685,39 @@ impl Pipeline {
             } else {
                 RankLink::Blocking
             });
+            routes.push((
+                (edge, edge + 1),
+                if matches!(transport, Transport::Host) {
+                    Route::Host
+                } else {
+                    Route::HostFallback
+                },
+            ));
         }
         let draft_handoff = if layout.is_qwen4_moe() && limits.draft.is_some() && ranks.len() > 2 {
-            RankLink::host(&ranks[0].gpu, &ranks[ranks.len() - 1].gpu)?
+            let last = ranks.len() - 1;
+            let (source, dest) = (&ranks[0].gpu, &ranks[last].gpu);
+            let (link, route) = if matches!(transport, Transport::Host) {
+                (RankLink::host(source, dest)?, Route::Host)
+            } else {
+                match peer::sample(source).and_then(|sample| peer::verify(dest, &sample)) {
+                    Ok(()) => (
+                        RankLink::Peer(peer::Handoff::new(source, dest)?),
+                        Route::Peer,
+                    ),
+                    Err(error)
+                        if matches!(transport, Transport::PreferPeer)
+                            && peer::access_unavailable(&error) =>
+                    {
+                        (RankLink::host(source, dest)?, Route::HostFallback)
+                    }
+                    Err(error) => {
+                        return Err(error.context("verify Flash Next draft embedding edge"));
+                    }
+                }
+            };
+            routes.push(((0, last), route));
+            link
         } else {
             RankLink::Blocking
         };
@@ -692,6 +727,7 @@ impl Pipeline {
                 plan,
                 handoffs,
                 draft_handoff,
+                links: Links::new(routes),
                 layout,
                 limits,
                 input_memory,
@@ -721,6 +757,10 @@ impl Pipeline {
             .iter()
             .map(|link| matches!(link, RankLink::Peer(_)))
             .collect()
+    }
+
+    pub fn transport_links(&self) -> &Links {
+        &self.links
     }
 
     pub(super) fn prepare_prefill(&mut self, hint: Option<(&[u32], usize)>) {
@@ -1148,6 +1188,10 @@ impl Pipeline {
                     &mut rank.residual,
                     rows * width,
                 )?;
+                self.links
+                    .get(index - 1, index)
+                    .context("unplanned Flash Next residual transfer")?
+                    .record(rows * width * size_of::<f32>());
             } else {
                 rank.embed(&self.layout, packed, segments)?;
             }

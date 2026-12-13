@@ -360,6 +360,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 tune_prefill,
                 auto_kv,
             )?;
+            metrics.set_transport_links(pipeline.transport_links());
             let (pool, context, active) = pipeline.serving_capacity(retained)?;
             let mut scheduler = scheduler(pool, active, context, model_limit)?;
             scheduler.configure_recurrent_prefixes(retained)?;

@@ -3,7 +3,7 @@ use super::{
     super::Gpu,
     edge::{Embedding, Output, OutputWorkspace},
     mtp::{Lesson, Mtp},
-    peer,
+    peer::{self, DraftLink, Embeddings},
     rank::{Limits, Rank, Sequence},
     sparse::{self, Precision},
     vision::{self, Encoder},
@@ -17,6 +17,7 @@ use ampweave_core::{
     scheduler::{
         Batch, GenerationRow, InklingPrefixPolicy, PageIds, RequestId, ScoreRow, SnapshotKey, Work,
     },
+    transport::{Link, Links, Route},
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::CudaSlice;
@@ -124,16 +125,17 @@ enum Command {
     Run(Value, Arc<Turn>, Reply<Value>),
     CopyPrefix(usize, usize, Reply<()>),
     Rewind(Vec<(usize, usize)>, Reply<()>),
-    Embed(Vec<u32>, Vec<EmbedRows>, Reply<Vec<u16>>),
+    Embed(Vec<u32>, Vec<EmbedRows>, bool, Reply<Embeddings>),
     Images(RequestId, Vec<ImageInput>, Reply<()>),
     RetainImages(BTreeSet<RequestId>, Reply<()>),
-    Propose(Vec<Segment>, Vec<u16>, Reply<Vec<Option<u32>>>),
-    Teach(Vec<Lesson>, Vec<u16>, Reply<()>),
+    Propose(Vec<Segment>, Embeddings, Reply<Vec<Option<u32>>>),
+    Teach(Vec<Lesson>, Embeddings, Reply<()>),
     PeerSample(Reply<CudaSlice<f32>>),
     VerifyPeer(CudaSlice<f32>, Reply<()>),
     ResidualSample(u32, Reply<Arc<CudaSlice<f32>>>),
     VerifyResidual(Arc<CudaSlice<f32>>, u32, Reply<()>),
     UseHost(Reply<()>),
+    SetLinks(Option<Link>, Option<Link>, Reply<()>),
 }
 
 struct Owner {
@@ -147,29 +149,42 @@ impl Owner {
         let uuid = uuid.to_owned();
         let (tx, rx) = mpsc::channel();
         let (ready, opened) = mpsc::channel();
-        let join =
-            thread::Builder::new()
-                .name("ampweave-glm5-stage".into())
-                .spawn(move || {
-                    let gpu = match (|| -> Result<_> {
-                        let mut gpu = Gpu::open_ampweave(&uuid)?;
-                        gpu.full_precision_reduction(true)?;
-                        gpu.set_small_matmul_width(small_matmul_width)?;
-                        let free = gpu.memory()?.0 as u64;
-                        Ok((gpu, free))
-                    })() {
-                        Ok((gpu, free)) if ready.send(Ok(free)).is_ok() => gpu,
-                        Err(error) => {
-                            let _ = ready.send(Err(error));
-                            return;
-                        }
-                        _ => return,
-                    };
-                    let mut model: Option<Stage> = None;
-                    for command in rx {
-                        match command {
-                            Command::Load {
-                                checkpoint,
+        let join = thread::Builder::new()
+            .name("ampweave-glm5-stage".into())
+            .spawn(move || {
+                let gpu = match (|| -> Result<_> {
+                    let mut gpu = Gpu::open_ampweave(&uuid)?;
+                    gpu.full_precision_reduction(true)?;
+                    gpu.set_small_matmul_width(small_matmul_width)?;
+                    let free = gpu.memory()?.0 as u64;
+                    Ok((gpu, free))
+                })() {
+                    Ok((gpu, free)) if ready.send(Ok(free)).is_ok() => gpu,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                    _ => return,
+                };
+                let mut model: Option<Stage> = None;
+                for command in rx {
+                    match command {
+                        Command::Load {
+                            checkpoint,
+                            stage,
+                            limits,
+                            budget,
+                            scores,
+                            first,
+                            last,
+                            transport,
+                            draft_snapshot,
+                            vision,
+                            done,
+                        } => {
+                            let result = Stage::load(
+                                &gpu,
+                                &checkpoint,
                                 stage,
                                 limits,
                                 budget,
@@ -177,130 +192,126 @@ impl Owner {
                                 first,
                                 last,
                                 transport,
-                                draft_snapshot,
-                                vision,
-                                done,
-                            } => {
-                                let result = Stage::load(
-                                    &gpu,
-                                    &checkpoint,
-                                    stage,
-                                    limits,
-                                    budget,
-                                    scores,
-                                    first,
-                                    last,
-                                    transport,
-                                    draft_snapshot.as_deref(),
-                                    vision.as_deref(),
-                                );
-                                let result = result.map(|(loaded, report)| {
-                                    model = Some(loaded);
-                                    report
-                                });
-                                let _ = done.send(result);
-                            }
-                            Command::Run(input, turn, done) => {
-                                let _ = done.send(
-                                    model
-                                        .as_mut()
-                                        .context("GLM5 stage was not loaded")
-                                        .and_then(|model| model.run(&gpu, input, &turn)),
-                                );
-                            }
-                            Command::CopyPrefix(from, to, done) => {
-                                let _ = done.send(
-                                    model
-                                        .as_mut()
-                                        .context("GLM5 stage was not loaded")
-                                        .and_then(|model| model.copy_prefix(&gpu, from, to)),
-                                );
-                            }
-                            Command::Rewind(slots, done) => {
-                                let result = (|| {
-                                    let rank =
-                                        &mut model.as_mut().context("missing GLM5 stage")?.rank;
-                                    for (from, to) in slots {
-                                        rank.copy_recurrent(&gpu, from, to)?;
-                                    }
-                                    gpu.synchronize()
-                                })();
-                                let _ = done.send(result);
-                            }
-                            Command::Embed(ids, spans, done) => {
-                                let _ = done.send(
-                                    model
-                                        .as_mut()
-                                        .context("missing GLM5 stage")
-                                        .and_then(|model| model.embed(&gpu, &ids, &spans)),
-                                );
-                            }
-                            Command::Images(id, images, done) => {
-                                let _ = done.send(
-                                    model
-                                        .as_mut()
-                                        .context("missing GLM5 stage")
-                                        .and_then(|model| model.images(&gpu, id, images)),
-                                );
-                            }
-                            Command::RetainImages(live, done) => {
-                                let _ =
-                                    done.send(model.as_mut().context("missing GLM5 stage").map(
-                                        |model| model.images.retain(|id, _| live.contains(id)),
-                                    ));
-                            }
-                            Command::Propose(segments, embeddings, done) => {
-                                let _ = done.send(
-                                    model.as_mut().context("missing GLM5 stage").and_then(
-                                        |model| model.propose(&gpu, &segments, embeddings),
-                                    ),
-                                );
-                            }
-                            Command::Teach(lessons, embeddings, done) => {
-                                let _ = done.send(
-                                    model
-                                        .as_mut()
-                                        .context("missing GLM5 stage")
-                                        .and_then(|model| model.teach(&gpu, &lessons, embeddings)),
-                                );
-                            }
-                            Command::PeerSample(done) => {
-                                let _ = done.send(peer::sample(&gpu));
-                            }
-                            Command::VerifyPeer(remote, done) => {
-                                let _ = done.send(peer::verify(&gpu, &remote));
-                            }
-                            Command::ResidualSample(edge, done) => {
-                                let result = (|| {
-                                    let stage = model.as_mut().context("missing GLM5 stage")?;
-                                    let buffer = Arc::get_mut(&mut stage.residual)
-                                        .context("GLM5 residual is still in use")?;
-                                    peer::fill_residual(&gpu, buffer, edge)?;
-                                    Ok(stage.residual.clone())
-                                })();
-                                let _ = done.send(result);
-                            }
-                            Command::VerifyResidual(source, edge, done) => {
-                                let result = (|| {
-                                    let stage = model.as_mut().context("missing GLM5 stage")?;
-                                    let destination = Arc::get_mut(&mut stage.residual)
-                                        .context("GLM5 residual is still in use")?;
-                                    peer::verify_residual(&gpu, &source, destination, edge)
-                                })();
-                                drop(source);
-                                let _ = done.send(result);
-                            }
-                            Command::UseHost(done) => {
-                                let _ = done.send(
-                                    model
-                                        .as_mut()
-                                        .context("missing GLM5 stage")
-                                        .map(|stage| stage.transport = Transport::Host),
-                                );
-                            }
+                                draft_snapshot.as_deref(),
+                                vision.as_deref(),
+                            );
+                            let result = result.map(|(loaded, report)| {
+                                model = Some(loaded);
+                                report
+                            });
+                            let _ = done.send(result);
+                        }
+                        Command::Run(input, turn, done) => {
+                            let _ = done.send(
+                                model
+                                    .as_mut()
+                                    .context("GLM5 stage was not loaded")
+                                    .and_then(|model| model.run(&gpu, input, &turn)),
+                            );
+                        }
+                        Command::CopyPrefix(from, to, done) => {
+                            let _ = done.send(
+                                model
+                                    .as_mut()
+                                    .context("GLM5 stage was not loaded")
+                                    .and_then(|model| model.copy_prefix(&gpu, from, to)),
+                            );
+                        }
+                        Command::Rewind(slots, done) => {
+                            let result = (|| {
+                                let rank = &mut model.as_mut().context("missing GLM5 stage")?.rank;
+                                for (from, to) in slots {
+                                    rank.copy_recurrent(&gpu, from, to)?;
+                                }
+                                gpu.synchronize()
+                            })();
+                            let _ = done.send(result);
+                        }
+                        Command::Embed(ids, spans, direct, done) => {
+                            let _ = done.send(
+                                model
+                                    .as_mut()
+                                    .context("missing GLM5 stage")
+                                    .and_then(|model| model.embed(&gpu, &ids, &spans, direct)),
+                            );
+                        }
+                        Command::Images(id, images, done) => {
+                            let _ = done.send(
+                                model
+                                    .as_mut()
+                                    .context("missing GLM5 stage")
+                                    .and_then(|model| model.images(&gpu, id, images)),
+                            );
+                        }
+                        Command::RetainImages(live, done) => {
+                            let _ = done.send(
+                                model
+                                    .as_mut()
+                                    .context("missing GLM5 stage")
+                                    .map(|model| model.images.retain(|id, _| live.contains(id))),
+                            );
+                        }
+                        Command::Propose(segments, embeddings, done) => {
+                            let result = model
+                                .as_mut()
+                                .context("missing GLM5 stage")
+                                .and_then(|model| model.propose(&gpu, &segments, &embeddings));
+                            drop(embeddings);
+                            let _ = done.send(result);
+                        }
+                        Command::Teach(lessons, embeddings, done) => {
+                            let result = model
+                                .as_mut()
+                                .context("missing GLM5 stage")
+                                .and_then(|model| model.teach(&gpu, &lessons, &embeddings));
+                            drop(embeddings);
+                            let _ = done.send(result);
+                        }
+                        Command::SetLinks(incoming, draft, done) => {
+                            let _ = done.send(model.as_mut().context("missing GLM5 stage").map(
+                                |stage| {
+                                    stage.incoming = incoming;
+                                    stage.draft_link.route = draft;
+                                },
+                            ));
+                        }
+                        Command::PeerSample(done) => {
+                            let _ = done.send(peer::sample(&gpu));
+                        }
+                        Command::VerifyPeer(remote, done) => {
+                            let _ = done.send(peer::verify(&gpu, &remote));
+                        }
+                        Command::ResidualSample(edge, done) => {
+                            let result = (|| {
+                                let stage = model.as_mut().context("missing GLM5 stage")?;
+                                let buffer = Arc::get_mut(&mut stage.residual)
+                                    .context("GLM5 residual is still in use")?;
+                                peer::fill_residual(&gpu, buffer, edge)?;
+                                Ok(stage.residual.clone())
+                            })();
+                            let _ = done.send(result);
+                        }
+                        Command::VerifyResidual(source, edge, done) => {
+                            let result = (|| {
+                                let stage = model.as_mut().context("missing GLM5 stage")?;
+                                let destination = Arc::get_mut(&mut stage.residual)
+                                    .context("GLM5 residual is still in use")?;
+                                peer::verify_residual(&gpu, &source, destination, edge)
+                            })();
+                            drop(source);
+                            let _ = done.send(result);
+                        }
+                        Command::UseHost(done) => {
+                            let _ = done.send(
+                                model
+                                    .as_mut()
+                                    .context("missing GLM5 stage")
+                                    .map(|stage| stage.transport = Transport::Host),
+                            );
                         }
                     }
-                })?;
+                }
+            })?;
         let mut out = Self {
             tx: Some(tx),
             join: Some(join),
@@ -334,25 +345,30 @@ impl Drop for Owner {
 }
 
 fn verify_owners(owners: &[Owner], allow_host: bool) -> Result<Vec<bool>> {
-    let mut verified = Vec::new();
-    for (i, edge) in owners.windows(2).enumerate() {
-        let sample = edge[0]
-            .ask(Command::PeerSample)?
-            .recv()
-            .context("GLM5 source owner exited during peer probe")??;
-        let check = edge[1]
-            .ask(|done| Command::VerifyPeer(sample, done))?
-            .recv()
-            .context("GLM5 destination owner exited during peer probe")?;
-        verified.push(match check {
-            Ok(()) => true,
-            Err(e) if allow_host && e.is::<peer::Unusable>() => false,
-            Err(e) => {
-                return Err(e).with_context(|| format!("verify GLM5 peer edge {i} to {}", i + 1));
-            }
-        });
+    owners
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            verify_edge(&pair[0], &pair[1], allow_host)
+                .with_context(|| format!("verify GLM5 peer edge {i} to {}", i + 1))
+        })
+        .collect()
+}
+
+fn verify_edge(source: &Owner, dest: &Owner, allow_host: bool) -> Result<bool> {
+    let sample = source
+        .ask(Command::PeerSample)?
+        .recv()
+        .context("GLM5 source owner exited during peer probe")??;
+    match dest
+        .ask(|done| Command::VerifyPeer(sample, done))?
+        .recv()
+        .context("GLM5 destination owner exited during peer probe")?
+    {
+        Ok(()) => Ok(true),
+        Err(e) if allow_host && peer::access_unavailable(&e) => Ok(false),
+        Err(e) => Err(e),
     }
-    Ok(verified)
 }
 
 fn verify_resident_owners(owners: &[Owner], verified: &mut [bool], allow_host: bool) -> Result<()> {
@@ -371,7 +387,7 @@ fn verify_resident_owners(owners: &[Owner], verified: &mut [bool], allow_host: b
             .context("GLM5 destination owner exited during resident peer check")?;
         match check {
             Ok(()) => (),
-            Err(e) if allow_host && e.is::<peer::Unusable>() => {
+            Err(e) if allow_host && peer::access_unavailable(&e) => {
                 pair[0]
                     .ask(Command::UseHost)?
                     .recv()
@@ -425,7 +441,7 @@ impl Head {
 struct Stage {
     rank: Rank,
     embedding: Option<Embedding>,
-    lookup: Option<CudaSlice<u16>>,
+    lookup: Option<Arc<CudaSlice<u16>>>,
     head: Option<Head>,
     draft: Option<Mtp>,
     vision: Option<Encoder>,
@@ -434,6 +450,8 @@ struct Stage {
     residual: Arc<CudaSlice<f32>>,
     width: usize,
     transport: Transport,
+    incoming: Option<Link>,
+    draft_link: DraftLink,
 }
 
 impl Stage {
@@ -505,7 +523,7 @@ impl Stage {
             Self {
                 rank,
                 embedding,
-                lookup,
+                lookup: lookup.map(Arc::new),
                 head,
                 draft,
                 vision,
@@ -514,6 +532,8 @@ impl Stage {
                 residual,
                 width,
                 transport,
+                incoming: None,
+                draft_link: DraftLink::default(),
             },
             Residency {
                 placement: plan,
@@ -553,13 +573,26 @@ impl Stage {
                 }
             }
             Value::Residual(carry) => {
+                let link = self
+                    .incoming
+                    .as_ref()
+                    .context("missing GLM5 residual route")?;
                 ensure!(
-                    carry.len() == elements,
+                    carry.len() == elements && !link.route().is_peer(),
                     "wrong GLM5 residual transfer width"
                 );
                 gpu.stream.memcpy_htod(&carry, residual)?;
+                link.record(elements * size_of::<f32>());
             }
-            Value::Peer(carry) => peer::copy(gpu, &carry, residual, elements)?,
+            Value::Peer(carry) => {
+                let link = self
+                    .incoming
+                    .as_ref()
+                    .context("missing GLM5 residual route")?;
+                ensure!(link.route().is_peer(), "unexpected GLM5 peer residual");
+                peer::copy(gpu, &carry, residual, elements)?;
+                link.record(elements * size_of::<f32>());
+            }
             Value::Scores(_) => anyhow::bail!("scores reached another GLM5 stage"),
         }
         let sequences = turn
@@ -618,11 +651,18 @@ impl Stage {
         gpu.synchronize()
     }
 
-    fn embed(&mut self, gpu: &Gpu, ids: &[u32], spans: &[EmbedRows]) -> Result<Vec<u16>> {
-        let lookup = self
+    fn embed(
+        &mut self,
+        gpu: &Gpu,
+        ids: &[u32],
+        spans: &[EmbedRows],
+        direct: bool,
+    ) -> Result<Embeddings> {
+        let shared = self
             .lookup
             .as_mut()
             .context("GLM5 draft embedding workspace is missing")?;
+        let lookup = Arc::get_mut(shared).context("GLM5 draft embeddings still exported")?;
         let embedding = self.embedding.as_ref().context("missing GLM5 embedding")?;
         embedding.lookup(gpu, ids, lookup)?;
         let h = embedding.hidden_size();
@@ -639,7 +679,12 @@ impl Stage {
                 }
             }
         }
-        gpu.download_prefix(lookup, ids.len() * h)
+        let words = ids.len() * h;
+        if direct {
+            Ok(Embeddings::Peer(shared.clone(), words))
+        } else {
+            Ok(Embeddings::Host(gpu.download_prefix(lookup, words)?))
+        }
     }
 
     fn images(&mut self, gpu: &Gpu, id: RequestId, images: Vec<ImageInput>) -> Result<()> {
@@ -672,7 +717,7 @@ impl Stage {
         &mut self,
         gpu: &Gpu,
         segments: &[Segment],
-        embeddings: Vec<u16>,
+        embeddings: &Embeddings,
     ) -> Result<Vec<Option<u32>>> {
         let draft = self.draft.as_mut().context("GLM5 draft is missing")?;
         let head = self.head.as_mut().context("GLM5 head is missing")?;
@@ -686,7 +731,7 @@ impl Stage {
                 reset: false,
             })
             .collect::<Vec<_>>();
-        let normalized = draft.propose(gpu, &sequences, embeddings)?;
+        let normalized = draft.propose(gpu, &sequences, embeddings, &mut self.draft_link)?;
         head.output.score_normalized(
             gpu,
             &mut head.workspace,
@@ -697,10 +742,17 @@ impl Stage {
         head.greedy(gpu, segments.len())
     }
 
-    fn teach(&mut self, gpu: &Gpu, lessons: &[Lesson], embeddings: Vec<u16>) -> Result<()> {
+    fn teach(&mut self, gpu: &Gpu, lessons: &[Lesson], embeddings: &Embeddings) -> Result<()> {
         let draft = self.draft.as_mut().context("GLM5 draft is missing")?;
         let head = self.head.as_ref().context("GLM5 head is missing")?;
-        draft.teach(gpu, &head.output, &self.residual, lessons, embeddings)?;
+        draft.teach(
+            gpu,
+            &head.output,
+            &self.residual,
+            lessons,
+            embeddings,
+            &mut self.draft_link,
+        )?;
         gpu.synchronize()
     }
 }
@@ -710,6 +762,7 @@ pub struct Runner {
     active: BTreeMap<RequestId, (usize, usize)>,
     saved: BTreeMap<SnapshotKey, usize>,
     settings: Settings,
+    links: Links,
     pub residency: Vec<Residency>,
 }
 
@@ -841,15 +894,57 @@ impl Runner {
             .collect::<Result<Vec<_>>>()?;
         if settings.transport != Transport::Host {
             verify_resident_owners(&owners, &mut verified, allow_host)?;
-            for (stage, peer) in residency.iter_mut().zip(verified) {
+            for (stage, &peer) in residency.iter_mut().zip(&verified) {
                 stage.peer_outgoing = peer;
             }
+        }
+        let route = |direct| {
+            if direct {
+                Route::Peer
+            } else if allow_host {
+                Route::HostFallback
+            } else {
+                Route::Host
+            }
+        };
+        let last = owners.len() - 1;
+        let mut routes = verified
+            .into_iter()
+            .enumerate()
+            .map(|(src, direct)| ((src, src + 1), route(direct)))
+            .collect::<BTreeMap<_, _>>();
+        if last > 1 && settings.draft_snapshot.is_some() {
+            let direct = settings.transport != Transport::Host
+                && verify_edge(&owners[0], &owners[last], allow_host)
+                    .context("verify GLM5 draft embedding edge")?;
+            routes.insert((0, last), route(direct));
+        }
+        let links = Links::new(routes);
+        for (index, owner) in owners.iter().enumerate() {
+            owner
+                .ask(|done| {
+                    Command::SetLinks(
+                        index
+                            .checked_sub(1)
+                            .and_then(|src| links.get(src, index))
+                            .cloned(),
+                        if index == last && settings.draft_snapshot.is_some() {
+                            links.get(0, index).cloned()
+                        } else {
+                            None
+                        },
+                        done,
+                    )
+                })?
+                .recv()
+                .context("GLM5 owner exited while binding routes")??;
         }
         Ok(Self {
             owners,
             active: BTreeMap::new(),
             saved: BTreeMap::new(),
             settings,
+            links,
             residency,
         })
     }
@@ -946,12 +1041,20 @@ impl Runner {
             .context("GLM5 image owner exited during encode")?
     }
 
-    fn embed(&self, ids: Vec<u32>, spans: Vec<EmbedRows>) -> Result<Vec<u16>> {
+    pub fn transport_links(&self) -> &Links {
+        &self.links
+    }
+
+    fn embed(&self, ids: Vec<u32>, spans: Vec<EmbedRows>) -> Result<Embeddings> {
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Embeddings::Host(Vec::new()));
         }
+        let direct = self
+            .links
+            .get(0, self.owners.len() - 1)
+            .is_some_and(|link| link.route().is_peer());
         self.owners[0]
-            .ask(|done| Command::Embed(ids, spans, done))?
+            .ask(|done| Command::Embed(ids, spans, direct, done))?
             .recv()
             .context("GLM5 embedding owner exited")?
     }

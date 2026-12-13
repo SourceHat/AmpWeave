@@ -352,6 +352,42 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
         out.scalar(name, number.load(Relaxed));
     }
     out.scalar("draft_depth_tokens", m.draft_depth() as u64);
+    let links = m.transport_links();
+    if links.iter().next().is_some() {
+        use ampweave_core::transport::Route;
+        let mut peer_edges = 0;
+        let mut fallbacks = 0;
+        let mut peer_bytes = 0u64;
+        let mut host_bytes = 0u64;
+        let samples = links.iter().map(|((src, dst), link)| {
+            let bytes = link.bytes();
+            let route = match link.route() {
+                Route::Peer => {
+                    peer_edges += 1;
+                    peer_bytes = peer_bytes.saturating_add(bytes);
+                    "peer"
+                }
+                Route::Host | Route::HostFallback => {
+                    host_bytes = host_bytes.saturating_add(bytes);
+                    if link.route() == Route::HostFallback {
+                        fallbacks += 1;
+                        "unavailable"
+                    } else {
+                        "host"
+                    }
+                }
+            };
+            (
+                format!("{{source=\"{src}\",destination=\"{dst}\",route=\"{route}\"}}"),
+                bytes,
+            )
+        });
+        out.family("transport_link_bytes_total", samples);
+        out.scalar("transport_peer_edges", peer_edges);
+        out.scalar("transport_fallback_edges", fallbacks);
+        out.scalar("transport_peer_bytes_total", peer_bytes);
+        out.scalar("transport_host_bytes_total", host_bytes);
+    }
     let (page_size, pages_by_state) = m.kv_pages();
     out.family(
         "length_stops_total",

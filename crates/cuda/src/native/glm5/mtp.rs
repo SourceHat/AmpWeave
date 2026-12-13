@@ -3,6 +3,7 @@ use super::{
     super::Gpu,
     draft::{Block, Workspace},
     edge::{HiddenWorkspace, Output},
+    peer::{DraftLink, Embeddings},
     sparse::{Batch, Cache, Precision, Sequence},
 };
 use ampweave_core::{ampweave::PAGE, glm5::draft::Pack, scheduler::PageIds};
@@ -75,7 +76,8 @@ impl Mtp {
         &mut self,
         gpu: &Gpu,
         sequences: &[Sequence<'_>],
-        embeddings: Vec<u16>,
+        embeddings: &Embeddings,
+        link: &mut DraftLink,
     ) -> Result<&CudaSlice<u16>> {
         let batch = Batch::new(gpu, self.pool, sequences)?;
         ensure!(
@@ -84,7 +86,7 @@ impl Mtp {
             "invalid GLM5 MTP proposal batch"
         );
         let w = self.width;
-        gpu.stream.memcpy_htod(&embeddings, &mut self.embedding)?;
+        link.copy(gpu, embeddings, &mut self.embedding, batch.rows() * w)?;
         for (i, seq) in sequences.iter().enumerate() {
             let carry = self
                 .carry
@@ -109,7 +111,8 @@ impl Mtp {
         output: &Output,
         residual: &CudaSlice<f32>,
         lessons: &[Lesson],
-        embeddings: Vec<u16>,
+        embeddings: &Embeddings,
+        link: &mut DraftLink,
     ) -> Result<()> {
         let select = lessons
             .iter()
@@ -179,7 +182,7 @@ impl Mtp {
         );
         if draft_row > 0 {
             let batch = Batch::new(gpu, self.pool, &sequences)?;
-            gpu.stream.memcpy_htod(&embeddings, &mut self.embedding)?;
+            link.copy(gpu, embeddings, &mut self.embedding, draft_row * w)?;
             self.model.cache_only(
                 gpu,
                 &mut self.work,

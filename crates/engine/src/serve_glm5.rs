@@ -172,6 +172,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         move |chat, rx, metrics| {
             metrics.report_startup(StartupStage::Weights, None);
             let mut model = Runner::load(&devices, checked, settings)?;
+            metrics.set_transport_links(model.transport_links());
             metrics.report_startup(StartupStage::Warmup, None);
             model.warmup(end[0])?;
             eprintln!(

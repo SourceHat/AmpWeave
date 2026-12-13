@@ -6,13 +6,24 @@ use ampweave_core::{
     scheduler::Scheduler,
     sha256,
 };
-use ampweave_cuda::native::mimo::{rank::Limits, runner::Runner, serving::Serving};
+use ampweave_cuda::native::mimo::{
+    rank::Limits,
+    runner::{Runner, Transport},
+    serving::Serving,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
 };
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Link {
+    Auto,
+    P2p,
+    Host,
+}
 
 #[derive(clap::Args)]
 pub(super) struct Args {
@@ -30,6 +41,9 @@ pub(super) struct Args {
     /// Use the original first MOPD head for one greedy proposal.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
     mtp_depth: u8,
+    /// Verify and use peer copies per link; require all links with p2p.
+    #[arg(long, value_enum, default_value = "auto")]
+    transport: Link,
     /// Load the checkpoint's original image tower.
     #[arg(long)]
     vision: bool,
@@ -102,6 +116,11 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         };
         devices.len()
     ];
+    let transport = match args.transport {
+        Link::Auto => Transport::Auto,
+        Link::P2p => Transport::P2p,
+        Link::Host => Transport::Host,
+    };
     super::serve_http(
         SocketAddr::new(args.host, args.port),
         token,
@@ -112,7 +131,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         chat,
         move |chat, rx, metrics| {
             metrics.report_startup(StartupStage::Weights, None);
-            let runner = Runner::load_with_vision(&devices, pack, limits, &budgets, vision)?;
+            let runner =
+                Runner::load_with_transport(&devices, pack, limits, &budgets, vision, transport)?;
+            metrics.set_transport_links(runner.transport_links());
             let model = Serving::new(runner, a.max_running, a.max_context);
             metrics.report_startup(StartupStage::Warmup, None);
             model.warmup(end[0])?;
