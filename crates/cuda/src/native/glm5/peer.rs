@@ -158,6 +158,13 @@ pub(in crate::native) fn copy<T: DeviceRepr>(
     dest: &mut CudaSlice<T>,
     count: usize,
 ) -> Result<()> {
+    ensure!(
+        Arc::ptr_eq(dest.stream(), &gpu.stream),
+        "peer copy does not own the destination stream"
+    );
+    // The source kernel writes into another stream's allocation. Finish
+    // destination allocation, initialization and prior reads before writing.
+    gpu.synchronize()?;
     let result =
         enqueue_write(gpu, source, dest, count).and_then(|_| Ok(source.stream().synchronize()?));
     let restore = gpu.ctx.bind_to_thread().map_err(anyhow::Error::from);

@@ -88,9 +88,6 @@ pub(super) fn copy_device<T: DeviceRepr>(
         }
         g.stream.memcpy_dtod(&x.slice(..n), &mut dst)?;
     } else {
-        // The destination's stream-ordered allocation must finish before
-        // the copy kernel on the source device can write into it.
-        g.synchronize()?;
         peer::copy(g, x, &mut dst, n)?;
     }
     Ok(dst)
