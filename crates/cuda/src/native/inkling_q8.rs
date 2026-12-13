@@ -825,6 +825,19 @@ impl AttentionScratch {
 
     /// Attend directly to pooled selections, reusing the predecoded window when available.
     #[allow(clippy::too_many_arguments)]
+    /// Run selected-pool Q8 attention without optional serving scratch.
+    pub fn attend_selected_pools(
+        &mut self,
+        gpu: &Gpu,
+        cache: &mut Q8,
+        query: &CudaSlice<u16>,
+        output: &mut CudaSlice<u16>,
+        q_heads: usize,
+        selection: &Selection<'_>,
+    ) -> Result<()> {
+        self.attend_selected(gpu, cache, query, output, q_heads, selection, None, None)
+    }
+
     pub(in crate::native) fn attend_selected(
         &mut self,
         gpu: &Gpu,

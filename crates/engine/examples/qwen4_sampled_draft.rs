@@ -123,6 +123,7 @@ mod native {
                         Some(verification::CompactState {
                             temperature: self.temperature,
                             top_p: self.top_p,
+                            top_k: None,
                             rng: self.rng[w.id as usize].clone(),
                         })
                     })
@@ -161,6 +162,7 @@ mod native {
                             lane,
                             temperature: self.temperature,
                             top_p: self.top_p,
+                            top_k: None,
                             rng: self.rng[batch.items[lane.index].id as usize].clone(),
                         })
                         .collect::<Vec<_>>();

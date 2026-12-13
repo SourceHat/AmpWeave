@@ -159,8 +159,8 @@ fn main() -> Result<()> {
             let query = dense(qh * d, 1835 ^ change)?;
             let mut out = gpu.zeros(rows * qh * d)?;
             let start = Instant::now();
-            let selection = indexer.select(&gpu, &mut w, &index_cache, &span, 0..rows)?;
-            attention.attend_selected(&gpu, &mut cache, &query, &mut out, qh, &selection)?;
+            let selection = indexer.select(&gpu, &mut w, &index_cache, &span, 0..rows, None)?;
+            attention.attend_selected_pools(&gpu, &mut cache, &query, &mut out, qh, &selection)?;
             gpu.synchronize()?;
             writeln!(stdout, "{:.6}", start.elapsed().as_secs_f64() * 1e3)?;
             for ids in selection.inspect_pools(&gpu)? {
