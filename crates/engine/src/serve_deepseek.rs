@@ -29,6 +29,9 @@ pub(super) struct Args {
     model_dir: PathBuf,
     #[arg(long)]
     engram_dir: PathBuf,
+    /// Use the December 14 prompt encoding with literal user and tool text.
+    #[arg(long)]
+    prompt_1214: bool,
     /// Ordered GPU UUIDs, defaulting to CUDA_VISIBLE_DEVICES.
     #[arg(long)]
     device: Vec<String>,
@@ -83,7 +86,11 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     }
     let config = fs::read(args.model_dir.join("config.json"))?;
     let special: Special = serde_json::from_slice(&config)?;
-    let chat = ChatTokenizer::load_deepseek41(&args.model_dir)?;
+    let chat = if args.prompt_1214 {
+        ChatTokenizer::load_deepseek41_1214(&args.model_dir)?
+    } else {
+        ChatTokenizer::load_deepseek41(&args.model_dir)?
+    };
     ensure!(
         chat.id(deepseek41::BOS) == Some(special.bos_token_id)
             && chat.id(deepseek41::EOS) == Some(special.eos_token_id),
@@ -127,6 +134,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         &chat.tokenizer_sha256,
         &chat.template_sha256,
         d,
+        args.prompt_1214,
     ))?);
     super::serve_http(
         SocketAddr::new(args.host, args.port),

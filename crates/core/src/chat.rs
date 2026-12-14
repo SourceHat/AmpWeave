@@ -132,11 +132,13 @@ enum ChatStyle {
     Glm5,
     Mimo,
     Deepseek41,
+    Deepseek41_1214,
     Hy4,
 }
 
 pub struct ChatTokenizer {
     tokenizer: Tokenizer,
+    literal_tokenizer: Option<Tokenizer>,
     text_boundaries: TextBoundaries,
     byte_pieces: Option<BytePieces>,
     env: Environment<'static>,
@@ -217,6 +219,10 @@ impl ChatTokenizer {
         Self::load_inner(dir, ChatStyle::Deepseek41, None)
     }
 
+    pub fn load_deepseek41_1214(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Deepseek41_1214, None)
+    }
+
     pub fn load_hy4(dir: &Path) -> Result<Self> {
         Self::load_inner(dir, ChatStyle::Hy4, None)
     }
@@ -238,7 +244,14 @@ impl ChatTokenizer {
     }
 
     pub fn is_deepseek41(&self) -> bool {
-        self.style == ChatStyle::Deepseek41
+        matches!(
+            self.style,
+            ChatStyle::Deepseek41 | ChatStyle::Deepseek41_1214
+        )
+    }
+
+    pub fn is_deepseek41_1214(&self) -> bool {
+        self.style == ChatStyle::Deepseek41_1214
     }
 
     pub fn is_hy4(&self) -> bool {
@@ -253,6 +266,7 @@ impl ChatTokenizer {
                 | ChatStyle::Glm5
                 | ChatStyle::Mimo
                 | ChatStyle::Deepseek41
+                | ChatStyle::Deepseek41_1214
                 | ChatStyle::Hy4
         )
     }
@@ -303,7 +317,7 @@ impl ChatTokenizer {
         let config: Value = serde_json::from_slice(
             &fs::read(dir.join("tokenizer_config.json")).context("read tokenizer_config.json")?,
         )?;
-        let template = if style == ChatStyle::Deepseek41 {
+        let template = if matches!(style, ChatStyle::Deepseek41 | ChatStyle::Deepseek41_1214) {
             None
         } else {
             Some(match fs::read_to_string(dir.join("chat_template.jinja")) {
@@ -347,6 +361,18 @@ impl ChatTokenizer {
             env.add_template_owned("chat", render_template)?;
         }
         let tokenizer = Tokenizer::from_bytes(&raw).map_err(|e| anyhow!("tokenizer: {e}"))?;
+        let literal_tokenizer = if style == ChatStyle::Deepseek41_1214 {
+            let mut spec: Value = serde_json::from_slice(&raw)?;
+            spec["added_tokens"] = json!([]);
+            spec["padding"] = Value::Null;
+            spec["truncation"] = Value::Null;
+            Some(
+                Tokenizer::from_bytes(serde_json::to_vec(&spec)?)
+                    .map_err(|e| anyhow!("literal tokenizer: {e}"))?,
+            )
+        } else {
+            None
+        };
         if let Some(archive) = gguf {
             ensure!(
                 archive.string("tokenizer.ggml.model")?.as_deref() == Some("gpt2")
@@ -389,6 +415,7 @@ impl ChatTokenizer {
             text_boundaries: TextBoundaries::detect(&tokenizer, &raw),
             byte_pieces: BytePieces::load(&tokenizer),
             tokenizer,
+            literal_tokenizer,
             env,
             tokenizer_sha256: sha256(&raw),
             template_sha256: sha256(
@@ -419,7 +446,13 @@ impl ChatTokenizer {
     ) -> Result<String> {
         ensure!(!messages.is_empty(), "messages must not be empty");
         if self.is_deepseek41() {
-            return deepseek41::render(messages, tools, qwen_effort);
+            return Ok(deepseek41::render(
+                messages,
+                tools,
+                qwen_effort,
+                self.is_deepseek41_1214(),
+            )?
+            .text);
         }
         let mut messages: Vec<_> = messages
             .iter()
@@ -509,6 +542,42 @@ impl ChatTokenizer {
             .map_err(|err| anyhow!("tokenizer: {err}"))?
             .get_ids()
             .to_vec())
+    }
+
+    pub fn encode_deepseek41_1214(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        effort: Option<&str>,
+    ) -> Result<(String, Vec<u32>)> {
+        let literal = self
+            .literal_tokenizer
+            .as_ref()
+            .context("expected the DeepSeek 1214 tokenizer")?;
+        let prompt = deepseek41::render(messages, tools, effort, true)?;
+        let mut ids = Vec::new();
+        let mut cursor = 0;
+        let append_literal = |ids: &mut Vec<_>, text: &str| -> Result<()> {
+            if !text.is_empty() {
+                ids.extend_from_slice(
+                    literal
+                        .encode_fast(text, false)
+                        .map_err(|e| anyhow!("literal tokenizer: {e}"))?
+                        .get_ids(),
+                );
+            }
+            Ok(())
+        };
+        for (start, token) in prompt.controls {
+            append_literal(&mut ids, &prompt.text[cursor..start])?;
+            ids.push(
+                self.id(token)
+                    .context("missing DeepSeek 1214 control token")?,
+            );
+            cursor = start + token.len();
+        }
+        append_literal(&mut ids, &prompt.text[cursor..])?;
+        Ok((prompt.text, ids))
     }
 
     pub fn text_boundaries(&self) -> &TextBoundaries {

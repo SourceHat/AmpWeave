@@ -1057,6 +1057,9 @@ async fn submit(
             Input::Inkling { messages, effort } => {
                 encode_inkling(tokenizer, messages, &tools, &effort, encode)
             }
+            Input::Chat(messages) if tokenizer.is_deepseek41_1214() => tokenizer
+                .encode_deepseek41_1214(&messages, &tools, qwen_effort)
+                .map(|(_, ids)| (ids.into(), Vec::new())),
             Input::Chat(messages) => Ok((
                 encode(&tokenizer.render_chat(&messages, &tools, qwen_effort)?)?,
                 Vec::new(),

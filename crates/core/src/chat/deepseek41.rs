@@ -34,11 +34,16 @@ impl Turn<'_> {
     }
 }
 
-fn last_instruction(turns: &[Turn<'_>]) -> Option<usize> {
+fn last_instruction(turns: &[Turn<'_>], format_1214: bool) -> Option<usize> {
     turns
         .iter()
         .enumerate()
         .rfind(|(i, t)| {
+            if format_1214
+                && matches!(t, Turn::User(parts) if parts.iter().all(|m| m.role == "tool"))
+            {
+                return false;
+            }
             matches!(t.role(), "user" | "developer") || (*i > 0 && t.role() == "system")
         })
         .map(|(i, _)| i)
@@ -57,7 +62,8 @@ pub(super) fn render(
     messages: &[Message],
     tools: &[Value],
     effort: Option<&str>,
-) -> Result<String> {
+    format_1214: bool,
+) -> Result<Prompt> {
     ensure!(!messages.is_empty(), "messages must not be empty");
     let mut turns = Vec::new();
     let tool_system = Message::text("system", "");
@@ -77,7 +83,7 @@ pub(super) fn render(
     let thinking = effort.is_some();
     let keep_reasoning = !tools.is_empty();
     if thinking && !keep_reasoning {
-        let tail = last_instruction(&turns);
+        let tail = last_instruction(&turns, format_1214);
         let mut index = 0;
         turns.retain(|t| {
             let keep = t.role() != "developer" || tail.is_some_and(|tail| index >= tail);
@@ -85,8 +91,9 @@ pub(super) fn render(
             keep
         });
     }
-    let tail = last_instruction(&turns);
-    let mut out = BOS.to_owned();
+    let tail = last_instruction(&turns, format_1214);
+    let mut out = Prompt::default();
+    out.control(BOS);
     let mut first_system = true;
     let mut previous_calls: &[super::ToolCall] = &[];
     if let Some(effort) = effort {
@@ -100,7 +107,7 @@ pub(super) fn render(
                 .filter(|x| (1..=100).contains(x))
                 .context("invalid DeepSeek reasoning effort")?,
         };
-        out.push_str(SYSTEM);
+        out.control(SYSTEM);
         write!(
             out,
             "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n",
@@ -109,7 +116,7 @@ pub(super) fn render(
     for (index, turn) in turns.iter().enumerate() {
         match turn {
             Turn::User(parts) => {
-                out.push_str(USER);
+                out.control(USER);
                 let mut results = parts
                     .iter()
                     .copied()
@@ -143,7 +150,7 @@ pub(super) fn render(
                 match m.role.as_str() {
                     "system" => {
                         if !thinking || index > 0 {
-                            out.push_str(SYSTEM);
+                            out.control(SYSTEM);
                         }
                         out.push_str(text);
                         if first_system && !tools.is_empty() {
@@ -154,20 +161,20 @@ pub(super) fn render(
                     }
                     "developer" => {
                         ensure!(!text.is_empty(), "DeepSeek developer content is required");
-                        out.push_str(USER);
+                        out.control(USER);
                         out.push_str(text);
                     }
                     "assistant" => {
                         if thinking && (keep_reasoning || tail.is_none_or(|i| index > i)) {
-                            out.push_str(m.reasoning_content.as_deref().unwrap_or(""));
-                            out.push_str("</think>");
+                            out.assistant(m.reasoning_content.as_deref().unwrap_or(""));
+                            out.control("</think>");
                         }
-                        out.push_str(text);
+                        out.assistant(text);
                         if !m.tool_calls.is_empty() {
                             append_calls(&mut out, &m.tool_calls)?;
                             previous_calls = &m.tool_calls;
                         }
-                        out.push_str(EOS);
+                        out.control(EOS);
                     }
                     _ => unreachable!("roles were validated"),
                 }
@@ -177,8 +184,8 @@ pub(super) fn render(
         if (matches!(role, "user" | "developer") || (index > 0 && role == "system"))
             && turns.get(index + 1).is_none_or(|t| t.role() == "assistant")
         {
-            out.push_str(ASSISTANT);
-            out.push_str(
+            out.control(ASSISTANT);
+            out.control(
                 if thinking && (keep_reasoning || tail.is_none_or(|i| index >= i)) {
                     "<think>"
                 } else {
@@ -190,12 +197,72 @@ pub(super) fn render(
     Ok(out)
 }
 
-fn append_calls(out: &mut String, calls: &[super::ToolCall]) -> Result<()> {
-    write!(out, "\n\n{CALLS_OPEN}")?;
+#[derive(Default)]
+pub(super) struct Prompt {
+    pub text: String,
+    pub controls: Vec<(usize, &'static str)>,
+}
+
+impl Write for Prompt {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.push_str(text);
+        Ok(())
+    }
+}
+
+impl Prompt {
+    fn push_str(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn push(&mut self, ch: char) {
+        self.text.push(ch);
+    }
+
+    fn control(&mut self, token: &'static str) {
+        self.controls.push((self.text.len(), token));
+        self.push_str(token);
+    }
+
+    fn with_controls(&mut self, mut text: &str, tokens: &[&'static str]) {
+        while let Some((start, token)) = tokens
+            .iter()
+            .filter_map(|&token| text.find(token).map(|index| (index, token)))
+            .min_by_key(|(index, _)| *index)
+        {
+            self.push_str(&text[..start]);
+            self.control(token);
+            text = &text[start + token.len()..];
+        }
+        self.push_str(text);
+    }
+
+    fn assistant(&mut self, text: &str) {
+        self.with_controls(
+            text,
+            &[
+                "<\u{ff5c}/polygon\u{ff5c}>",
+                "<\u{ff5c}polygon\u{ff5c}>",
+                "<\u{ff5c}/point\u{ff5c}>",
+                "<\u{ff5c}point\u{ff5c}>",
+                "<\u{ff5c}/box\u{ff5c}>",
+                "<\u{ff5c}box\u{ff5c}>",
+                "<\u{ff5c}/ref\u{ff5c}>",
+                "<\u{ff5c}ref\u{ff5c}>",
+            ],
+        );
+    }
+}
+
+fn append_calls(out: &mut Prompt, calls: &[super::ToolCall]) -> Result<()> {
+    out.push_str("\n\n");
+    out.with_controls(CALLS_OPEN, &[DSML]);
     for call in calls {
         let name = &call.function.name;
         ensure!(super::valid_name(name), "invalid DeepSeek function name");
-        writeln!(out, "\n{INVOKE_OPEN}{name}\">")?;
+        out.push('\n');
+        out.with_controls(INVOKE_OPEN, &[DSML]);
+        write!(out, "{name}\">\n")?;
         let arguments: Value = serde_json::from_str(&call.function.arguments)?;
         let arguments = arguments
             .as_object()
@@ -208,22 +275,25 @@ fn append_calls(out: &mut String, calls: &[super::ToolCall]) -> Result<()> {
             if i != 0 {
                 out.push('\n');
             }
-            match value.as_str() {
-                Some(s) => write!(out, "{PARAM_OPEN}{key}\" string=\"true\">{s}{PARAM_CLOSE}")?,
-                None => write!(
-                    out,
-                    "{PARAM_OPEN}{key}\" string=\"false\">{}{PARAM_CLOSE}",
-                    json(value)?
-                )?,
+            out.with_controls(PARAM_OPEN, &[DSML]);
+            out.assistant(key);
+            write!(out, "\" string=\"{}\">", value.is_string())?;
+            if let Some(text) = value.as_str() {
+                out.assistant(text);
+            } else {
+                out.assistant(&json(value)?);
             }
+            out.with_controls(PARAM_CLOSE, &[DSML]);
         }
-        write!(out, "\n{INVOKE_CLOSE}")?;
+        out.push('\n');
+        out.with_controls(INVOKE_CLOSE, &[DSML]);
     }
-    write!(out, "\n{CALLS_CLOSE}")?;
+    out.push('\n');
+    out.with_controls(CALLS_CLOSE, &[DSML]);
     Ok(())
 }
 
-fn append_tools(out: &mut String, tools: &[Value]) -> Result<()> {
+fn append_tools(out: &mut Prompt, tools: &[Value]) -> Result<()> {
     let tool_schemas = tools
         .iter()
         .map(|tool| {
@@ -232,8 +302,7 @@ fn append_tools(out: &mut String, tools: &[Value]) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?
         .join("\n");
-    write!(
-        out,
+    let instructions = format!(
         r#"## Tools
 
 You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "{CALLS_OPEN}" block like the following:
@@ -256,10 +325,10 @@ Otherwise, output directly after </think> with tool calls or final response.
 
 ### Available Tool Schemas
 
-{tool_schemas}
-
-You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
 "#
-    )?;
+    );
+    out.with_controls(&instructions, &[DSML, "<think>", "</think>"]);
+    out.push_str(&tool_schemas);
+    out.push_str("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
     Ok(())
 }

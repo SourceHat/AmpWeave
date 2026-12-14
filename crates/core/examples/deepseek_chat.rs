@@ -14,12 +14,24 @@ struct Case {
 }
 
 fn main() -> Result<()> {
-    let model = env::args_os().nth(1).context("expected model directory")?;
-    let chat = ChatTokenizer::load_deepseek41(Path::new(&model))?;
+    let mut args = env::args_os().skip(1);
+    let model = args.next().context("expected model directory")?;
+    let chat = if args.next().is_some_and(|s| s == "--1214") {
+        ChatTokenizer::load_deepseek41_1214(Path::new(&model))?
+    } else {
+        ChatTokenizer::load_deepseek41(Path::new(&model))?
+    };
     let cases: Vec<Case> = serde_json::from_reader(io::stdin().lock())?;
     let out = cases
         .into_iter()
         .map(|case| {
+            if chat.is_deepseek41_1214() {
+                return chat.encode_deepseek41_1214(
+                    &case.messages,
+                    &case.tools,
+                    case.effort.as_deref(),
+                );
+            }
             let text = chat.render_chat(&case.messages, &case.tools, case.effort.as_deref())?;
             let ids = chat.encode(&text)?;
             Ok((text, ids))
