@@ -309,7 +309,17 @@ impl AttentionLayout {
         for l in &self.layers {
             let root = format!("layers.{}.attn", l.layer);
             let mut matrix = |suffix: &str, k, n| -> Result<()> {
-                LinearSpec::inspect(weights, &format!("{root}.{suffix}"), k, n)?;
+                let name = format!("{root}.{suffix}");
+                if suffix == "indexer.wk" && weights.tensors.contains_key(&format!("{name}.weight"))
+                {
+                    ensure!(
+                        !weights.tensors.contains_key(&format!("{name}.trellis")),
+                        "ambiguous DeepSeek index key projection"
+                    );
+                    weights.require(&format!("{name}.weight"), Dtype::Bf16, &[n, k])?;
+                } else {
+                    LinearSpec::inspect(weights, &name, k, n)?;
+                }
                 checked += 1;
                 Ok(())
             };

@@ -2,9 +2,13 @@ use super::{
     Gpu, ResidualBatch, ResidualNorm,
     projection::{Cast, cast},
 };
-use crate::native::{exl3::PackedLinear, glm5::edge::Embedding};
-use ampweave_core::{deepseek::ResidualLayout, model::WeightArchive};
+use crate::native::{exl3::PackedLinear, glm5::edge::Embedding, inkling::loader::Stager};
+use ampweave_core::{
+    deepseek::ResidualLayout,
+    model::{Dtype, WeightArchive},
+};
 use anyhow::{Result, ensure};
+use cudarc::driver::CudaSlice;
 
 pub struct Input {
     embed: Embedding,
@@ -51,20 +55,46 @@ impl Input {
 
 pub struct Output {
     norm: ResidualNorm,
-    head: PackedLinear,
+    head: VocabularyHead,
     vocab: usize,
     hidden: usize,
+}
+
+enum VocabularyHead {
+    Packed(PackedLinear),
+    Bf16(CudaSlice<u16>),
 }
 
 impl Output {
     pub fn load(gpu: &Gpu, weights: &WeightArchive, layout: ResidualLayout) -> Result<Self> {
         let hidden = layout.hidden();
         let vocab = vocabulary(weights, layout)?;
-        let head = PackedLinear::load_streamed(gpu, weights, "head", hidden, vocab)?;
         ensure!(
-            head.supports_direct(),
-            "unsupported packed DeepSeek vocabulary projection"
+            !weights.tensors.contains_key("head.bias"),
+            "unsupported DeepSeek vocabulary bias"
         );
+        let head = if weights.tensors.contains_key("head.weight") {
+            ensure!(
+                !weights.tensors.contains_key("head.trellis"),
+                "ambiguous DeepSeek vocabulary projection"
+            );
+            weights.require("head.weight", Dtype::Bf16, &[vocab, hidden])?;
+            let bytes = weights.tensor("head.weight")?.byte_len().try_into()?;
+            let mut reader = weights.open_tensor("head.weight")?;
+            let mut stager = Stager::new(gpu)?;
+            let buffer = stager.upload(&mut reader, bytes, |_| Ok(()))?;
+            if !gpu.staging.is_active() {
+                gpu.synchronize()?;
+            }
+            VocabularyHead::Bf16(buffer)
+        } else {
+            let packed = PackedLinear::load_streamed(gpu, weights, "head", hidden, vocab)?;
+            ensure!(
+                packed.supports_direct(),
+                "unsupported packed DeepSeek vocabulary projection"
+            );
+            VocabularyHead::Packed(packed)
+        };
         Ok(Self {
             norm: ResidualNorm::load(gpu, weights, layout)?,
             head,
@@ -140,12 +170,25 @@ impl Output {
             rows > 0 && rows <= 128 && input.len() == count,
             "invalid DeepSeek vocabulary input"
         );
-        let mut half = unsafe { gpu.overwritten(count)? };
-        cast(gpu, input, &mut half, count, Cast::Bf16ToHalf)?;
         let mut logits = unsafe { gpu.overwritten(rows * self.vocab)? };
-        let mut partial = unsafe { gpu.overwritten::<f32>(self.head.score_workspace(rows))? };
-        self.head
-            .score_mul1(gpu, &half, &mut logits, &mut partial, rows)?;
+        match &self.head {
+            VocabularyHead::Bf16(weights) => {
+                gpu.gemm(
+                    input,
+                    weights,
+                    &mut logits,
+                    (rows, self.hidden, self.vocab),
+                    false,
+                    true,
+                )?;
+            }
+            VocabularyHead::Packed(packed) => {
+                let mut half = unsafe { gpu.overwritten(count)? };
+                cast(gpu, input, &mut half, count, Cast::Bf16ToHalf)?;
+                let mut partial = unsafe { gpu.overwritten::<f32>(packed.score_workspace(rows))? };
+                packed.score_mul1(gpu, &half, &mut logits, &mut partial, rows)?;
+            }
+        }
         Ok(logits)
     }
 }
