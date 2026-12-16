@@ -169,7 +169,7 @@ impl Draft {
             );
         }
         let last = format!("mtp.{}", d.layers - 1);
-        let bias = format!("{last}.markov_head.head.weight");
+        let [embed, bias] = d.markov_weights(a)?;
         let mut words = a.read_u16(&bias)?;
         if a.tensor(&bias)?.dtype == Dtype::F16 {
             // The incumbent loads the F16 file into its model's BF16 head.
@@ -182,8 +182,7 @@ impl Draft {
             combine_norm: g.upload(&a.read_u16("mtp.0.main_norm.weight")?)?,
             epsilon: residual.norm_epsilon(),
             final_norm: ResidualNorm::load_named(g, a, residual, &format!("{last}.norm.weight"))?,
-            transition_embed: g
-                .upload(&a.read_u16(&format!("{last}.markov_head.embed.weight"))?)?,
+            transition_embed: g.upload(&a.read_u16(&embed)?)?,
             transition_head: g.upload(&words)?,
             layers,
             rotary,

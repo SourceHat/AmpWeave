@@ -53,6 +53,22 @@ pub struct DraftRequest {
     pub position: usize,
 }
 
+fn markov_weights(archive: &WeightArchive, last: &str) -> Result<[String; 2]> {
+    // The EXL3 converter renames these two unquantized matrices.
+    let original = ["embed", "head"].map(|name| format!("{last}.markov_head.{name}.weight"));
+    let packed = ["markov_w1", "markov_w2"].map(|name| format!("{last}.markov_head.{name}.weight"));
+    let present = |names: &[String; 2]| {
+        names
+            .each_ref()
+            .map(|key| archive.tensors.contains_key(key))
+    };
+    match (present(&original), present(&packed)) {
+        ([true, true], [false, false]) => Ok(original),
+        ([false, false], [true, true]) => Ok(packed),
+        _ => anyhow::bail!("unsupported DSpark Markov tensor names"),
+    }
+}
+
 impl DraftLayout {
     pub fn inspect(dir: &Path, archive: &WeightArchive) -> Result<Self> {
         Self::inspect_with_attention(dir, archive, &AttentionLayout::open(dir)?)
@@ -102,12 +118,9 @@ impl DraftLayout {
         archive.require("mtp.0.main_norm.weight", Dtype::Bf16, &[h])?;
         let last = format!("mtp.{}", layers - 1);
         archive.require(&format!("{last}.norm.weight"), Dtype::Bf16, &[h])?;
-        archive.require(
-            &format!("{last}.markov_head.embed.weight"),
-            Dtype::Bf16,
-            &[c.vocab_size, c.dspark_markov_rank],
-        )?;
-        let bias = archive.tensor(&format!("{last}.markov_head.head.weight"))?;
+        let [embed, head] = markov_weights(archive, &last)?;
+        archive.require(&embed, Dtype::Bf16, &[c.vocab_size, c.dspark_markov_rank])?;
+        let bias = archive.tensor(&head)?;
         ensure!(
             matches!(bias.dtype, Dtype::F16 | Dtype::Bf16)
                 && bias.shape == [c.vocab_size, c.dspark_markov_rank],
@@ -137,6 +150,10 @@ impl DraftLayout {
 
     pub fn context_width(&self) -> usize {
         self.hidden * self.target_layers.len()
+    }
+
+    pub fn markov_weights(&self, archive: &WeightArchive) -> Result<[String; 2]> {
+        markov_weights(archive, &format!("mtp.{}", self.layers - 1))
     }
 
     /// V4.1 names target layer inputs, before the attention runs.
