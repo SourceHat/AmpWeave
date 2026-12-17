@@ -38,6 +38,10 @@ impl CachePool {
         self.tokens_per_page
     }
 
+    pub fn tokens(self) -> usize {
+        self.pages * self.tokens_per_page
+    }
+
     pub fn latent(self, compression: Compression) -> Result<Fp8MlaPages> {
         Fp8MlaPages::new(self.pages, self.tokens_per_page / compression.stride())
     }

@@ -49,6 +49,26 @@ pub struct StageState {
     shared: BTreeMap<usize, Shared>,
 }
 
+impl StageState {
+    pub(super) fn single_page_bytes(&self) -> Result<u64> {
+        ensure!(
+            self.pool.tokens() == self.pool.tokens_per_page(),
+            "DeepSeek automatic KV sizing requires empty one-page caches"
+        );
+        Ok(self
+            .shared
+            .values()
+            .map(|shared| {
+                shared.latent.layout().bytes() as u64
+                    + shared
+                        .keys
+                        .as_ref()
+                        .map_or(0, |keys| keys.layout().bytes() as u64)
+            })
+            .sum())
+    }
+}
+
 pub struct StageWorkspace {
     range: Range<usize>,
     layer: LayerWorkspace,
@@ -551,6 +571,31 @@ impl Stage {
                 .map(|(&i, l)| Ok((i, l.scratch(gpu, rows)?)))
                 .collect::<Result<_>>()?,
         })
+    }
+
+    pub(super) fn grow_empty_cache(
+        &self,
+        gpu: &Gpu,
+        state: &mut StageState,
+        pool: CachePool,
+    ) -> Result<()> {
+        state.single_page_bytes()?;
+        ensure!(
+            state.range == self.range && state.pool.tokens_per_page() == pool.tokens_per_page(),
+            "DeepSeek automatic cache does not match the loaded rank"
+        );
+        for usage in &self.dependencies.caches {
+            let shared = state
+                .shared
+                .get_mut(&usage.owner)
+                .context("missing DeepSeek cache")?;
+            shared.latent.grow_empty(gpu, pool.latent(usage.mode)?)?;
+            if let Some(keys) = shared.keys.as_mut() {
+                keys.grow_empty(gpu, pool.index(usage.mode)?)?;
+            }
+        }
+        state.pool = pool;
+        Ok(())
     }
 
     /// Copy the short retained window. The scheduler retains the shared

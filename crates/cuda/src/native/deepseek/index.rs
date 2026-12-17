@@ -364,6 +364,17 @@ impl IndexCache {
     pub fn layout(&self) -> Fp8IndexPages {
         self.geometry
     }
+
+    pub(super) fn grow_empty(&mut self, gpu: &Gpu, layout: Fp8IndexPages) -> Result<()> {
+        ensure!(
+            layout.rows_per_page() == self.geometry.rows_per_page()
+                && layout.bytes() >= self.geometry.bytes(),
+            "invalid DeepSeek index cache growth"
+        );
+        self.bytes = gpu.zeros(layout.bytes())?;
+        self.geometry = layout;
+        Ok(())
+    }
 }
 
 impl IndexBatch {

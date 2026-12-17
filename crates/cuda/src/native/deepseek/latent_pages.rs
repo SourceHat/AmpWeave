@@ -124,6 +124,17 @@ impl LatentPages {
         self.layout
     }
 
+    pub(super) fn grow_empty(&mut self, gpu: &Gpu, layout: Fp8MlaPages) -> Result<()> {
+        ensure!(
+            layout.rows_per_page() == self.layout.rows_per_page()
+                && layout.bytes() >= self.layout.bytes(),
+            "invalid DeepSeek latent cache growth"
+        );
+        self.data = gpu.zeros(layout.bytes())?;
+        self.layout = layout;
+        Ok(())
+    }
+
     pub(super) fn export_rows(
         &self,
         gpu: &Gpu,

@@ -185,6 +185,7 @@ impl Pipeline {
             settings,
             transport,
             draft_requests,
+            false,
             &mut |_| {},
         )
     }
@@ -196,6 +197,7 @@ impl Pipeline {
         settings: Settings,
         transport: Transport,
         draft_requests: Option<usize>,
+        auto_kv: bool,
         observe: &mut dyn FnMut(LoadProgress),
     ) -> Result<Self> {
         ensure!(
@@ -232,7 +234,12 @@ impl Pipeline {
             .into_iter()
             .map(|table| (table.geometry.layer, table))
             .collect::<BTreeMap<_, _>>();
-        let pool = CachePool::new(settings.kv_tokens, PAGE)?;
+        let minimum_pool = CachePool::new(settings.kv_tokens, PAGE)?;
+        let mut pool = if auto_kv {
+            CachePool::new(PAGE, PAGE)?
+        } else {
+            minimum_pool
+        };
         let shape = WindowShape::new(
             attention.window,
             settings.state_slots,
@@ -241,12 +248,14 @@ impl Pipeline {
         )?;
         let mut gpus = Vec::with_capacity(devices.len());
         let mut budgets = Vec::with_capacity(devices.len());
+        let mut initial_free = Vec::with_capacity(devices.len());
         for id in devices {
             weights.check_load()?;
             let mut g = Gpu::open_ampweave(id)?;
             g.full_precision_reduction(true)?;
             g.set_stable_fp16_matmul(true);
             let free = g.memory()?.0 as u64;
+            initial_free.push(free);
             budgets.push(Budget {
                 available: settings.vram_limit.map_or(free, |n| n.min(free)),
                 fixed: settings.workspace_bytes,
@@ -262,7 +271,8 @@ impl Pipeline {
                     .context("missing DSpark capture layer")
             })
             .transpose()?;
-        let plan = attention.place_with_capture(&weights, pool, shape, PAGE, &budgets, capture)?;
+        let plan =
+            attention.place_with_capture(&weights, minimum_pool, shape, PAGE, &budgets, capture)?;
         let ranges = plan
             .iter()
             .map(|r| r.stage.layers.clone())
@@ -373,6 +383,35 @@ impl Pipeline {
                 host_relays.insert((from, to), relay);
             }
         }
+        if auto_kv {
+            // Measure the remaining device memory after weights, work buffers,
+            // draft and local windows are resident on their actual ranks.
+            let mut pages = (i32::MAX as u64) / PAGE as u64;
+            for (i, rank) in ranks.iter().enumerate() {
+                rank.gpu.ctx.bind_to_thread()?;
+                rank.gpu.synchronize()?;
+                let free = rank.gpu.memory()?.0 as u64;
+                let used = initial_free[i].saturating_sub(free);
+                let room = free
+                    .min(budgets[i].available.saturating_sub(used))
+                    .saturating_sub(settings.workspace_bytes);
+                if let Some(fit) = room.checked_div(rank.state.single_page_bytes()?) {
+                    pages = pages.min(fit);
+                }
+            }
+            let tokens = pages as usize * PAGE;
+            ensure!(
+                tokens >= settings.kv_tokens,
+                "DeepSeek automatic KV is below its token floor"
+            );
+            pool = CachePool::new(tokens, PAGE)?;
+            for rank in &mut ranks {
+                weights.check_load()?;
+                rank.gpu.ctx.bind_to_thread()?;
+                rank.stage.grow_empty_cache(&rank.gpu, &mut rank.state, pool)?;
+                rank.gpu.synchronize()?;
+            }
+        }
         Ok(Self {
             host_relays,
             input,
@@ -400,6 +439,10 @@ impl Pipeline {
 
     pub fn context(&self) -> usize {
         self.shape.context()
+    }
+
+    pub fn kv_tokens(&self) -> usize {
+        self.pool.tokens()
     }
 
     pub fn state_slots(&self) -> usize {

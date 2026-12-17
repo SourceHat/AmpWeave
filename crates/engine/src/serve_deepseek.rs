@@ -41,6 +41,9 @@ pub(super) struct Args {
     model_alias: Vec<String>,
     #[command(flatten)]
     allocation: super::ServingAllocation,
+    /// Size the KV pool at load time. Slots are ceil(budget / allocated KV tokens).
+    #[arg(long)]
+    auto_kv_slot_budget: Option<usize>,
     /// Use the checkpoint's built-in drafter for greedy decode.
     #[arg(long)]
     dspark: bool,
@@ -99,13 +102,23 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let checkpoint = Checkpoint::open(&args.model_dir, args.dspark)?;
     let d = checkpoint.draft_depth();
     let a = args.allocation;
-    let mut scheduler = Scheduler::new_paged_recurrent(
-        a.kv_tokens,
-        a.max_running,
-        a.max_context,
-        checkpoint.context(),
-    )?;
-    scheduler.set_chunks(a.idle_chunk(), a.mixed_chunk)?;
+    let model_context = checkpoint.context();
+    let auto_kv = args.auto_kv_slot_budget;
+    if let Some(budget) = auto_kv {
+        // The slot shape is allocated before measuring the KV budget. The
+        // floor keeps that shape valid for every larger pool.
+        ensure!(
+            budget > 0 && a.kv_tokens >= budget && a.max_running == budget.div_ceil(a.kv_tokens),
+            "DeepSeek automatic KV requires a token floor at least as large as its slot budget"
+        );
+    }
+    let (context, idle, mixed) = (a.max_context, a.idle_chunk(), a.mixed_chunk);
+    let make_scheduler = move |pool, active| -> Result<Scheduler> {
+        let mut scheduler = Scheduler::new_paged_recurrent(pool, active, context, model_context)?;
+        scheduler.set_chunks(idle, mixed)?;
+        Ok(scheduler)
+    };
+    let scheduler = make_scheduler(a.kv_tokens, a.max_running)?;
     let settings = Settings {
         context: a.max_context,
         kv_tokens: a.kv_tokens,
@@ -153,6 +166,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 settings,
                 transport,
                 args.dspark.then_some(a.max_running),
+                auto_kv.is_some(),
                 &mut |update| match update {
                     LoadProgress::Trunk { staged, expected } => {
                         metrics.report_startup(StartupStage::Weights, Some((staged, expected)));
@@ -162,7 +176,15 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             )?;
             cancel.check()?;
             metrics.set_transport_links(pipeline.transport_links());
-            let mut model = Serving::new(pipeline, a.max_running)?;
+            let (scheduler, active) = if let Some(budget) = auto_kv {
+                let pool = pipeline.kv_tokens();
+                let active = budget.div_ceil(pool);
+                ensure!(active == a.max_running, "DeepSeek automatic slot geometry changed");
+                (make_scheduler(pool, active)?, active)
+            } else {
+                (scheduler, a.max_running)
+            };
+            let mut model = Serving::new(pipeline, active)?;
             metrics.report_startup(StartupStage::Warmup, None);
             model.warmup(special.bos_token_id)?;
             worker::run(
