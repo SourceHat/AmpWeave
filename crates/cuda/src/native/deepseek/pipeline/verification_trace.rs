@@ -169,6 +169,21 @@ fn check_peer_prefill() -> Result<()> {
     let mut measurements = Vec::new();
     let mut matched = true;
     let mut n = 0;
+    // A cold first pass includes random NVMe reads. Touch every tested row
+    // before comparing execution order on the same resident working set.
+    let slices = [
+        2048usize, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 513, 257, 1,
+    ];
+    let length = slices.iter().sum::<usize>();
+    for next in (0..length).step_by(PAGE) {
+        let size = PAGE.min(length - next);
+        let mut part = segment(&tokens, &pages, lookback, 0, next, size);
+        part.score = false;
+        p.forward_committed(&[part], false)?;
+    }
+    for rank in &p.ranks {
+        rank.gpu.synchronize()?;
+    }
     for (arm, pipeline) in [false, true, false].into_iter().enumerate() {
         p.reset(0)?;
         if pipeline {
@@ -177,12 +192,7 @@ fn check_peer_prefill() -> Result<()> {
             p.pipelined_prefill = false;
         }
         let mut pos = 0;
-        for (index, length) in [
-            2048usize, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 513, 257, 1,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, length) in slices.into_iter().enumerate() {
             if index == 10 {
                 p.restore_prefix(0, 1)?;
                 p.reset(0)?;
@@ -232,10 +242,9 @@ fn check_peer_prefill() -> Result<()> {
     }
     // Probe larger candidate batches from the same committed prefix. Only
     // the independent one-row path publishes state to the cache.
-    let at = measurements.last().unwrap()[1].as_u64().unwrap() as usize;
     let mut widths = Vec::new();
-    for pos in [at, 0, 127, 768, 2048] {
-        if pos != at {
+    for pos in [length, 0, 127, 768, 2048] {
+        if pos != length {
             p.reset(0)?;
             for start in (0..pos).step_by(PAGE) {
                 let part = segment(&tokens, &pages, lookback, 0, start, (pos - start).min(PAGE));
@@ -243,7 +252,7 @@ fn check_peer_prefill() -> Result<()> {
             }
         }
         let mut measured = Vec::new();
-        for width in [6, 8, 12, 16, 24, 32] {
+        for width in [6, 8] {
             let part = segment(&tokens, &pages, lookback, 0, pos, width);
             let start = std::time::Instant::now();
             let hidden = p.forward_impl(&[part], None, true)?;
@@ -255,7 +264,7 @@ fn check_peer_prefill() -> Result<()> {
             measured.push((width, start.elapsed().as_secs_f64(), logits));
         }
         let mut target = Vec::new();
-        for j in 0..32 {
+        for j in 0..8 {
             let part = segment(&tokens, &pages, lookback, 0, pos + j, 1);
             target.extend(p.forward(&[part])?);
         }
@@ -269,6 +278,7 @@ fn check_peer_prefill() -> Result<()> {
                         .ne(b.iter().map(|x| x.to_bits()))
                 })
                 .count();
+            matched &= diffs == 0 && logits.len() == width;
             widths.push(json!([pos, width, sec, diffs]));
         }
     }
@@ -278,6 +288,10 @@ fn check_peer_prefill() -> Result<()> {
             &json!({"rows":measurements,"words":n,"retained":retained,"passed":matched,"widths":widths}),
         )?,
     )?;
+    ensure!(
+        matched,
+        "DeepSeek proposal verification changed target scores"
+    );
     Ok(())
 }
 

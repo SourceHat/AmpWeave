@@ -1,4 +1,3 @@
-use super::pipeline::QWEN4_MAX_LOOKUP_DEPTH;
 use ampweave_core::scheduler::{PromptTokens, WeakPromptTokens};
 use std::{
     io,
@@ -11,6 +10,7 @@ use std::{
 };
 
 pub(super) const HISTORY: usize = 7;
+pub(super) const MAX_LOOKUP_DEPTH: u8 = 64;
 pub(super) const WIDE_HISTORY: usize = 15;
 pub(super) const LONG_HISTORY: usize = 31;
 pub(super) const WIDE_DEPTH: usize = 4;
@@ -21,7 +21,7 @@ const GENERATED_HISTORY: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub(super) struct Hint {
-    tokens: [u32; QWEN4_MAX_LOOKUP_DEPTH as usize],
+    tokens: [u32; MAX_LOOKUP_DEPTH as usize],
     len: usize,
     from_generated: bool,
 }
@@ -29,7 +29,7 @@ pub(super) struct Hint {
 impl Default for Hint {
     fn default() -> Self {
         Self {
-            tokens: [0; QWEN4_MAX_LOOKUP_DEPTH as usize],
+            tokens: [0; MAX_LOOKUP_DEPTH as usize],
             len: 0,
             from_generated: false,
         }

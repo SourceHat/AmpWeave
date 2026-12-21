@@ -56,6 +56,9 @@ pub(super) struct Args {
     /// Overlap consecutive 256-row prompt slices on verified peer ranks.
     #[arg(long)]
     pipeline_prefill: bool,
+    /// Verify seven-token copies from this request, using DSpark elsewhere.
+    #[arg(long, requires = "dspark")]
+    copy_draft: bool,
     #[arg(long, value_enum, default_value = "host")]
     transport: Link,
     #[arg(long, default_value_t = 2048)]
@@ -113,6 +116,12 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let a = args.allocation;
     let model_context = checkpoint.context();
     let auto_kv = args.auto_kv_slot_budget;
+    if args.copy_draft {
+        ensure!(
+            a.max_running == 1 && d == 5,
+            "copy drafting requires one DSpark5 slot"
+        );
+    }
     if let Some(budget) = auto_kv {
         // The slot shape is allocated before measuring the KV budget. The
         // floor keeps that shape valid for every larger pool.
@@ -216,6 +225,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             };
             let mut model = Serving::new(pipeline, active)?;
             model.enable_sampled_draft(args.sampled_dspark);
+            if args.copy_draft {
+                model.enable_copy_drafts()?;
+            }
             metrics.report_startup(StartupStage::Warmup, None);
             model.warmup(special.bos_token_id)?;
             worker::run(

@@ -1,10 +1,11 @@
 //! Scheduler integration for DeepSeek's resident target and Engram lookback.
+mod copy;
 use super::pipeline::{Pipeline, Segment, segment_span};
 use ampweave_core::{
     ampweave::PAGE,
     scheduler::{
-        Batch, GenerationRow, InklingPrefixPolicy, RequestId, SampledDraft, ScoreRow, SnapshotKey,
-        Work,
+        Batch, GenerationRow, InklingPrefixPolicy, PromptTokens, RequestId, SampledDraft,
+        Scheduler, ScoreRow, SnapshotKey, Work,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -57,6 +58,7 @@ impl State {
 
 pub struct Serving {
     pipeline: Pipeline,
+    copies: Option<copy::Copies>,
     sampled_draft: bool,
     active: usize,
     live: BTreeMap<RequestId, State>,
@@ -81,6 +83,7 @@ impl Serving {
         );
         Ok(Self {
             pipeline,
+            copies: None,
             sampled_draft: false,
             active,
             live: BTreeMap::new(),
@@ -112,6 +115,9 @@ impl Serving {
         retained: &[SnapshotKey],
     ) -> Result<()> {
         self.live.retain(|id, _| live.contains(id));
+        if let Some(copies) = self.copies.as_mut() {
+            copies.retain(live);
+        }
         for &id in live {
             if self.live.contains_key(&id) {
                 continue;
@@ -184,7 +190,42 @@ impl Serving {
     }
 
     pub fn draft_depth(&self) -> usize {
-        self.pipeline.draft_depth()
+        self.copies
+            .as_ref()
+            .map_or(self.pipeline.draft_depth(), |_| copy::DEPTH)
+    }
+
+    pub fn enable_copy_drafts(&mut self) -> Result<()> {
+        ensure!(
+            self.active == 1 && self.pipeline.draft_depth() == 5,
+            "DeepSeek copy proposals need a single DSpark5 slot"
+        );
+        self.copies = Some(copy::Copies::new()?);
+        Ok(())
+    }
+
+    pub fn prepare_prompt(&mut self, id: RequestId, prompt: &PromptTokens) {
+        if let Some(copies) = self.copies.as_mut() {
+            copies.prepare(id, prompt);
+        }
+    }
+
+    pub fn prepare_draft(&mut self, batch: &Batch, scheduler: &Scheduler, limits: &[usize]) {
+        if let Some(copies) = self.copies.as_mut() {
+            copies.propose(batch, scheduler, limits);
+        }
+    }
+
+    pub fn take_prompt_lookup_proposals(&mut self) -> u64 {
+        self.copies
+            .as_mut()
+            .map_or(0, |c| std::mem::take(&mut c.prompt_count))
+    }
+
+    pub fn take_generated_lookup_proposals(&mut self) -> u64 {
+        self.copies
+            .as_mut()
+            .map_or(0, |c| std::mem::take(&mut c.generated_count))
     }
 
     pub fn enable_sampled_draft(&mut self, enable: bool) {
@@ -233,6 +274,11 @@ impl Serving {
                 .context("missing DeepSeek request at commit")?
                 .history
                 .commit(&item.tokens, lookback);
+            if !item.prefill
+                && let Some(copies) = self.copies.as_mut()
+            {
+                copies.commit(item.id, &item.tokens);
+            }
             if let Some(key) = item.snapshot_key() {
                 self.snapshot(key)?;
             }
@@ -305,7 +351,11 @@ impl Serving {
                         && s.position + 1 + n <= context,
                     "DeepSeek speculative verification leaves the private cache page"
                 );
-                Ok(if s.position + depth <= context { n } else { 0 })
+                Ok(if s.position + self.pipeline.draft_depth() <= context {
+                    n
+                } else {
+                    0
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let (slots, anchors): (Vec<_>, Vec<_>) = base
@@ -316,7 +366,15 @@ impl Serving {
         if slots.is_empty() {
             return self.generate_single(batch, greedy);
         }
-        let mut proposals = self.pipeline.propose(&slots, &anchors)?.into_iter();
+        // Copy drafting is single-slot. The target still scores all the
+        // candidates and only its accepted prefix enters either history.
+        let hint = self.copies.as_mut().and_then(|c| c.take(batch, limits[0]));
+        let mut proposals = if let Some(hint) = hint {
+            vec![hint.tokens(limits[0]).to_vec()]
+        } else {
+            self.pipeline.propose(&slots, &anchors)?
+        }
+        .into_iter();
         let mut input = Vec::with_capacity(base.len());
         for (s, &n) in base.iter().zip(&limits) {
             let mut ids = s.tokens.to_vec();
@@ -376,6 +434,9 @@ impl Serving {
                 .context("missing DeepSeek commit request")?
                 .history
                 .commit(&ids[..used], lookback);
+            if let Some(copies) = self.copies.as_mut() {
+                copies.commit(item.id, &ids[..used]);
+            }
         }
         Ok(output)
     }

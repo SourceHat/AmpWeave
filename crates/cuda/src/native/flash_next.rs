@@ -8,7 +8,7 @@ pub mod draft;
 pub mod layer;
 pub mod pipeline;
 pub mod ple;
-mod prompt_lookup;
+use super::prompt_lookup;
 pub mod qsa;
 pub mod residual;
 pub mod serving;

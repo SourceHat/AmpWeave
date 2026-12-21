@@ -393,6 +393,22 @@ impl Forward for ampweave_cuda::native::hy4::serving::Serving {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::deepseek::serving::Serving {
+    fn prepare_prompt(&mut self, id: RequestId, prompt: &PromptTokens) {
+        self.prepare_prompt(id, prompt);
+    }
+
+    fn prepare_draft(&mut self, batch: &Batch, scheduler: &Scheduler, limits: &[usize]) {
+        self.prepare_draft(batch, scheduler, limits);
+    }
+
+    fn take_prompt_lookup_proposals(&mut self) -> u64 {
+        self.take_prompt_lookup_proposals()
+    }
+
+    fn take_generated_lookup_proposals(&mut self) -> u64 {
+        self.take_generated_lookup_proposals()
+    }
+
     fn sampled_score(&self) -> Option<SampledScore<Self>> {
         self.supports_sampled_scoring()
             .then_some(|model, batch, limits, sampling| {

@@ -111,7 +111,7 @@ pub struct DraftLimits {
 
 pub const QWEN4_MAX_DRAFT_DEPTH: u8 = 4;
 // Lookup uses the extra PLE and QSA history, independently of neural MTP.
-pub const QWEN4_MAX_LOOKUP_DEPTH: u8 = 64;
+pub const QWEN4_MAX_LOOKUP_DEPTH: u8 = super::prompt_lookup::MAX_LOOKUP_DEPTH;
 
 #[derive(Clone, Copy)]
 pub enum Transport {
