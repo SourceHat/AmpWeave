@@ -448,6 +448,27 @@ mod tests {
     }
 
     #[test]
+    fn long_copy_bursts_stop_at_source_and_verifier_boundaries() {
+        let words = (0..96).collect::<Vec<u32>>();
+        let index = Index::new(&words, 32);
+        let mut generated = Generated::new();
+        generated.record(words.iter().copied());
+        for (end, depth) in [(32, 32), (48, 16), (64, 31), (85, 32)] {
+            let prior = &words[end - 32..end - 1];
+            let next = &words[end..(end + depth).min(words.len())];
+            let known = words[end - 1];
+            assert_eq!(
+                index.propose(&words, prior, known, depth, 2).tokens(depth),
+                next
+            );
+            assert_eq!(
+                generated.propose(prior, known, depth, 2).tokens(depth),
+                next
+            );
+        }
+    }
+
+    #[test]
     fn eight_proposals_require_a_full_32_token_match() {
         let words: Vec<u32> = (0..48).collect();
         let index = Index::new(&words, MATCH);

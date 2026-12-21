@@ -380,6 +380,9 @@ pub(super) struct ShortLane {
     pub checkpoint: Option<usize>,
 }
 
+#[cfg(test)]
+mod rewind_test;
+
 pub struct RewindRows {
     shape: Shape,
     steps: usize,
@@ -397,7 +400,7 @@ impl RewindRows {
     pub fn new(gpu: &Gpu, shape: Shape, slots: usize, steps: usize) -> Result<Self> {
         let shape = shape.checked()?;
         ensure!(
-            (1..=MAX_STATE_SLOTS).contains(&slots) && (1..=7).contains(&steps),
+            (1..=MAX_STATE_SLOTS).contains(&slots) && (1..=31).contains(&steps),
             "invalid GDN rewind geometry"
         );
         let rows = slots * steps;

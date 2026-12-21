@@ -110,7 +110,8 @@ pub struct DraftLimits {
 }
 
 pub const QWEN4_MAX_DRAFT_DEPTH: u8 = 4;
-pub const QWEN4_MAX_LOOKUP_DEPTH: u8 = 8;
+// PLE and QSA can both rewind 32 rows. Neural MTP keeps its own smaller limit.
+pub const QWEN4_MAX_LOOKUP_DEPTH: u8 = 32;
 
 #[derive(Clone, Copy)]
 pub enum Transport {
