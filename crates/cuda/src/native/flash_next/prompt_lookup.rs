@@ -46,6 +46,17 @@ impl Hint {
     }
 }
 
+// A 16-token match often spans one complete code or schema fragment.
+// Keep the short verifier policy unless a full fragment fits this step.
+fn medium_depth(limit: usize) -> usize {
+    let fragment = WIDE_HISTORY + 1;
+    if limit >= fragment {
+        fragment
+    } else {
+        limit.min(WIDE_DEPTH)
+    }
+}
+
 fn matched_depth(
     preceding: &[u32],
     depth: usize,
@@ -65,7 +76,7 @@ fn matched_depth(
         .last_chunk::<WIDE_HISTORY>()
         .is_some_and(|h| exact(h))
     {
-        depth.min(WIDE_DEPTH)
+        medium_depth(depth)
     } else {
         shallow
     }
@@ -232,7 +243,7 @@ impl Index {
         };
         let allowed = match strength {
             LONG_HISTORY => depth,
-            WIDE_HISTORY => depth.min(WIDE_DEPTH),
+            WIDE_HISTORY => medium_depth(depth),
             _ => depth.min(shallow),
         };
         hint.len = (prompt.len() - end).min(allowed).min(hint.tokens.len());
@@ -479,8 +490,8 @@ mod tests {
     }
 
     #[test]
-    fn eight_proposals_require_a_full_32_token_match() {
-        let words: Vec<u32> = (0..48).collect();
+    fn copy_width_tracks_suffix_strength_and_available_space() {
+        let words: Vec<u32> = (0..80).collect();
         let index = Index::new(&words, MATCH);
         let mut generated = Generated::new();
         generated.record(words.iter().copied());
@@ -498,6 +509,11 @@ mod tests {
         check(&words[..31], 5, &words[32..37]);
         check(&words[16..31], 8, &words[32..36]);
         check(&words[24..31], 8, &words[32..34]);
+        check(&words[..31], 32, &words[32..64]);
+        check(&words[16..31], 32, &words[32..48]);
+        check(&words[17..31], 32, &words[32..34]);
+        check(&words[16..31], 15, &words[32..36]);
+        check(&words[16..31], 16, &words[32..48]);
         let mut different = words[..31].to_vec();
         different[8] = u32::MAX;
         check(&different, 8, &words[32..36]);
