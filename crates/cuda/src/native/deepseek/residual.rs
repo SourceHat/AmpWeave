@@ -311,13 +311,28 @@ impl ResidualMixer {
             rows * l.stream_width(),
             Cast::Bf16ToFloat,
         )?;
-        gpu.gemm_f32(
-            &work.input,
-            &self.functions,
-            &mut work.dots,
-            (rows, l.stream_width(), l.gates()),
-            true,
-        )?;
+        // cuBLAS uses a different FP32 reduction for one row. Every proposal
+        // must see exactly the mixer coefficients of a target-only decode.
+        let (width, gates) = (l.stream_width(), l.gates());
+        if (2..=8).contains(&rows) {
+            for row in 0..rows {
+                gpu.gemm_f32_view(
+                    &work.input.slice(row * width..(row + 1) * width),
+                    &self.functions,
+                    &mut work.dots.slice_mut(row * gates..(row + 1) * gates),
+                    (1, width, gates),
+                    true,
+                )?;
+            }
+        } else {
+            gpu.gemm_f32(
+                &work.input,
+                &self.functions,
+                &mut work.dots,
+                (rows, width, gates),
+                true,
+            )?;
+        }
         status(
             unsafe {
                 ampweave_deepseek_mhc(

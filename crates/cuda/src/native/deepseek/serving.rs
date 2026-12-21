@@ -3,7 +3,8 @@ use super::pipeline::{Pipeline, Segment, segment_span};
 use ampweave_core::{
     ampweave::PAGE,
     scheduler::{
-        Batch, GenerationRow, InklingPrefixPolicy, RequestId, ScoreRow, SnapshotKey, Work,
+        Batch, GenerationRow, InklingPrefixPolicy, RequestId, SampledDraft, ScoreRow, SnapshotKey,
+        Work,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -56,6 +57,7 @@ impl State {
 
 pub struct Serving {
     pipeline: Pipeline,
+    sampled_draft: bool,
     active: usize,
     live: BTreeMap<RequestId, State>,
     saved: BTreeMap<SnapshotKey, State>,
@@ -67,21 +69,19 @@ impl Serving {
     }
 
     pub const fn state_slots_with_draft(active: usize) -> usize {
-        Self::state_slots(active) + active
+        // Verification keeps rejected rows in staging, so it needs no backup rings.
+        Self::state_slots(active)
     }
 
     pub fn new(pipeline: Pipeline, active: usize) -> Result<Self> {
-        let slots = if pipeline.draft_depth() > 0 {
-            Self::state_slots_with_draft(active)
-        } else {
-            Self::state_slots(active)
-        };
+        let slots = Self::state_slots(active);
         ensure!(
             (1..=8).contains(&active) && pipeline.state_slots() == slots,
             "DeepSeek allocation does not match the scheduler's state slots"
         );
         Ok(Self {
             pipeline,
+            sampled_draft: false,
             active,
             live: BTreeMap::new(),
             saved: BTreeMap::new(),
@@ -187,6 +187,14 @@ impl Serving {
         self.pipeline.draft_depth()
     }
 
+    pub fn enable_sampled_draft(&mut self, enable: bool) {
+        self.sampled_draft = enable;
+    }
+
+    pub fn supports_sampled_scoring(&self) -> bool {
+        self.sampled_draft && self.draft_depth() != 0
+    }
+
     fn forward_scored(
         &mut self,
         batch: &Batch,
@@ -251,10 +259,20 @@ impl Serving {
         greedy: bool,
         limits: &[usize],
     ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        self.generate_with_sampling(batch, greedy, limits, None)
+    }
+
+    pub fn generate_with_sampling(
+        &mut self,
+        batch: &Batch,
+        greedy: bool,
+        limits: &[usize],
+        sampling: Option<SampledDraft<'_>>,
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
         let depth = self.draft_depth();
         ensure!(
             limits.is_empty()
-                || (greedy
+                || ((greedy || (self.supports_sampled_scoring() && sampling.is_some()))
                     && depth > 0
                     && limits.len() == batch.items.len()
                     && limits.iter().all(|&n| n <= depth)),
@@ -299,7 +317,6 @@ impl Serving {
             return self.generate_single(batch, greedy);
         }
         let mut proposals = self.pipeline.propose(&slots, &anchors)?.into_iter();
-        let backup_base = Self::state_slots(self.active);
         let mut input = Vec::with_capacity(base.len());
         for (s, &n) in base.iter().zip(&limits) {
             let mut ids = s.tokens.to_vec();
@@ -307,9 +324,6 @@ impl Serving {
                 let draft = proposals.next().context("missing DeepSeek proposal")?;
                 ensure!(draft.len() <= depth, "invalid DeepSeek proposal length");
                 ids.extend(draft.into_iter().take(n));
-                if ids.len() > 1 {
-                    self.pipeline.fork_slot(s.slot, backup_base + s.slot)?;
-                }
             }
             input.push(ids);
         }
@@ -319,43 +333,38 @@ impl Serving {
             .zip(&input)
             .map(|(s, tokens)| Segment { tokens, ..*s })
             .collect::<Vec<_>>();
-        let (winners, features) = self.pipeline.verify(&verification)?;
+        let (verified, features) = self.pipeline.verify(&verification, sampling)?;
+        ensure!(
+            verified.len() == base.len(),
+            "wrong DeepSeek verification count"
+        );
         let mut committed = Vec::new();
         let mut selected = Vec::new();
-        let mut replay = Vec::new();
         let mut offset = 0usize;
         let mut output = Vec::with_capacity(base.len());
         let mut lengths = Vec::with_capacity(base.len());
-        for (item, s) in batch.items.iter().zip(&verification) {
+        for ((item, s), (row, used)) in batch.items.iter().zip(&verification).zip(verified) {
             let end = offset + s.tokens.len();
-            let predictions = winners
-                .get(offset..end)
-                .context("missing DeepSeek verifier rows")?;
-            let (row, used) = GenerationRow::verify_greedy(&s.tokens[1..], predictions)?;
+            ensure!(
+                used <= s.tokens.len(),
+                "invalid DeepSeek verification length"
+            );
             output.push((item.id, row));
             lengths.push(used);
-            if used == s.tokens.len() {
-                committed.push(segment_span(s));
-                selected.extend((offset..end).map(|r| r as i32));
-            } else if used != 0 {
-                self.pipeline.fork_slot(backup_base + s.slot, s.slot)?;
-                replay.push(Segment {
-                    tokens: &s.tokens[..used],
-                    score: false,
-                    ..*s
-                });
+            if used != 0 {
+                let mut span = segment_span(s);
+                span.rows = used;
+                committed.push(span);
+                selected.extend((offset..offset + used).map(|r| r as i32));
             }
             offset = end;
         }
-        ensure!(offset == winners.len(), "excess DeepSeek verifier rows");
+        // Each layer still has its staged causal rows. Rejected compressed keys
+        // remain outside the visible cursor on each request's private page.
+        self.pipeline.commit_verification(&verification, &lengths)?;
         if !committed.is_empty() {
             let pick = (selected.len() != offset).then_some(selected.as_slice());
             self.pipeline.commit_features(&committed, &features, pick)?;
-        }
-        if !replay.is_empty() {
-            // Rejected keys remain outside the visible cursor on each
-            // request's privately owned tail page.
-            self.pipeline.forward_committed(&replay, true)?;
         }
         let lookback = self.pipeline.lookback();
         for ((item, ids), used) in batch.items.iter().zip(&input).zip(lengths) {

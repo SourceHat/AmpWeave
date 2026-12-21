@@ -506,6 +506,51 @@ impl<'batch> SlotSelection<'batch> {
     pub fn top(&self) -> usize {
         self.top
     }
+
+    /// A one-row decode enumerates visible keys in position order until
+    /// ranking is necessary. Keep that order if only later rows need top-k.
+    pub(super) fn restore_visible_order(&mut self, gpu: &Gpu) -> Result<()> {
+        let batch = self.batch;
+        if batch.width <= self.top {
+            return Ok(());
+        }
+        for (i, row) in batch.host.rows().iter().enumerate() {
+            if row.visible as usize > self.top {
+                continue;
+            }
+            let (block, count, candidates) = if let Some(c) = &mut self.candidates {
+                (
+                    c.size,
+                    c.count,
+                    gpu.write(&mut c.ids)
+                        .wrapping_byte_add(i * c.count * size_of::<i32>()),
+                )
+            } else {
+                (1, 0, ptr::null_mut())
+            };
+            let selection = VisibleSelection {
+                plan: gpu
+                    .read(&batch.plan)
+                    .wrapping_byte_add(i * 2 * size_of::<i32>()),
+                pages: gpu.read(&batch.table),
+                logical: ptr::null_mut(),
+                slots: gpu
+                    .write(&mut self.slots)
+                    .wrapping_byte_add(i * self.top * size_of::<i32>()),
+                candidates,
+                rows: 1,
+                top: self.top.try_into()?,
+                page: batch.geometry.rows_per_page().try_into()?,
+                block: block.try_into()?,
+                block_top: count.try_into()?,
+            };
+            status(
+                unsafe { ampweave_deepseek_index_visible(gpu.raw(), &selection) },
+                "restore DeepSeek visible-key order",
+            )?;
+        }
+        Ok(())
+    }
     pub(super) fn layout(&self) -> Fp8IndexPages {
         self.batch.geometry
     }

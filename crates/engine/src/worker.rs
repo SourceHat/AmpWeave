@@ -393,6 +393,13 @@ impl Forward for ampweave_cuda::native::hy4::serving::Serving {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::deepseek::serving::Serving {
+    fn sampled_score(&self) -> Option<SampledScore<Self>> {
+        self.supports_sampled_scoring()
+            .then_some(|model, batch, limits, sampling| {
+                model.generate_with_sampling(batch, false, limits, Some(sampling))
+            })
+    }
+
     fn decode_prefix_capture(&self) -> Option<DecodePrefixCapture<Self>> {
         Some(Self::snapshot)
     }

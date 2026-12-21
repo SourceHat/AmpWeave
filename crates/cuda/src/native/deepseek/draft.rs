@@ -141,6 +141,13 @@ pub enum Sample {
 }
 
 impl Draft {
+    pub(super) fn retain_bases(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        for layer in &mut self.layers {
+            layer.retain_bases(gpu, room)?;
+        }
+        self.combine.retain_basis(gpu, room)
+    }
+
     pub fn load(g: &Gpu, path: &Path, a: &WeightArchive) -> Result<Self> {
         let attention = AttentionLayout::open(path)?;
         let d = DraftLayout::inspect_with_attention(path, a, &attention)?;

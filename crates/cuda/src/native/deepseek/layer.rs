@@ -40,6 +40,11 @@ pub(super) enum Branch<'a> {
 }
 
 impl Layer {
+    pub(super) fn retain_bases(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        self.attention.retain_bases(gpu, room)?;
+        self.ffn.retain_shared(gpu, room)
+    }
+
     pub fn load(
         gpu: &Gpu,
         weights: &WeightArchive,
@@ -145,6 +150,14 @@ impl Layer {
         ensure!(rows <= work.rows, "DeepSeek layer batch exceeds workspace");
         let att = self.pre_attn.prepare(gpu, &mut work.residual, batch)?;
         let branch = attend(&self.attention, &mut work.attention, att.input())?;
+        #[cfg(test)]
+        super::pipeline::verification_trace::attention(
+            gpu,
+            rows,
+            self.layout.hidden(),
+            att.input(),
+            &branch,
+        )?;
         observe(Branch::Attention {
             input: att.input(),
             output: &branch,
@@ -170,6 +183,14 @@ impl Layer {
             input: ffn.input(),
             output: &work.branch,
         })?;
+        #[cfg(test)]
+        super::pipeline::verification_trace::experts(
+            gpu,
+            rows,
+            self.layout.hidden(),
+            ffn.input(),
+            &work.branch,
+        )?;
         ffn.commit_float(gpu, &work.branch)
     }
 }

@@ -126,6 +126,7 @@ fn compare(
         keys,
         &sinks,
         scale,
+        None,
     )?;
     let new = window.attend_indexed_uploaded(
         g,
@@ -135,6 +136,7 @@ fn compare(
             slots,
             width: window_width,
             stride: window_stride,
+            verification: None,
         }),
         &selection,
         &sinks,

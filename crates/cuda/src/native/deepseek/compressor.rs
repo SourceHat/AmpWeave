@@ -56,6 +56,27 @@ struct ProjectedRows<'a> {
 }
 
 impl CompressionCursor {
+    fn commit_rows(&mut self, gpu: &Gpu, input: ProjectedRows<'_>) -> Result<()> {
+        let span = self.mode.span(self.next, input.rows.len())?;
+        if let Some(row) = span.pending_row {
+            let (tail, score) = self
+                .pending
+                .as_mut()
+                .context("missing DeepSeek pending row")?;
+            let gate = input.gate.context("missing DeepSeek compression gate")?;
+            let at = (input.rows.start + row) * WIDTH;
+            ensure!(
+                at + WIDTH <= input.kv.len().min(gate.len()),
+                "short pending pair"
+            );
+            gpu.stream
+                .memcpy_dtod(&input.kv.slice(at..at + WIDTH), tail)?;
+            gpu.stream.memcpy_dtod(&gate.slice(at..at + WIDTH), score)?;
+        }
+        self.next += input.rows.len();
+        Ok(())
+    }
+
     pub fn position(&self) -> usize {
         self.next
     }
@@ -165,6 +186,7 @@ impl Compressor {
             },
             latent,
             0,
+            false,
         )
     }
 
@@ -175,6 +197,7 @@ impl Compressor {
         input: ProjectedRows<'_>,
         latent: &mut CudaSlice<u16>,
         output_row: usize,
+        defer: bool,
     ) -> Result<CompressedSpan> {
         let ProjectedRows {
             kv,
@@ -230,23 +253,16 @@ impl Compressor {
                 "DeepSeek latent compression",
             )?;
         }
-        if let Some(row) = span.pending_row {
-            let (tail, score) = cursor
-                .pending
-                .as_mut()
-                .context("missing DeepSeek pending row")?;
-            let tail_row = input_rows.start + row;
-            let words = tail_row * WIDTH..(tail_row + 1) * WIDTH;
-            // The append kernel reads the old tail before this stream updates it.
-            gpu.stream.memcpy_dtod(&kv.slice(words.clone()), tail)?;
-            gpu.stream.memcpy_dtod(
-                &gate
-                    .context("missing DeepSeek compression gate")?
-                    .slice(words),
-                score,
+        if !defer {
+            cursor.commit_rows(
+                gpu,
+                ProjectedRows {
+                    kv,
+                    gate,
+                    rows: input_rows,
+                },
             )?;
         }
-        cursor.next += rows;
         Ok(span)
     }
 }
@@ -263,6 +279,57 @@ pub struct PackedCompressor {
 pub struct CompressionScratch {
     layer: usize,
     workspace: PackedWorkspace,
+    verification: Option<VerificationRows>,
+}
+
+struct VerificationRows {
+    kv: CudaSlice<f32>,
+    gate: Option<CudaSlice<f32>>,
+}
+
+impl CompressionScratch {
+    pub(super) fn commit_verified(
+        &mut self,
+        gpu: &Gpu,
+        cursors: &mut [CompressionCursor],
+        sequences: &[ampweave_core::deepseek::WindowSequence],
+        accepted: &[usize],
+    ) -> Result<()> {
+        let input = self
+            .verification
+            .take()
+            .context("missing verified compressor rows")?;
+        let mut offset = 0;
+        ensure!(
+            accepted.len() == sequences.len(),
+            "wrong compressor commit count"
+        );
+        for (seq, &used) in sequences.iter().zip(accepted) {
+            let cursor = cursors
+                .get_mut(seq.slot)
+                .context("missing verified compressor slot")?;
+            ensure!(
+                cursor.next == seq.start && used <= seq.rows,
+                "invalid compressor commit"
+            );
+            if used > 0 {
+                cursor.commit_rows(
+                    gpu,
+                    ProjectedRows {
+                        kv: &input.kv,
+                        gate: input.gate.as_ref(),
+                        rows: offset..offset + used,
+                    },
+                )?;
+            }
+            offset += seq.rows;
+        }
+        ensure!(
+            offset * WIDTH == input.kv.len(),
+            "wrong verified projection length"
+        );
+        Ok(())
+    }
 }
 
 pub struct CompressedChunk {
@@ -280,6 +347,7 @@ struct CompressionSequence {
 }
 
 pub(super) struct CompressionBatch {
+    pub(super) defer: bool,
     mode: Compression,
     rows: usize,
     sequences: Vec<CompressionSequence>,
@@ -316,6 +384,7 @@ impl CompressionBatch {
             rows += r.window.rows;
         }
         Ok(Self {
+            defer: false,
             mode,
             rows,
             sequences,
@@ -356,6 +425,7 @@ impl PackedCompressor {
         matrices.extend(self.gate.as_ref());
         Ok(CompressionScratch {
             layer: self.layer,
+            verification: None,
             workspace: PackedWorkspace::new(gpu, &matrices, rows, self.width, WIDTH)?,
         })
     }
@@ -464,8 +534,12 @@ impl PackedCompressor {
                 },
                 &mut latent,
                 sequence.output,
+                plan.defer,
             )?;
             debug_assert_eq!(span, sequence.span);
+        }
+        if plan.defer {
+            scratch.verification = Some(VerificationRows { kv, gate });
         }
         Ok((!plan.writes.is_empty()).then_some(latent))
     }

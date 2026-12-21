@@ -409,6 +409,13 @@ impl Workspace {
 }
 
 impl RoutedMlp {
+    pub(in crate::native) fn retain_shared(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        if let Some(shared) = &mut self.shared {
+            shared.ffn.retain_bases(gpu, room)?;
+        }
+        Ok(())
+    }
+
     pub fn load(gpu: &Gpu, pack: &Checkpoint, layer: usize) -> Result<Self> {
         ensure!(
             layer < pack.text.num_hidden_layers && !pack.text.is_dense(layer),

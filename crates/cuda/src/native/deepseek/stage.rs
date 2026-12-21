@@ -10,7 +10,7 @@ use super::{compressor::CompressionBatch, window::PreparedWindow};
 use ampweave_core::{
     deepseek::{
         AttentionLayout, CacheBatch, CachePool, CandidateBlocks, Compression, ExpertLayout,
-        ResidualLayout, Rotary, WindowShape, placement::Dependencies,
+        ResidualLayout, Rotary, WindowPlan, WindowShape, placement::Dependencies,
     },
     model::WeightArchive,
     transport::Links,
@@ -115,6 +115,7 @@ impl LinkTransport<'_> {
 /// Per-forward state exchanged by successive stages. Cache deltas are
 /// mirrored at the original physical addresses; a shared prefix never moves.
 pub struct StageLink<'a, 'p> {
+    pub(super) verifying: bool,
     cache: &'a CacheBatch<'p>,
     stages: Vec<(Range<usize>, Dependencies)>,
     next: usize,
@@ -186,6 +187,7 @@ impl<'a, 'p> StageLink<'a, 'p> {
             stages.push((range.clone(), deps));
         }
         Ok(Self {
+            verifying: false,
             cache,
             stages,
             next: 0,
@@ -413,6 +415,13 @@ impl<'a, 'p> StageLink<'a, 'p> {
 }
 
 impl Stage {
+    pub(super) fn retain_bases(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        for layer in &mut self.layers {
+            layer.retain_bases(gpu, room)?;
+        }
+        Ok(())
+    }
+
     pub fn load(
         gpu: &Gpu,
         weights: &WeightArchive,
@@ -620,6 +629,35 @@ impl Stage {
         self.copy_slot(gpu, s, src, dst)
     }
 
+    pub(super) fn commit_verified(
+        &self,
+        gpu: &Gpu,
+        work: &mut StageWorkspace,
+        state: &mut StageState,
+        plan: &WindowPlan,
+        accepted: &[usize],
+    ) -> Result<()> {
+        let pairs = plan
+            .commit(accepted)?
+            .into_iter()
+            .flat_map(|(src, dst)| [src as i32, dst as i32])
+            .collect::<Vec<_>>();
+        let copies = (!pairs.is_empty())
+            .then(|| gpu.upload(&pairs))
+            .transpose()?;
+        for window in &mut state.windows {
+            window.commit_verified(gpu, plan, accepted, copies.as_ref())?;
+        }
+        for (&layer, scratch) in &mut work.compression {
+            let owner = state
+                .shared
+                .get_mut(&layer)
+                .context("missing verified cache owner")?;
+            scratch.commit_verified(gpu, &mut owner.cursors, plan.sequences(), accepted)?;
+        }
+        Ok(())
+    }
+
     /// Fork an in-flight request for target verification. Physical cache
     /// pages are managed by the caller; the copy includes any unfinished pair.
     pub fn fork_slot(&self, gpu: &Gpu, s: &mut StageState, src: usize, dst: usize) -> Result<()> {
@@ -763,10 +801,11 @@ impl Stage {
                     Some(link.import_candidates(gpu, i, index_plan(self.source_modes[&i])?)?);
             }
         }
+        let verifying = link.as_ref().is_some_and(|l| l.verifying);
         let committed = cache
             .requests()
             .iter()
-            .map(|r| r.window.rows)
+            .map(|r| if verifying { 0 } else { r.window.rows })
             .collect::<Vec<_>>();
         let window_batch = PreparedWindow::upload(gpu, window_plan, &committed)?;
         // Use the same accumulation path at both the separate and packed row counts.
@@ -776,8 +815,13 @@ impl Stage {
             && !gpu.use_fp16_prefetch
             && !gpu.use_fp16_partitions;
         let compression = |mode| {
-            (batch_compression && self.compressors.values().any(|(m, _)| *m == mode))
-                .then(|| CompressionBatch::new(cache, mode))
+            ((verifying || batch_compression) && self.compressors.values().any(|(m, _)| *m == mode))
+                .then(|| {
+                    CompressionBatch::new(cache, mode).map(|mut plan| {
+                        plan.defer = verifying;
+                        plan
+                    })
+                })
                 .transpose()
         };
         let per_token = compression(Compression::PerToken)?;
@@ -879,7 +923,7 @@ impl Stage {
                         .keys
                         .as_ref()
                         .context("missing DeepSeek index key mirror")?;
-                    let result =
+                    let mut result =
                         self.ops
                             .select_slots(gpu, keys, plan, self.index_top, mode, || {
                                 index.prepare(
@@ -891,6 +935,9 @@ impl Stage {
                                     hidden,
                                 )
                             })?;
+                    if verifying && !matches!(mode, Candidates::Refine(_)) {
+                        result.restore_visible_order(gpu)?;
+                    }
                     selected.insert(i, result);
                 }
                 let keys = selected

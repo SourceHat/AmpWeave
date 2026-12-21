@@ -1,4 +1,6 @@
 //! Resident stages for the original DeepSeek text trunk.
+#[cfg(test)]
+pub(super) mod verification_trace;
 use super::{
     DraftFeatures, Engram, EngramScratch, Gpu, Input, Output, ResidualBatch, Stage, StageLink,
     StageState, StageWorkspace, draft,
@@ -9,12 +11,12 @@ use ampweave_core::{
     ampweave::PAGE,
     deepseek::{
         AttentionLayout, CacheBatch, CachePool, CacheSequence, DraftLayout, EngramHash,
-        EngramQuery, EngramTable, ExpertLayout, ResidualLayout, Rotary, WindowSequence,
+        EngramQuery, EngramTable, ExpertLayout, ResidualLayout, Rotary, WindowPlan, WindowSequence,
         WindowShape, placement::Rank,
     },
     glm5::placement::Budget,
     model::{LoadCancel, WeightArchive},
-    scheduler::ScoreRow,
+    scheduler::{DraftLane, DraftVerification, GenerationRow, SampledDraft, ScoreRow},
     transport::{Links, Route},
 };
 use anyhow::{Context, Result, ensure};
@@ -436,6 +438,36 @@ impl Pipeline {
         &self.plan
     }
 
+    /// After the common KV pool has been sized, retain exact reconstructions
+    /// only in space that the other ranks cannot contribute to that pool.
+    pub fn retain_projection_bases(&mut self, settings: Settings) -> Result<u64> {
+        let mut retained = 0u64;
+        let last = self.ranks.len() - 1;
+        for (i, rank) in self.ranks.iter_mut().enumerate() {
+            let gpu = &rank.gpu;
+            gpu.ctx.bind_to_thread()?;
+            gpu.synchronize()?;
+            let (free, total) = gpu.memory()?;
+            let allowed = settings
+                .vram_limit
+                .unwrap_or(total as u64)
+                .min(total as u64);
+            let available = (allowed as usize)
+                .saturating_sub(total - free)
+                .saturating_sub(settings.workspace_bytes.try_into()?);
+            let mut room = available;
+            rank.stage.retain_bases(gpu, &mut room)?;
+            if i == last
+                && let Some(draft) = &mut self.draft
+            {
+                draft.model.retain_bases(gpu, &mut room)?;
+            }
+            gpu.synchronize()?;
+            retained += (available - room) as u64;
+        }
+        Ok(retained)
+    }
+
     pub fn transport_links(&self) -> &Links {
         &self.links
     }
@@ -498,7 +530,7 @@ impl Pipeline {
     /// packed in caller order and can mix prefill with single-token decode.
     pub fn forward(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Vec<f32>>> {
         let rows = score_indices(segments, false)?;
-        let residual = self.forward_impl(segments, None)?;
+        let residual = self.forward_impl(segments, None, false)?;
         let last = &self.ranks.last().unwrap().gpu;
         self.output.score(last, &residual, &rows)
     }
@@ -513,7 +545,7 @@ impl Pipeline {
     ) -> Result<(Vec<Vec<f32>>, CudaSlice<u16>)> {
         let mut capture = self.capture(segments, draft, rows)?;
         let score_rows = score_indices(segments, false)?;
-        let residual = self.forward_impl(segments, Some(&mut capture))?;
+        let residual = self.forward_impl(segments, Some(&mut capture), false)?;
         let last = &self.ranks.last().unwrap().gpu;
         let logits = self.output.score(last, &residual, &score_rows)?;
         Ok((logits, capture.finish()?))
@@ -559,7 +591,7 @@ impl Pipeline {
             None
         };
         let rows = score_indices(segments, false)?;
-        let residual = self.forward_impl(segments, capture.as_mut())?;
+        let residual = self.forward_impl(segments, capture.as_mut(), false)?;
         if let Some(capture) = capture {
             let spans = segments.iter().map(segment_span).collect::<Vec<_>>();
             self.commit_features(&spans, &capture.finish()?, None)?;
@@ -617,7 +649,8 @@ impl Pipeline {
     pub(super) fn verify(
         &mut self,
         segments: &[Segment<'_>],
-    ) -> Result<(Vec<Option<u32>>, CudaSlice<u16>)> {
+        sampling: Option<SampledDraft<'_>>,
+    ) -> Result<(Vec<DraftVerification>, CudaSlice<u16>)> {
         let d = self.draft.as_ref().context("DeepSeek drafting disabled")?;
         let rows = score_indices(segments, true)?;
         ensure!(
@@ -628,10 +661,89 @@ impl Pipeline {
         );
         let selected = rows.iter().map(|&i| i as u32).collect::<Vec<_>>();
         let mut capture = self.capture(segments, d.model.layout(), &selected)?;
-        let residual = self.forward_impl(segments, Some(&mut capture))?;
+        let residual = self.forward_impl(segments, Some(&mut capture), true)?;
         let last = &self.ranks.last().unwrap().gpu;
-        let tokens = self.output.greedy(last, &residual, &rows)?;
-        Ok((tokens, capture.finish()?))
+        let mut verified = Vec::with_capacity(segments.len());
+        let mut at = 0;
+        if let Some(sample) = sampling {
+            ensure!(
+                sample.lanes.len() == segments.len(),
+                "invalid sampled DeepSeek batch"
+            );
+            let mut scores = self.output.score(last, &residual, &rows)?;
+            let views = scores.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let mut lanes = Vec::new();
+            for (index, s) in segments.iter().enumerate() {
+                let end = at + s.tokens.len();
+                if sample.lanes[index] {
+                    lanes.push(DraftLane {
+                        index,
+                        proposals: &s.tokens[1..],
+                        scores: views
+                            .get(at..end)
+                            .context("missing sampled DeepSeek scores")?,
+                    });
+                } else {
+                    ensure!(s.tokens.len() == 1, "unmarked DeepSeek proposals");
+                }
+                at = end;
+            }
+            // Only the ordinary target sampler consumes RNG, and only through
+            // the first mismatch or EOS. Unmarked peers keep their logits.
+            let mut picks = (sample.verify)(&lanes)?.into_iter();
+            let mut offset = 0;
+            for (s, &marked) in segments.iter().zip(sample.lanes) {
+                verified.push(if marked {
+                    picks.next().context("missing sampled DeepSeek pick")?
+                } else {
+                    (
+                        GenerationRow::Single(ScoreRow::Logits(std::mem::take(
+                            &mut scores[offset],
+                        ))),
+                        1,
+                    )
+                });
+                offset += s.tokens.len();
+            }
+            ensure!(
+                at == scores.len() && picks.next().is_none(),
+                "wrong sampled DeepSeek count"
+            );
+        } else {
+            let picks = self.output.greedy(last, &residual, &rows)?;
+            for s in segments {
+                let end = at + s.tokens.len();
+                verified.push(GenerationRow::verify_greedy(
+                    &s.tokens[1..],
+                    picks
+                        .get(at..end)
+                        .context("missing DeepSeek verifier rows")?,
+                )?);
+                at = end;
+            }
+            ensure!(at == picks.len(), "excess DeepSeek verifier rows");
+        }
+        Ok((verified, capture.finish()?))
+    }
+
+    pub(super) fn commit_verification(
+        &mut self,
+        segments: &[Segment<'_>],
+        accepted: &[usize],
+    ) -> Result<()> {
+        let spans = segments.iter().map(segment_span).collect::<Vec<_>>();
+        let plan = WindowPlan::new(self.shape, &spans)?;
+        for rank in &mut self.ranks {
+            rank.gpu.ctx.bind_to_thread()?;
+            rank.stage.commit_verified(
+                &rank.gpu,
+                &mut rank.work,
+                &mut rank.state,
+                &plan,
+                accepted,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn commit_features(
@@ -663,6 +775,7 @@ impl Pipeline {
         &mut self,
         segments: &[Segment<'_>],
         mut capture: Option<&mut DraftFeatures>,
+        verifying: bool,
     ) -> Result<ResidualBatch> {
         let requests = segments
             .iter()
@@ -718,6 +831,7 @@ impl Pipeline {
             &self.links,
             &mut self.host_relays,
         )?;
+        link.verifying = verifying;
         for index in 0..self.ranks.len() {
             let (earlier, rest) = self.ranks.split_at_mut(index);
             let rank = &mut rest[0];

@@ -114,7 +114,15 @@ impl<'batch> PreparedWindow<'batch> {
             slots: &self.indices,
             width: self.width,
             stride: self.stride,
+            verification: self.verification_positions(),
         }
+    }
+
+    fn verification_positions(&self) -> Option<&[u32]> {
+        self.accepted
+            .iter()
+            .all(|&n| n == 0)
+            .then_some(self.plan.positions())
     }
 }
 
@@ -131,6 +139,34 @@ pub struct StagedWindow<'cache, 'batch> {
 }
 
 impl WindowCache {
+    /// The verification forward leaves the original ring intact and the
+    /// proposed rows in staging. One copy plan is shared across all layers.
+    pub(super) fn commit_verified(
+        &mut self,
+        gpu: &Gpu,
+        plan: &WindowPlan,
+        accepted: &[usize],
+        copies: Option<&CudaSlice<i32>>,
+    ) -> Result<()> {
+        ensure!(
+            self.shape == plan.shape()
+                && plan.sequences().len() == accepted.len()
+                && plan
+                    .sequences()
+                    .iter()
+                    .zip(accepted)
+                    .all(|(s, &n)| self.position(s.slot) == Some(s.start) && n <= s.rows),
+            "stale DeepSeek verifier window"
+        );
+        if let Some(pairs) = copies {
+            self.pages.copy_uploaded(gpu, pairs)?;
+        }
+        for (s, &n) in plan.sequences().iter().zip(accepted) {
+            self.next[s.slot] = s.start + n;
+        }
+        Ok(())
+    }
+
     pub fn new(
         gpu: &Gpu,
         shape: WindowShape,
@@ -260,7 +296,16 @@ impl StagedWindow<'_, '_> {
                     scale,
                 )
             } else {
-                window.attend_encoded(gpu, None, q, &batch.indices, batch.stride, sinks, scale)
+                window.attend_encoded(
+                    gpu,
+                    None,
+                    q,
+                    &batch.indices,
+                    batch.stride,
+                    sinks,
+                    scale,
+                    batch.verification_positions(),
+                )
             };
         }
         let rows = self.plan.positions().len();

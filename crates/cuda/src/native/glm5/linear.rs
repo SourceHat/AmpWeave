@@ -108,6 +108,8 @@ pub(in crate::native) fn half_words(
 enum Storage {
     Dense(CudaSlice<u16>),
     Packed(PackedLinear),
+    // EXL3 reconstruction is [input, output], unlike checkpoint dense tensors.
+    Reconstructed(CudaSlice<u16>),
 }
 
 fn load_dense_parts(
@@ -206,8 +208,18 @@ impl Matrix {
     pub(in crate::native) fn packed_weights(&self) -> Option<&PackedLinear> {
         match &self.data {
             Storage::Packed(weight) => Some(weight),
-            Storage::Dense(_) => None,
+            Storage::Dense(_) | Storage::Reconstructed(_) => None,
         }
+    }
+
+    pub(in crate::native) fn retain_basis(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        let bytes = self.input * self.output * size_of::<u16>();
+        if bytes <= *room && matches!(self.data, Storage::Packed(_)) {
+            let basis = self.reconstruct_fp16_basis(gpu)?;
+            self.data = Storage::Reconstructed(basis);
+            *room -= bytes;
+        }
+        Ok(())
     }
 
     pub(super) fn dense_values(
@@ -244,7 +256,7 @@ impl Matrix {
     pub(in crate::native) fn dense_weights(&self) -> Option<&CudaSlice<u16>> {
         match &self.data {
             Storage::Dense(weight) => Some(weight),
-            Storage::Packed(_) => None,
+            Storage::Packed(_) | Storage::Reconstructed(_) => None,
         }
     }
 
@@ -323,6 +335,7 @@ impl Matrix {
         let dims = (rows, self.input, self.output);
         match &self.data {
             Storage::Dense(m) => gpu.gemm(x, m, y, dims, true, true),
+            Storage::Reconstructed(m) => gpu.gemm(x, m, y, dims, true, false),
             Storage::Packed(m) => {
                 if m.try_fixed(gpu, x, y, rows)? {
                     return Ok(());

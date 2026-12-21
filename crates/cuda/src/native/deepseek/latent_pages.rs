@@ -16,6 +16,7 @@ struct Pool {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Selection {
     window: Const,
     compressed: Const,
@@ -90,6 +91,7 @@ pub(super) struct EncodedWindow<'a> {
     pub slots: &'a CudaSlice<i32>,
     pub width: usize,
     pub stride: usize,
+    pub verification: Option<&'a [u32]>,
 }
 
 pub struct LatentPages {
@@ -330,7 +332,7 @@ impl LatentPages {
             packed.resize(packed.len() + keys - list.len(), i32::MIN);
         }
         let indices = gpu.upload(&packed)?;
-        self.attend_encoded(gpu, compressed, query, &indices, keys, sinks, scale)
+        self.attend_encoded(gpu, compressed, query, &indices, keys, sinks, scale, None)
     }
 
     /// Keep sparse indexer results device-resident as they enter MLA.
@@ -372,6 +374,7 @@ impl LatentPages {
                 slots,
                 width: window_width,
                 stride: window_width,
+                verification: None,
             }),
             selected,
             sinks,
@@ -395,6 +398,7 @@ impl LatentPages {
                 && compressed.layout.rows_per_page() == selected.layout().rows_per_page(),
             "DeepSeek selected rows do not match the compressed attention pages"
         );
+        let verification = window.as_ref().and_then(|w| w.verification);
         let (window_slots, window_width, window_stride) = if let Some(w) = window {
             ensure!(
                 w.width <= w.stride && rows.checked_mul(w.stride) == Some(w.slots.len()),
@@ -424,9 +428,11 @@ impl LatentPages {
             (rows, keys),
             sinks,
             scale,
+            verification,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn attend_encoded(
         &self,
         gpu: &Gpu,
@@ -436,6 +442,7 @@ impl LatentPages {
         keys: usize,
         sinks: &CudaSlice<f32>,
         scale: f32,
+        verification: Option<&[u32]>,
     ) -> Result<CudaSlice<u16>> {
         ensure!(
             keys > 0 && indices.len().is_multiple_of(keys),
@@ -456,6 +463,7 @@ impl LatentPages {
             (indices.len() / keys, keys),
             sinks,
             scale,
+            verification,
         )
     }
 
@@ -469,6 +477,7 @@ impl LatentPages {
         (rows, keys): (usize, usize),
         sinks: &CudaSlice<f32>,
         scale: f32,
+        verification: Option<&[u32]>,
     ) -> Result<CudaSlice<u16>> {
         let heads = sinks.len();
         let width = Fp8MlaPages::HEAD;
@@ -480,9 +489,25 @@ impl LatentPages {
                 && scale > 0.,
             "invalid DeepSeek sparse attention query"
         );
-        let rows_i32 = i32::try_from(rows)?;
+        ensure!(
+            verification.is_none_or(|positions| positions.len() == rows),
+            "invalid verification positions"
+        );
+        // With a full 128-token tail and 512 indexed keys, every row has the
+        // same offsets and SM80 uses the single-query accumulation order.
+        let verification = verification.filter(|positions| {
+            !(heads == 64
+                && rows <= 8
+                && indices.window_count == 128
+                && indices.compressed_count == 512
+                && positions.iter().all(|&pos| pos >= 127))
+        });
         let query_workspace = keys * (width * 2 + heads * 6);
-        let tile = ((32 << 20) / query_workspace).clamp(1, 32).min(rows);
+        let tile = if verification.is_some() {
+            1
+        } else {
+            ((32 << 20) / query_workspace).clamp(1, 32).min(rows)
+        };
         let mut latent: CudaSlice<u16> = unsafe { gpu.overwritten(tile * keys * width)? };
         let mut scores: CudaSlice<f32> = unsafe { gpu.overwritten(tile * keys * heads)? };
         let mut weights: CudaSlice<u16> = unsafe { gpu.overwritten(tile * keys * heads)? };
@@ -493,29 +518,59 @@ impl LatentPages {
             rows: 0,
         };
         let compressed = compressed.map_or(empty, |cache| cache.pool(gpu));
-        status(
-            unsafe {
-                ampweave_deepseek_sparse_mla(
-                    gpu.raw(),
-                    gpu.blas,
-                    &self.pool(gpu),
-                    &compressed,
-                    gpu.read(query),
-                    indices,
-                    gpu.read(sinks),
-                    gpu.write(&mut out),
-                    gpu.write(&mut latent),
-                    gpu.write(&mut scores),
-                    gpu.write(&mut weights),
-                    rows_i32,
-                    heads.try_into()?,
-                    keys.try_into()?,
-                    tile.try_into()?,
-                    scale,
+        // A one-query cuBLAS call can round differently from strided batches.
+        // Short windows must also place the compressed keys immediately after
+        // the visible tail, just as a single target step does.
+        let mut launch =
+            |indices: &Selection, start: usize, count: usize, keys: usize| -> Result<()> {
+                let offset = start * heads * width * size_of::<u16>();
+                status(
+                    unsafe {
+                        ampweave_deepseek_sparse_mla(
+                            gpu.raw(),
+                            gpu.blas,
+                            &self.pool(gpu),
+                            &compressed,
+                            gpu.read(query).wrapping_byte_add(offset),
+                            indices,
+                            gpu.read(sinks),
+                            gpu.write(&mut out).wrapping_byte_add(offset),
+                            gpu.write(&mut latent),
+                            gpu.write(&mut scores),
+                            gpu.write(&mut weights),
+                            count.try_into()?,
+                            heads.try_into()?,
+                            keys.try_into()?,
+                            tile.try_into()?,
+                            scale,
+                        )
+                    },
+                    "DeepSeek paged sparse attention",
                 )
-            },
-            "DeepSeek paged sparse attention",
-        )?;
+            };
+        if let Some(positions) = verification {
+            for (i, &pos) in positions.iter().enumerate() {
+                let mut row = *indices;
+                let visible = (pos as usize + 1).min(row.window_count as usize);
+                let cols = (visible + row.compressed_count as usize).next_multiple_of(8);
+                ensure!(cols > 0 && cols <= keys, "invalid verification window");
+                row.window = row
+                    .window
+                    .wrapping_byte_add(i * row.window_stride as usize * size_of::<i32>());
+                if row.compressed.is_null() {
+                    row.window_count = cols.try_into()?;
+                    row.window_stride = row.window_count;
+                } else {
+                    row.window_count = visible.try_into()?;
+                    row.compressed = row
+                        .compressed
+                        .wrapping_byte_add(i * row.compressed_count as usize * size_of::<i32>());
+                }
+                launch(&row, i, 1, cols)?;
+            }
+        } else {
+            launch(indices, 0, rows, keys)?;
+        }
         Ok(out)
     }
 }

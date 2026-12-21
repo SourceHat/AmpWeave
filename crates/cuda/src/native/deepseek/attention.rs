@@ -136,6 +136,18 @@ impl AttentionInput<'_> {
 }
 
 impl PackedAttention {
+    pub(super) fn retain_bases(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        for matrix in [
+            &mut self.query_out,
+            &mut self.output,
+            &mut self.query_in,
+            &mut self.window_key,
+        ] {
+            matrix.retain_basis(gpu, room)?;
+        }
+        Ok(())
+    }
+
     pub fn load(
         gpu: &Gpu,
         weights: &WeightArchive,
@@ -382,6 +394,14 @@ impl PackedAttention {
         // Whatever the selected cache layout, this checkpoint does not apply
         // another RMSNorm across the expanded query heads.
         self.rotate(gpu, &mut query, batch.positions(), false)?;
+        #[cfg(test)]
+        {
+            use super::pipeline::verification_trace::snapshot;
+            snapshot(gpu, rows, hidden, shape.hidden)?;
+            snapshot(gpu, rows, &q, shape.query_rank)?;
+            snapshot(gpu, rows, &kv, HEAD)?;
+            snapshot(gpu, rows, &query, shape.heads_width())?;
+        }
         Ok(AttentionInput {
             batch,
             owner: self.layer.layer,
@@ -407,6 +427,8 @@ impl PackedAttention {
             "DeepSeek attention input belongs to another layer"
         );
         self.rotate(gpu, &mut attended, positions, true)?;
+        #[cfg(test)]
+        super::pipeline::verification_trace::snapshot(gpu, rows, &attended, shape.heads_width())?;
         if (shape.groups, shape.group_width(), shape.output_rank) != (8, 4096, 1024)
             || !work.projection.output_groups(
                 gpu,
@@ -457,6 +479,8 @@ impl PackedAttention {
                 )?;
             }
         }
+        #[cfg(test)]
+        super::pipeline::verification_trace::snapshot(gpu, rows, &work.joined, shape.output_width())?;
         work.projection
             .input(gpu, &work.joined, rows, shape.output_width())?;
         work.projection.bf16(gpu, &self.output, rows, shape.hidden)

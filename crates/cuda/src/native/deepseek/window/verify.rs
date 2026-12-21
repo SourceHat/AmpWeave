@@ -14,7 +14,7 @@ fn words(g: &Gpu, count: usize, seed: usize) -> Result<CudaSlice<u16>> {
     g.upload(&values)
 }
 
-fn compare_window(g: &Gpu, rope: &Rotary, width: usize) -> Result<Value> {
+fn compare_window(g: &Gpu, rope: &Rotary, width: usize, defer: bool) -> Result<Value> {
     const HEAD: usize = Fp8MlaPages::HEAD;
     const HEADS: usize = 4;
     let geometry = WindowShape::new(width, 3, 512, 524_288)?;
@@ -65,7 +65,9 @@ fn compare_window(g: &Gpu, rope: &Rotary, width: usize) -> Result<Value> {
             }
         }
         let plan = WindowPlan::new(geometry, sequences)?;
-        let batch = PreparedWindow::upload(g, &plan, accepted)?;
+        let zeros = vec![0; accepted.len()];
+        let initial_commit = if defer { &zeros } else { accepted };
+        let batch = PreparedWindow::upload(g, &plan, initial_commit)?;
         let n = plan.positions().len();
         let mask = g.download(&batch.indices)?;
         for (row, indices) in mask.chunks_exact(batch.stride).enumerate() {
@@ -116,7 +118,21 @@ fn compare_window(g: &Gpu, rope: &Rotary, width: usize) -> Result<Value> {
             );
             outputs += a.len();
             old.commit(g, accepted)?;
-            new.commit(g, accepted)?;
+            new.commit(g, initial_commit)?;
+            if defer {
+                ensure!(
+                    sequences
+                        .iter()
+                        .all(|s| after.position(s.slot) == Some(s.start))
+                );
+                let pairs = plan
+                    .commit(accepted)?
+                    .into_iter()
+                    .flat_map(|(src, dst)| [src as i32, dst as i32])
+                    .collect::<Vec<_>>();
+                let copies = (!pairs.is_empty()).then(|| g.upload(&pairs)).transpose()?;
+                after.commit_verified(g, &plan, accepted, copies.as_ref())?;
+            }
             for (request, keep) in sequences.iter().zip(accepted) {
                 ensure!(after.position(request.slot) == Some(request.start + keep));
             }
@@ -128,7 +144,7 @@ fn compare_window(g: &Gpu, rope: &Rotary, width: usize) -> Result<Value> {
         }
     }
     Ok(
-        json!({"width":width,"steps":steps.len(),"mask_words":masks,"attention_words":outputs,"cache_bytes":cache_bytes}),
+        json!({"width":width,"deferred":defer,"steps":steps.len(),"mask_words":masks,"attention_words":outputs,"cache_bytes":cache_bytes}),
     )
 }
 
@@ -144,7 +160,13 @@ fn shared_window_batch_keeps_attention_ring_and_commits_exact() -> Result<()> {
         let root = std::env::var_os("AMPWEAVE_WINDOW_MODEL").context("model")?;
         let rotary = Rotary::open(Path::new(&root))?;
         site = "window_parity";
-        Ok(json!({"passed":true,"cases":[compare_window(&g, &rotary, 13)?,compare_window(&g, &rotary, 128)?]}))
+        let mut cases = Vec::new();
+        for width in [13, 128] {
+            for defer in [false, true] {
+                cases.push(compare_window(&g, &rotary, width, defer)?);
+            }
+        }
+        Ok(json!({"passed":true,"cases":cases}))
     })().unwrap_or_else(|error| json!({
         "passed":false,"failure_site":site,
         "native_status":error.chain().find_map(|cause| cause.to_string().rsplit_once(" returned native status ")?.1.parse::<i32>().ok()),

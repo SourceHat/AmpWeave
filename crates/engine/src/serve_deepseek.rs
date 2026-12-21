@@ -44,9 +44,15 @@ pub(super) struct Args {
     /// Size the KV pool at load time. Slots are ceil(budget / allocated KV tokens).
     #[arg(long)]
     auto_kv_slot_budget: Option<usize>,
+    /// Keep EXL3 projections in spare rank memory after sizing the full KV pool.
+    #[arg(long, requires = "auto_kv_slot_budget")]
+    resident_projections: bool,
     /// Use the checkpoint's built-in drafter for greedy decode.
     #[arg(long)]
     dspark: bool,
+    /// Check DSpark proposals with the request's ordinary target sampler.
+    #[arg(long, requires = "dspark")]
+    sampled_dspark: bool,
     #[arg(long, value_enum, default_value = "host")]
     transport: Link,
     #[arg(long, default_value_t = 2048)]
@@ -159,7 +165,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         Arc::new(chat),
         move |chat, rx, metrics| {
             let cancel = metrics.load_cancel();
-            let pipeline = Pipeline::load_prepared_observed(
+            let mut pipeline = Pipeline::load_prepared_observed(
                 &devices,
                 checkpoint.with_load_cancel(cancel.clone()),
                 &args.engram_dir,
@@ -175,16 +181,25 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 },
             )?;
             cancel.check()?;
+            if args.resident_projections {
+                let bytes = pipeline.retain_projection_bases(settings)?;
+                eprintln!("DeepSeek resident projection bytes: {bytes}");
+                cancel.check()?;
+            }
             metrics.set_transport_links(pipeline.transport_links());
             let (scheduler, active) = if let Some(budget) = auto_kv {
                 let pool = pipeline.kv_tokens();
                 let active = budget.div_ceil(pool);
-                ensure!(active == a.max_running, "DeepSeek automatic slot geometry changed");
+                ensure!(
+                    active == a.max_running,
+                    "DeepSeek automatic slot geometry changed"
+                );
                 (make_scheduler(pool, active)?, active)
             } else {
                 (scheduler, a.max_running)
             };
             let mut model = Serving::new(pipeline, active)?;
+            model.enable_sampled_draft(args.sampled_dspark);
             metrics.report_startup(StartupStage::Warmup, None);
             model.warmup(special.bos_token_id)?;
             worker::run(

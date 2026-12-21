@@ -30,6 +30,7 @@ fn verify(
     let mut new_mla = LatentPages::new(gpu, pool.latent(mode)?, rope, true)?;
     let mut old_index = index.cache(gpu, pool.index(mode)?)?;
     let mut new_index = index.cache(gpu, pool.index(mode)?)?;
+    verify_partial(gpu, &comp, model, pool, shape)?;
     let pages = [[6, 1], [0, 4], [2, 7], [5, 3]];
     let batches = [
         [(1, 0, 1), (0, 0, 1), (3, 0, 1), (2, 0, 1)],
@@ -126,6 +127,77 @@ fn verify(
         "cache_bytes":cache_bytes,"closed_rows":closed_rows,"pending_words":pending_words,
         "separate_projections":old_projections,"packed_projections":new_projections,
     }))
+}
+
+// Compare the next compressed row after every possible DSpark rejection.
+// The two requests start on different parities and use reversed slot order.
+fn verify_partial(
+    gpu: &Gpu,
+    comp: &PackedCompressor,
+    model: &AttentionLayout,
+    pool: CachePool,
+    shape: WindowShape,
+) -> Result<()> {
+    let mut work = comp.scratch(gpu, 16)?;
+    let mut serial = comp.scratch(gpu, 16)?;
+    let input = gpu.upload(
+        &(0..14 * model.hidden)
+            .map(|i| bf16::from_f32(((i * 37 + i / 13) % 293) as f32 / 256. - 0.5).to_bits())
+            .collect::<Vec<_>>(),
+    )?;
+    let seq = [
+        CacheSequence {
+            window: WindowSequence {
+                slot: 1,
+                start: 1,
+                rows: 6,
+            },
+            pages: &[2],
+        },
+        CacheSequence {
+            window: WindowSequence {
+                slot: 0,
+                start: 0,
+                rows: 6,
+            },
+            pages: &[5],
+        },
+    ];
+    let cache = CacheBatch::new(shape, pool, &seq)?;
+    let mut plan = CompressionBatch::new(&cache, comp.norm.compression())?;
+    plan.defer = true;
+    for keep in 0..=6 {
+        let mut reference = [comp.cursor(gpu, 0)?, comp.cursor(gpu, 0)?];
+        let mut trial = [comp.cursor(gpu, 0)?, comp.cursor(gpu, 0)?];
+        for slots in [&mut reference, &mut trial] {
+            comp.append_span(gpu, &mut serial, &mut slots[1], &input, 13..14)?;
+        }
+        let accepted = [keep, 6 - keep];
+        comp.append_batch(gpu, &mut work, &mut trial, &input, &plan)?;
+        ensure!(trial[0].position() == 0 && trial[1].position() == 1);
+        work.commit_verified(gpu, &mut trial, cache.window().sequences(), &accepted)?;
+        for (n, &used) in accepted.iter().enumerate() {
+            let slot = seq[n].window.slot;
+            if used != 0 {
+                comp.append_span(
+                    gpu,
+                    &mut serial,
+                    &mut reference[slot],
+                    &input,
+                    n * 6..n * 6 + used,
+                )?;
+            }
+            ensure!(trial[slot].position() == reference[slot].position());
+            let a = comp.append_span(gpu, &mut serial, &mut reference[slot], &input, 12..14)?;
+            let b = comp.append_span(gpu, &mut work, &mut trial[slot], &input, 12..14)?;
+            ensure!(
+                a.span == b.span
+                    && gpu.download(a.latents().unwrap())? == gpu.download(b.latents().unwrap())?,
+                "partial verification changed subsequent compressed rows"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

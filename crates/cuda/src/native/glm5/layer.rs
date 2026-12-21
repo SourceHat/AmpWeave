@@ -54,6 +54,13 @@ pub(crate) struct FfnScratch {
 }
 
 impl FeedForward {
+    pub(in crate::native) fn retain_bases(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        for matrix in [&mut self.gate, &mut self.up, &mut self.down] {
+            matrix.retain_basis(gpu, room)?;
+        }
+        Ok(())
+    }
+
     pub fn load(gpu: &Gpu, pack: &Checkpoint, prefix: &str, width: usize) -> Result<Self> {
         Self::load_weights(
             gpu,
