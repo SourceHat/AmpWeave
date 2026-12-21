@@ -22,15 +22,19 @@ mod draft_range_test;
 mod output_groups_test;
 
 unsafe extern "C" {
-    fn ampweave_deepseek_output_groups(
+    fn ampweave_deepseek_unpack_groups(
         stream: Ptr,
         banks: *const [*const u16; 3],
+        dense: Ptr,
+        words: i32,
+    ) -> i32;
+    fn ampweave_deepseek_output_groups(
+        stream: Ptr,
+        dense: Const,
         input: Const,
         out: Ptr,
-        dense: Ptr,
         scratch: Ptr,
         rows: i32,
-        words: i32,
     ) -> i32;
 
     fn ampweave_deepseek_draft_input(
@@ -133,57 +137,114 @@ pub(super) struct PackedWorkspace {
     output: CudaSlice<f32>,
 }
 
+const GROUPS: usize = 8;
+const GROUP_IN: usize = 4096;
+const GROUP_OUT: usize = 1024;
+const GROUP_VALUES: usize = GROUPS * GROUP_IN * GROUP_OUT;
+
+pub(super) enum OutputGroups {
+    Matrices(Vec<Matrix>),
+    Resident(CudaSlice<u16>),
+}
+
+impl OutputGroups {
+    pub(super) fn matrices(&self) -> &[Matrix] {
+        match self {
+            Self::Matrices(matrices) => matrices,
+            Self::Resident(_) => &[],
+        }
+    }
+
+    /// The unpacked layout is identical for the transient and retained path.
+    fn unpack(&self, gpu: &Gpu, dense: &mut CudaSlice<u16>) -> Result<Option<usize>> {
+        let groups = self.matrices();
+        if groups.len() != GROUPS || dense.len() < GROUP_VALUES {
+            return Ok(None);
+        }
+        let mut banks = [[std::ptr::null(); 3]; GROUPS];
+        let mut words = 0;
+        let mut released = 0;
+        for (bank, matrix) in banks.iter_mut().zip(groups) {
+            let Some(weight) = matrix.packed_weights() else {
+                return Ok(None);
+            };
+            let Some((width, parts)) = weight.mul1_parts(gpu, GROUP_IN, GROUP_OUT) else {
+                return Ok(None);
+            };
+            if !matches!(width, 64 | 96) || (words != 0 && words != width) {
+                return Ok(None);
+            }
+            words = width;
+            *bank = parts;
+            released += weight.storage_bytes();
+        }
+        status(
+            unsafe {
+                ampweave_deepseek_unpack_groups(
+                    gpu.raw(),
+                    banks.as_ptr(),
+                    gpu.write(dense),
+                    words.try_into()?,
+                )
+            },
+            "unpack DeepSeek grouped projections",
+        )?;
+        Ok(Some(released))
+    }
+
+    pub(super) fn retain(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        let bytes = GROUP_VALUES * size_of::<u16>();
+        if *room >= bytes && gpu.stable_fp16_matmul && self.matrices().len() == GROUPS {
+            let mut dense = unsafe { gpu.overwritten(GROUP_VALUES)? };
+            if let Some(released) = self.unpack(gpu, &mut dense)? {
+                *self = Self::Resident(dense);
+                *room -= bytes.saturating_sub(released);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl PackedWorkspace {
     /// Pack all eight wo_a operations into the workspace already reserved for wq_b.
     pub(super) fn output_groups(
         &mut self,
         gpu: &Gpu,
-        groups: &[Matrix],
+        groups: &OutputGroups,
         attended: &CudaSlice<u16>,
         joined: &mut CudaSlice<u16>,
         rows: usize,
     ) -> Result<bool> {
-        const GROUPS: usize = 8;
-        const K: usize = 4096;
-        const N: usize = 1024;
-        let dense = self.projection.dense_scratch();
+        const K: usize = GROUP_IN;
+        const N: usize = GROUP_OUT;
         if !gpu.stable_fp16_matmul
-            || groups.len() != GROUPS
             || !(1..=4096).contains(&rows)
             || rows > self.rows
-            || dense.len() < GROUPS * K * N
             || self.output.len() < rows * GROUPS * (K / 2 + N)
             || attended.len() != rows * GROUPS * K
             || joined.len() < rows * GROUPS * N
         {
             return Ok(false);
         }
-        let mut banks = [[std::ptr::null(); 3]; GROUPS];
-        let mut words = 0;
-        for (bank, matrix) in banks.iter_mut().zip(groups) {
-            let Some((width, parts)) = matrix
-                .packed_weights()
-                .and_then(|w| w.mul1_parts(gpu, K, N))
-            else {
-                return Ok(false);
-            };
-            if !matches!(width, 64 | 96) || (words != 0 && words != width) {
-                return Ok(false);
+        let dense = match groups {
+            OutputGroups::Resident(dense) => dense,
+            OutputGroups::Matrices(_) => {
+                let scratch = self.projection.dense_scratch();
+                if groups.unpack(gpu, scratch)?.is_none() {
+                    return Ok(false);
+                }
+                &*scratch
             }
-            words = width;
-            *bank = parts;
-        }
+        };
         status(
             unsafe {
                 ampweave_deepseek_output_groups(
                     gpu.raw(),
-                    banks.as_ptr(),
+                    gpu.read(dense),
                     gpu.read(attended),
                     gpu.write(joined),
-                    gpu.write(dense),
                     gpu.write(&mut self.output),
                     rows.try_into()?,
-                    words.try_into()?,
                 )
             },
             "DeepSeek grouped output projection",

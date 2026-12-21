@@ -141,6 +141,13 @@ pub enum Sample {
 }
 
 impl Draft {
+    pub(super) fn retain_output_groups(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        for layer in &mut self.layers {
+            layer.retain_output_groups(gpu, room)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn retain_bases(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
         for layer in &mut self.layers {
             layer.retain_bases(gpu, room)?;

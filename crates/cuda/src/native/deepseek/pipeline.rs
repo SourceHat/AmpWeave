@@ -465,6 +465,20 @@ impl Pipeline {
             {
                 draft.model.retain_bases(gpu, &mut room)?;
             }
+            // Only use slack left after KV and all existing resident projections.
+            // Reclaim the packed bases released by the first pass before budgeting wo_a.
+            gpu.synchronize()?;
+            let (free_now, _) = gpu.memory()?;
+            room = (allowed as usize)
+                .saturating_sub(total - free_now)
+                .saturating_sub(settings.workspace_bytes.try_into()?)
+                .min(available);
+            rank.stage.retain_output_groups(gpu, &mut room)?;
+            if i == last
+                && let Some(draft) = &mut self.draft
+            {
+                draft.model.retain_output_groups(gpu, &mut room)?;
+            }
             gpu.synchronize()?;
             retained += (available - room) as u64;
         }

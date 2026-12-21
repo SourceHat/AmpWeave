@@ -40,6 +40,10 @@ pub(super) enum Branch<'a> {
 }
 
 impl Layer {
+    pub(super) fn retain_output_groups(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        self.attention.retain_output_groups(gpu, room)
+    }
+
     pub(super) fn retain_bases(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
         self.attention.retain_bases(gpu, room)?;
         self.ffn.retain_shared(gpu, room)

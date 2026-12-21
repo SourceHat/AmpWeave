@@ -193,22 +193,26 @@ extern "C" int ampweave_deepseek_project_fp16(cudaStream_t stream, const half* x
         : deepseek_projection::launch(stream, x, weights, static_cast<half*>(out), rows, k, n, 1);
 }
 
-extern "C" int ampweave_deepseek_output_groups(cudaStream_t stream,
-        const AmpWeaveStockBank* banks, const __nv_bfloat16* x, __nv_bfloat16* out,
-        half* dense, float* scratch, int rows, int words) {
-    if (!stream || !banks || !x || !out || !dense || !scratch || rows < 1 || rows > 4096 ||
-        (words != 64 && words != 96)) return cudaErrorInvalidValue;
+extern "C" int ampweave_deepseek_unpack_groups(cudaStream_t stream,
+        const AmpWeaveStockBank* banks, half* dense, int words) {
+    if (!stream || !banks || !dense || (words != 64 && words != 96))
+        return cudaErrorInvalidValue;
     OutputGroups weights;
     for (int g = 0; g < Groups; ++g) weights.bank[g] = banks[g];
     const dim3 grid(GroupN / 128, GroupK / 128, Groups);
     if (words == 96) unpack_groups<6><<<grid, RH_THREADS, 0, stream>>>(weights, dense);
     else unpack_groups<4><<<grid, RH_THREADS, 0, stream>>>(weights, dense);
-    auto rc = cudaPeekAtLastError();
-    if (rc != cudaSuccess) return rc;
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_deepseek_output_groups(cudaStream_t stream, const half* dense,
+        const __nv_bfloat16* x, __nv_bfloat16* out, float* scratch, int rows) {
+    if (!stream || !x || !out || !dense || !scratch || rows < 1 || rows > 4096)
+        return cudaErrorInvalidValue;
     auto* input = reinterpret_cast<half*>(scratch);
     auto* result = scratch + size_t(rows) * Groups * GroupK / 2;
     gather_groups<<<rows * Groups * GroupK / 256, 256, 0, stream>>>(x, input, rows);
-    rc = cudaPeekAtLastError();
+    auto rc = cudaPeekAtLastError();
     if (rc != cudaSuccess) return rc;
     rc = deepseek_projection::launch(stream, input, dense, result, rows, GroupK, GroupN, Groups);
     if (rc != cudaSuccess) return rc;

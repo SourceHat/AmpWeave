@@ -1,5 +1,7 @@
 use super::{
-    LatentPages, SlotSelection, WindowCache, projection::PackedWorkspace, window::PreparedWindow,
+    LatentPages, SlotSelection, WindowCache,
+    projection::{OutputGroups, PackedWorkspace},
+    window::PreparedWindow,
 };
 use crate::native::{
     Const, Gpu, Ptr,
@@ -76,7 +78,7 @@ pub struct PackedAttention {
     query_in: Matrix,
     query_out: Matrix,
     window_key: Matrix,
-    group_out: Vec<Matrix>,
+    group_out: OutputGroups,
     output: Matrix,
     q_norm: CudaSlice<u16>,
     k_norm: CudaSlice<u16>,
@@ -146,6 +148,10 @@ impl PackedAttention {
             matrix.retain_basis(gpu, room)?;
         }
         Ok(())
+    }
+
+    pub(super) fn retain_output_groups(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
+        self.group_out.retain(gpu, room)
     }
 
     pub fn load(
@@ -222,7 +228,7 @@ impl PackedAttention {
             query_in: matrix("wq_a", h, r)?,
             query_out: matrix("wq_b", r, shape.heads_width())?,
             window_key: matrix("wkv", h, HEAD)?,
-            group_out,
+            group_out: OutputGroups::Matrices(group_out),
             output: matrix("wo_b", shape.output_width(), h)?,
             q_norm: norm("q_norm.weight", r)?,
             k_norm: norm("kv_norm.weight", HEAD)?,
@@ -264,7 +270,7 @@ impl PackedAttention {
         let mut matrices = Vec::new();
         for l in layers {
             matrices.extend([&l.query_in, &l.query_out, &l.window_key, &l.output]);
-            matrices.extend(&l.group_out);
+            matrices.extend(l.group_out.matrices());
         }
         let input = shape
             .hidden
@@ -446,7 +452,11 @@ impl PackedAttention {
             let heads_width = shape.heads_width().try_into()?;
             let rank_i32 = shape.output_rank.try_into()?;
             let combined = shape.output_width().try_into()?;
-            for (g, matrix) in self.group_out.iter().enumerate() {
+            ensure!(
+                !self.group_out.matrices().is_empty(),
+                "incompatible resident output geometry"
+            );
+            for (g, matrix) in self.group_out.matrices().iter().enumerate() {
                 status(
                     unsafe {
                         ampweave_deepseek_attention_columns(
@@ -480,7 +490,12 @@ impl PackedAttention {
             }
         }
         #[cfg(test)]
-        super::pipeline::verification_trace::snapshot(gpu, rows, &work.joined, shape.output_width())?;
+        super::pipeline::verification_trace::snapshot(
+            gpu,
+            rows,
+            &work.joined,
+            shape.output_width(),
+        )?;
         work.projection
             .input(gpu, &work.joined, rows, shape.output_width())?;
         work.projection.bf16(gpu, &self.output, rows, shape.hidden)
