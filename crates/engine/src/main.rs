@@ -143,6 +143,11 @@ enum Command {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Inspect Mistral 5 GGUF geometry and tensor inventory without loading CUDA.
+    InspectMistral5 {
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Inspect a Clef or RLCD GGUF and its SystemOne decision geometry.
     InspectClef {
         #[arg(long)]
@@ -660,6 +665,16 @@ async fn main() -> Result<()> {
         Command::InspectGguf { file } => {
             let archive = ampweave_core::gguf::Archive::open(&file)?;
             println!("{}", serde_json::to_string_pretty(&archive.report()?)?);
+        }
+        Command::InspectMistral5 { file } => {
+            let archive = ampweave_core::gguf::Archive::open(&file)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config": archive.mistral5_config()?,
+                    "report": archive.report()?,
+                }))?
+            );
         }
         Command::InspectClef { file } => {
             use ampweave_core::gguf::{Archive, clef::Layout};

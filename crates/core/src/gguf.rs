@@ -22,6 +22,7 @@ const BOOL: u32 = 7;
 
 pub mod clef;
 mod inkling;
+pub mod mistral5;
 pub use inkling::InklingExpertBank;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
