@@ -2,7 +2,7 @@
 use super::Message;
 use serde_json::Value;
 
-pub(super) const REPLAY_HINT: &str = "The same tool operation has already returned results more than once in this turn. Use the latest result. Do not repeat that exact operation unless a new prerequisite has changed. Continue with a different useful action or report the blocker.";
+pub(super) const REPLAY_HINT: &str = "The same tool operation has already returned results in this turn. Use the latest result. Do not repeat that exact operation unless a new prerequisite has changed. Continue with a different useful action or report the blocker.";
 
 fn pending(text: &str) -> bool {
     let compact: String = text
@@ -32,9 +32,10 @@ fn pending(text: &str) -> bool {
 /// Match operations, not changing result wrappers (timestamps, command IDs).
 /// Each completed result must belong to its own adjacent single call.
 pub(super) fn repeated_operation(messages: &[Message]) -> bool {
-    let Some(tail) = messages.last_chunk::<6>() else {
+    if messages.len() < 4 {
         return false;
-    };
+    }
+    let tail = &messages[messages.len() - 4..];
     let mut previous = None;
     for pair in tail.chunks_exact(2) {
         let (assistant, result) = (&pair[0], &pair[1]);
@@ -60,7 +61,27 @@ pub(super) fn repeated_operation(messages: &[Message]) -> bool {
         }
         previous = Some(operation);
     }
-    !pending(tail[5].content.as_deref().unwrap_or_default())
+    if pending(tail[3].content.as_deref().unwrap_or_default()) {
+        return false;
+    }
+    true
+}
+
+/// Detect a model that is spending its turn repeating the same reasoning.
+/// Keep this narrow: only adjacent assistant reasoning segments are compared,
+/// and short/prompt-like text is ignored.
+pub(super) fn repeated_reasoning(messages: &[Message]) -> bool {
+    let mut assistant = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "assistant")
+        .take(2);
+    let Some(a) = assistant.next() else { return false; };
+    let Some(b) = assistant.next() else { return false; };
+    let (Some(left), Some(right)) = (&a.reasoning_content, &b.reasoning_content) else {
+        return false;
+    };
+    left.len() >= 96 && right.len() >= 96 && left == right
 }
 
 #[cfg(test)]
@@ -94,12 +115,11 @@ mod tests {
     }
 
     #[test]
-    fn requires_three_adjacent_completed_single_calls() {
+    fn steers_after_two_adjacent_completed_single_calls() {
         let h = history();
+        assert!(repeated_operation(&h[..5]));
         assert!(repeated_operation(&h));
-        for n in 0..h.len() {
-            assert!(!repeated_operation(&h[..n]));
-        }
+        assert!(!repeated_operation(&h[..3]));
         let mut changed = h.clone();
         changed[3].tool_calls[0].function.arguments = r#"{"depth":3,"dir":"."}"#.into();
         assert!(!repeated_operation(&changed));
@@ -108,7 +128,7 @@ mod tests {
         assert!(!repeated_operation(&changed));
         changed = h.clone();
         changed[2].tool_call_id = Some("call_2".into());
-        assert!(!repeated_operation(&changed));
+        assert!(!repeated_operation(&changed[..5]));
         changed = h.clone();
         changed[5].tool_calls.push(h[1].tool_calls[0].clone());
         assert!(!repeated_operation(&changed));
@@ -118,6 +138,17 @@ mod tests {
         changed = h.clone();
         changed[5].tool_calls[0].function.arguments = "{".into();
         assert!(!repeated_operation(&changed));
+    }
+
+    #[test]
+    fn repeated_reasoning_requires_long_identical_segments() {
+        let mut a = Message::text("assistant", "");
+        a.reasoning_content = Some("x".repeat(96));
+        let mut b = Message::text("assistant", "");
+        b.reasoning_content = Some("x".repeat(96));
+        assert!(repeated_reasoning(&[a.clone(), b.clone()]));
+        b.reasoning_content = Some("y".repeat(96));
+        assert!(!repeated_reasoning(&[a, b]));
     }
 
     #[test]

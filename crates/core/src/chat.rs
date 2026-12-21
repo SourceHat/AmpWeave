@@ -455,7 +455,8 @@ impl ChatTokenizer {
             )?
             .text);
         }
-        let replay_hint = self.is_qwen4() && qwen4::repeated_operation(messages);
+        let replay_hint = self.is_qwen4()
+            && (qwen4::repeated_operation(messages) || qwen4::repeated_reasoning(messages));
         let mut messages: Vec<_> = messages
             .iter()
             .map(|message| {
