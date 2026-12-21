@@ -2,9 +2,38 @@
 #include "quant/reconstruct.cuh"
 #include "quant/reconstruct_dot.cuh"
 #include "quant/reconstruct_dot_rows.cuh"
+#include "deepseek_projection.cuh"
+#include <cuda_bf16.h>
 #include <type_traits>
 
 namespace {
+
+// Each DeepSeek wo_a group has its own scales and trellis. Keep the original
+// K order and round the result to BF16 before the following wo_b projection.
+constexpr int Groups = 8, GroupK = 4096, GroupN = 1024;
+struct OutputGroups { AmpWeaveStockBank bank[Groups]; };
+
+template<int Bits>
+__global__ __launch_bounds__(RH_THREADS) void unpack_groups(OutputGroups banks, half* out) {
+    const auto& w = banks.bank[blockIdx.z];
+    reconstruct_had_tile<Bits, 2>(out + blockIdx.z * GroupK * GroupN, w.packed,
+        reinterpret_cast<const half*>(w.suh), reinterpret_cast<const half*>(w.svh),
+        GroupN / 16, 0);
+}
+
+__global__ void gather_groups(const __nv_bfloat16* x, half* grouped, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * Groups * GroupK) return;
+    const int g = i / GroupK % Groups, row = i / (Groups * GroupK);
+    grouped[(g * rows + row) * GroupK + i % GroupK] = __float2half_rn(__bfloat162float(x[i]));
+}
+
+__global__ void join_groups(const float* grouped, __nv_bfloat16* out, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * Groups * GroupN) return;
+    const int g = i / GroupN % Groups, row = i / (Groups * GroupN);
+    out[i] = __float2bfloat16_rn(grouped[(g * rows + row) * GroupN + i % GroupN]);
+}
 
 template<int Codebook, int Bits, bool HalfBits = false>
 int launch(cudaStream_t stream, const uint16_t* packed, const uint16_t* su,
@@ -153,6 +182,38 @@ extern "C" int ampweave_exl3_mul1_rows(cudaStream_t stream, const uint16_t* inpu
     float* partial, int rows, int k, int n, int words) {
     return project_rows(stream, input, packed, su, sv, reinterpret_cast<half*>(out),
         partial, rows, k, n, words);
+}
+
+extern "C" int ampweave_deepseek_project_fp16(cudaStream_t stream, const half* x,
+        const half* weights, void* out, int rows, int k, int n, int fp32) {
+    if (!stream || !x || !weights || !out || rows < 1 || rows > 4096 ||
+        k < 128 || k % 64 || n < 64 || n % 64) return cudaErrorInvalidValue;
+    return fp32
+        ? deepseek_projection::launch(stream, x, weights, static_cast<float*>(out), rows, k, n, 1)
+        : deepseek_projection::launch(stream, x, weights, static_cast<half*>(out), rows, k, n, 1);
+}
+
+extern "C" int ampweave_deepseek_output_groups(cudaStream_t stream,
+        const AmpWeaveStockBank* banks, const __nv_bfloat16* x, __nv_bfloat16* out,
+        half* dense, float* scratch, int rows, int words) {
+    if (!stream || !banks || !x || !out || !dense || !scratch || rows < 1 || rows > 4096 ||
+        (words != 64 && words != 96)) return cudaErrorInvalidValue;
+    OutputGroups weights;
+    for (int g = 0; g < Groups; ++g) weights.bank[g] = banks[g];
+    const dim3 grid(GroupN / 128, GroupK / 128, Groups);
+    if (words == 96) unpack_groups<6><<<grid, RH_THREADS, 0, stream>>>(weights, dense);
+    else unpack_groups<4><<<grid, RH_THREADS, 0, stream>>>(weights, dense);
+    auto rc = cudaPeekAtLastError();
+    if (rc != cudaSuccess) return rc;
+    auto* input = reinterpret_cast<half*>(scratch);
+    auto* result = scratch + size_t(rows) * Groups * GroupK / 2;
+    gather_groups<<<rows * Groups * GroupK / 256, 256, 0, stream>>>(x, input, rows);
+    rc = cudaPeekAtLastError();
+    if (rc != cudaSuccess) return rc;
+    rc = deepseek_projection::launch(stream, input, dense, result, rows, GroupK, GroupN, Groups);
+    if (rc != cudaSuccess) return rc;
+    join_groups<<<rows * Groups * GroupN / 256, 256, 0, stream>>>(result, out, rows);
+    return cudaPeekAtLastError();
 }
 
 extern "C" int ampweave_exl3_reconstruct_span(cudaStream_t stream, const uint16_t* packed,

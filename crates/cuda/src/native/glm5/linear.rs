@@ -167,6 +167,10 @@ pub(crate) struct Projections {
 }
 
 impl Projections {
+    pub(in crate::native) fn dense_scratch(&mut self) -> &mut CudaSlice<u16> {
+        &mut self.dense
+    }
+
     pub fn need(layers: &[&Matrix], rows: usize, direct: bool) -> (usize, usize) {
         let dense = layers
             .iter()
@@ -199,6 +203,13 @@ impl Projections {
 }
 
 impl Matrix {
+    pub(in crate::native) fn packed_weights(&self) -> Option<&PackedLinear> {
+        match &self.data {
+            Storage::Packed(weight) => Some(weight),
+            Storage::Dense(_) => None,
+        }
+    }
+
     pub(super) fn dense_values(
         gpu: &Gpu,
         values: &[u16],

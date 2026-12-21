@@ -114,6 +114,27 @@ pub struct PackedLinear {
 }
 
 impl PackedLinear {
+    pub(super) fn mul1_parts(
+        &self,
+        gpu: &Gpu,
+        input: usize,
+        output: usize,
+    ) -> Option<(usize, [*const u16; 3])> {
+        (self.spec.codebook == Codebook::Mul1
+            && self.spec.input == input
+            && self.spec.output == output)
+            .then(|| {
+                (
+                    self.spec.tile_words,
+                    [
+                        gpu.read(&self.packed).cast(),
+                        gpu.read(&self.input_scale).cast(),
+                        gpu.read(&self.output_scale).cast(),
+                    ],
+                )
+            })
+    }
+
     pub fn supports_mul1(spec: LinearSpec) -> bool {
         spec.codebook == Codebook::Mul1 && matches!(spec.tile_words, 80 | 96 | 112 | 128)
     }

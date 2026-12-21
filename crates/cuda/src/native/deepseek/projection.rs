@@ -18,8 +18,21 @@ const HEAD: usize = Fp8IndexPages::HEAD;
 
 #[cfg(test)]
 mod draft_range_test;
+#[cfg(test)]
+mod output_groups_test;
 
 unsafe extern "C" {
+    fn ampweave_deepseek_output_groups(
+        stream: Ptr,
+        banks: *const [*const u16; 3],
+        input: Const,
+        out: Ptr,
+        dense: Ptr,
+        scratch: Ptr,
+        rows: i32,
+        words: i32,
+    ) -> i32;
+
     fn ampweave_deepseek_draft_input(
         stream: Ptr,
         src: Const,
@@ -121,6 +134,63 @@ pub(super) struct PackedWorkspace {
 }
 
 impl PackedWorkspace {
+    /// Pack all eight wo_a operations into the workspace already reserved for wq_b.
+    pub(super) fn output_groups(
+        &mut self,
+        gpu: &Gpu,
+        groups: &[Matrix],
+        attended: &CudaSlice<u16>,
+        joined: &mut CudaSlice<u16>,
+        rows: usize,
+    ) -> Result<bool> {
+        const GROUPS: usize = 8;
+        const K: usize = 4096;
+        const N: usize = 1024;
+        let dense = self.projection.dense_scratch();
+        if !gpu.stable_fp16_matmul
+            || groups.len() != GROUPS
+            || !(1..=4096).contains(&rows)
+            || rows > self.rows
+            || dense.len() < GROUPS * K * N
+            || self.output.len() < rows * GROUPS * (K / 2 + N)
+            || attended.len() != rows * GROUPS * K
+            || joined.len() < rows * GROUPS * N
+        {
+            return Ok(false);
+        }
+        let mut banks = [[std::ptr::null(); 3]; GROUPS];
+        let mut words = 0;
+        for (bank, matrix) in banks.iter_mut().zip(groups) {
+            let Some((width, parts)) = matrix
+                .packed_weights()
+                .and_then(|w| w.mul1_parts(gpu, K, N))
+            else {
+                return Ok(false);
+            };
+            if !matches!(width, 64 | 96) || (words != 0 && words != width) {
+                return Ok(false);
+            }
+            words = width;
+            *bank = parts;
+        }
+        status(
+            unsafe {
+                ampweave_deepseek_output_groups(
+                    gpu.raw(),
+                    banks.as_ptr(),
+                    gpu.read(attended),
+                    gpu.write(joined),
+                    gpu.write(dense),
+                    gpu.write(&mut self.output),
+                    rows.try_into()?,
+                    words.try_into()?,
+                )
+            },
+            "DeepSeek grouped output projection",
+        )?;
+        Ok(true)
+    }
+
     pub(super) fn new(
         gpu: &Gpu,
         matrices: &[&Matrix],

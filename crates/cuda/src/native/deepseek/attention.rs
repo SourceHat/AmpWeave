@@ -407,45 +407,55 @@ impl PackedAttention {
             "DeepSeek attention input belongs to another layer"
         );
         self.rotate(gpu, &mut attended, positions, true)?;
-        let o = gpu.read(&attended);
-        let group_in = shape.group_width();
-        let joined = gpu.write(&mut work.joined);
-        let rows_i32 = rows.try_into()?;
-        let group_i32 = group_in.try_into()?;
-        let heads_width = shape.heads_width().try_into()?;
-        let rank_i32 = shape.output_rank.try_into()?;
-        let combined = shape.output_width().try_into()?;
-        for (g, matrix) in self.group_out.iter().enumerate() {
-            status(
-                unsafe {
-                    ampweave_deepseek_attention_columns(
-                        gpu.raw(),
-                        o.wrapping_byte_add(g * group_in * 2),
-                        gpu.write(&mut work.group),
-                        rows_i32,
-                        group_i32,
-                        heads_width,
-                        group_i32,
-                    )
-                },
-                "gather DeepSeek output group",
-            )?;
-            work.projection.input(gpu, &work.group, rows, group_in)?;
-            let small = work.projection.bf16(gpu, matrix, rows, shape.output_rank)?;
-            status(
-                unsafe {
-                    ampweave_deepseek_attention_columns(
-                        gpu.raw(),
-                        gpu.read(&small),
-                        joined.wrapping_byte_add(g * shape.output_rank * 2),
-                        rows_i32,
-                        rank_i32,
-                        rank_i32,
-                        combined,
-                    )
-                },
-                "join DeepSeek output groups",
-            )?;
+        if (shape.groups, shape.group_width(), shape.output_rank) != (8, 4096, 1024)
+            || !work.projection.output_groups(
+                gpu,
+                &self.group_out,
+                &attended,
+                &mut work.joined,
+                rows,
+            )?
+        {
+            let o = gpu.read(&attended);
+            let group_in = shape.group_width();
+            let joined = gpu.write(&mut work.joined);
+            let rows_i32 = rows.try_into()?;
+            let group_i32 = group_in.try_into()?;
+            let heads_width = shape.heads_width().try_into()?;
+            let rank_i32 = shape.output_rank.try_into()?;
+            let combined = shape.output_width().try_into()?;
+            for (g, matrix) in self.group_out.iter().enumerate() {
+                status(
+                    unsafe {
+                        ampweave_deepseek_attention_columns(
+                            gpu.raw(),
+                            o.wrapping_byte_add(g * group_in * 2),
+                            gpu.write(&mut work.group),
+                            rows_i32,
+                            group_i32,
+                            heads_width,
+                            group_i32,
+                        )
+                    },
+                    "gather DeepSeek output group",
+                )?;
+                work.projection.input(gpu, &work.group, rows, group_in)?;
+                let small = work.projection.bf16(gpu, matrix, rows, shape.output_rank)?;
+                status(
+                    unsafe {
+                        ampweave_deepseek_attention_columns(
+                            gpu.raw(),
+                            gpu.read(&small),
+                            joined.wrapping_byte_add(g * shape.output_rank * 2),
+                            rows_i32,
+                            rank_i32,
+                            rank_i32,
+                            combined,
+                        )
+                    },
+                    "join DeepSeek output groups",
+                )?;
+            }
         }
         work.projection
             .input(gpu, &work.joined, rows, shape.output_width())?;

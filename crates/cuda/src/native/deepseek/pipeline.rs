@@ -1,7 +1,7 @@
 //! Resident stages for the original DeepSeek text trunk.
 use super::{
-    DraftFeatures, Engram, EngramBatch, EngramScratch, Gpu, Input, Output, ResidualBatch, Stage,
-    StageLink, StageState, StageWorkspace, draft,
+    DraftFeatures, Engram, EngramScratch, Gpu, Input, Output, ResidualBatch, Stage, StageLink,
+    StageState, StageWorkspace, draft,
     host_relay::{HostRelay, HostRelays},
 };
 use crate::native::glm5::peer;
@@ -9,8 +9,8 @@ use ampweave_core::{
     ampweave::PAGE,
     deepseek::{
         AttentionLayout, CacheBatch, CachePool, CacheSequence, DraftLayout, EngramHash,
-        EngramTable, ExpertLayout, ResidualLayout, Rotary, WindowSequence, WindowShape,
-        placement::Rank,
+        EngramQuery, EngramTable, ExpertLayout, ResidualLayout, Rotary, WindowSequence,
+        WindowShape, placement::Rank,
     },
     glm5::placement::Budget,
     model::{LoadCancel, WeightArchive},
@@ -23,6 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Clone, Copy)]
@@ -100,7 +101,7 @@ struct DeviceRank {
     stage: Stage,
     work: StageWorkspace,
     state: StageState,
-    engrams: BTreeMap<usize, (EngramTable, Engram, EngramScratch)>,
+    engrams: BTreeMap<usize, (Arc<EngramTable>, Engram, EngramScratch)>,
     gpu: Gpu,
 }
 
@@ -254,6 +255,7 @@ impl Pipeline {
             let mut g = Gpu::open_ampweave(id)?;
             g.full_precision_reduction(true)?;
             g.set_stable_fp16_matmul(true);
+            g.deepseek_projection_tiles = true;
             let free = g.memory()?.0 as u64;
             initial_free.push(free);
             budgets.push(Budget {
@@ -338,7 +340,7 @@ impl Pipeline {
                 if let Some(table) = tables.remove(&layer) {
                     let op = Engram::load(&g, model, &weights, layer)?;
                     let scratch = op.scratch(&g, settings.batch_rows)?;
-                    engrams.insert(layer, (table, op, scratch));
+                    engrams.insert(layer, (Arc::new(table), op, scratch));
                 }
             }
             g.synchronize()?;
@@ -408,7 +410,8 @@ impl Pipeline {
             for rank in &mut ranks {
                 weights.check_load()?;
                 rank.gpu.ctx.bind_to_thread()?;
-                rank.stage.grow_empty_cache(&rank.gpu, &mut rank.state, pool)?;
+                rank.stage
+                    .grow_empty_cache(&rank.gpu, &mut rank.state, pool)?;
                 rank.gpu.synchronize()?;
             }
         }
@@ -689,6 +692,22 @@ impl Pipeline {
             .iter()
             .map(|s| s.tokens.iter().copied().map(Some).collect::<Vec<_>>())
             .collect::<Vec<_>>();
+        // Every table address depends only on token history, not hidden states.
+        // Start both gathers before the first projection, in consumption order.
+        let mut reads = BTreeMap::new();
+        for rank in &self.ranks {
+            for (&layer, (table, _, _)) in &rank.engrams {
+                let queries = history
+                    .iter()
+                    .zip(&current)
+                    .map(|(preceding, tokens)| EngramQuery {
+                        hash: &self.hash,
+                        preceding,
+                        tokens,
+                    });
+                reads.insert(layer, table.prefetch_fp16(queries)?);
+            }
+        }
         let first = &self.ranks[0].gpu;
         first.ctx.bind_to_thread()?;
         let mut residual = self.input.forward(first, &ids)?;
@@ -715,19 +734,16 @@ impl Pipeline {
                 &mut residual,
                 None,
                 |layer, block| {
-                    if let Some((table, op, work)) = rank.engrams.get_mut(&layer) {
-                        let lookup = history
-                            .iter()
-                            .zip(&current)
-                            .map(|(preceding, tokens)| EngramBatch {
-                                table,
-                                hash: &self.hash,
-                                preceding,
-                                tokens,
-                                active: None,
-                            })
-                            .collect::<Vec<_>>();
-                        op.apply_batch(g, work, &lookup, block.stream_values_mut())?;
+                    if let Some((_, op, work)) = rank.engrams.get_mut(&layer) {
+                        let rows = reads
+                            .remove(&layer)
+                            .context("missing DeepSeek Engram gather")?
+                            .finish()?;
+                        ensure!(
+                            rows.len() == ids.len() * op.layout.wkv.input && ids.len() <= work.rows,
+                            "invalid DeepSeek gathered embedding shape"
+                        );
+                        op.apply_embedding(g, work, &rows, &[], block.stream_values_mut())?;
                     }
                     Ok(())
                 },

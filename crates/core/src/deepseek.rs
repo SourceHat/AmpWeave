@@ -18,6 +18,7 @@ pub use attention::{
 pub use batch::{CacheBatch, CachePool, CacheSequence};
 pub use draft::{DraftLayout, DraftRequest};
 pub use engram_hash::EngramHash;
+pub use engram_rows::EngramRead;
 pub use experts::ExpertLayout;
 pub use index::{Fp8IndexPages, IndexPlan, IndexRow, IndexSequence};
 pub use latent_pages::{Fp8MlaPages, Rotary};

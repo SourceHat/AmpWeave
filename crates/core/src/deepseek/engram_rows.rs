@@ -2,13 +2,77 @@ use super::{EngramTable, GROUP};
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
 use rayon::{ThreadPool, prelude::*};
-use std::{collections::BTreeMap, os::unix::fs::FileExt};
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::FileExt,
+    sync::{Arc, OnceLock, mpsc},
+    thread,
+};
 
 pub(super) const PARALLEL_ROWS: usize = 2048;
 const MAX_COALESCED_ROWS: usize = 256;
 type Row<'a> = (usize, &'a mut [u16]);
 
+/// A single forward owns one pending gather per Engram layer.
+pub struct EngramRead(mpsc::Receiver<Result<Vec<u16>>>);
+
+impl EngramRead {
+    pub fn finish(self) -> Result<Vec<u16>> {
+        self.0.recv().context("DeepSeek Engram reader stopped")?
+    }
+}
+
+fn io_pool() -> Option<&'static ThreadPool> {
+    static IO: OnceLock<Option<ThreadPool>> = OnceLock::new();
+    IO.get_or_init(|| {
+        let n = thread::available_parallelism().ok()?.get().min(16);
+        if n < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("ds-engram-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 impl EngramTable {
+    fn submit(self: &Arc<Self>, ids: Vec<usize>) -> Result<EngramRead> {
+        let words = self.checked_words(&ids)?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let table = Arc::clone(self);
+        let pool = io_pool();
+        let gather = move || {
+            let mut out = vec![0; words];
+            let result = match pool {
+                Some(p) if ids.len() >= 24 => table.read_parallel(&ids, &mut out, p, Decode::Half),
+                _ => table.read_serial(&ids, &mut out, Decode::Half),
+            };
+            let _ = tx.send(result.map(|()| out));
+        };
+        if let Some(pool) = pool {
+            pool.spawn_fifo(gather);
+        } else {
+            gather();
+        }
+        Ok(EngramRead(rx))
+    }
+
+    pub fn prefetch_fp16<'a>(
+        self: &Arc<Self>,
+        queries: impl Iterator<Item = super::EngramQuery<'a>>,
+    ) -> Result<EngramRead> {
+        let mut ids = Vec::new();
+        for q in queries {
+            self.check_hash(q.hash)?;
+            q.hash
+                .append_rows(self.geometry.layer, q.preceding, q.tokens, &mut ids)?;
+        }
+        self.submit(ids)
+    }
+
     /// Decode only the requested rows, preserving order and duplicate lookups.
     pub fn read_bf16(&self, indices: &[usize]) -> Result<Vec<u16>> {
         let mut output = vec![0; self.checked_words(indices)?];
@@ -336,6 +400,12 @@ mod tests {
                 .all(|(&a, b)| { a == f16::from_f32(bf16::from_bits(b).to_f32()).to_bits() })
         );
         assert!(table.read_bf16(&[ROWS]).is_err());
+        let table = Arc::new(table);
+        let full = table.submit(ids.clone())?;
+        let short = table.submit(ids[..24].to_vec())?;
+        assert_eq!(short.finish()?, candidate[..24 * WIDTH]);
+        assert_eq!(full.finish()?, candidate);
+        assert!(table.submit(vec![ROWS]).is_err());
         Ok(())
     }
 }

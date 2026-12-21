@@ -244,6 +244,16 @@ unsafe extern "C" {
         rows: i32,
         vocab: i32,
     ) -> i32;
+    fn ampweave_deepseek_project_fp16(
+        stream: Ptr,
+        x: Const,
+        weights: Const,
+        out: Ptr,
+        rows: i32,
+        width: i32,
+        columns: i32,
+        fp32: i32,
+    ) -> i32;
     fn ampweave_stable_fp16_gemm(
         stream: Ptr,
         x: Const,
@@ -358,6 +368,7 @@ pub struct Gpu {
     shared_mem_per_block: i32,
     small_matmul_width: usize,
     stable_fp16_matmul: bool,
+    deepseek_projection_tiles: bool,
     stable_bf16_matmul: bool,
     partitioned_fp16: Option<RefCell<CudaSlice<f32>>>,
     use_fp16_partitions: bool,
@@ -455,6 +466,7 @@ impl Gpu {
             shared_mem_per_block,
             small_matmul_width: 0,
             stable_fp16_matmul: false,
+            deepseek_projection_tiles: false,
             stable_bf16_matmul: false,
             partitioned_fp16: None,
             use_fp16_partitions: false,
@@ -908,6 +920,29 @@ impl Gpu {
         }
         if fp16 && self.stable_fp16_matmul && k.is_multiple_of(16) {
             let fp32 = i32::from(size_of::<T>() == 4);
+            if self.deepseek_projection_tiles
+                && !transpose
+                && m <= 4096
+                && k >= 128
+                && k.is_multiple_of(64)
+                && n.is_multiple_of(64)
+            {
+                return status(
+                    unsafe {
+                        ampweave_deepseek_project_fp16(
+                            self.raw(),
+                            self.read(a),
+                            self.read_view(w),
+                            self.write(out),
+                            m.try_into()?,
+                            k.try_into()?,
+                            n.try_into()?,
+                            fp32,
+                        )
+                    },
+                    "DeepSeek fixed-order projection",
+                );
+            }
             if self.use_fp16_partitions
                 && transpose
                 && (2048..=16384).contains(&k)
@@ -962,7 +997,17 @@ impl Gpu {
             } else {
                 16
             };
-            let project = if narrow_prefill {
+            let deepseek_router = self.deepseek_projection_tiles
+                && transpose
+                && fp32 != 0
+                && k == 5120
+                && matches!(n, 384 | 512)
+                && m <= 256;
+            let project = if deepseek_router && m <= 64 {
+                ampweave_thin_fp16_gemm_cols4
+            } else if deepseek_router {
+                ampweave_thin_fp16_gemm
+            } else if narrow_prefill {
                 ampweave_prefetch_fp16_gemm_sm80
             } else if self.use_fp16_thin && (thin_indexer || prefetchable && m <= thin_rows) {
                 if self.use_sm80_qwen4_prefetch
