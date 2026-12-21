@@ -100,9 +100,81 @@ template <int M, class Out> __global__ void project(const half* a, const half* w
     }
 }
 
+// One output warp per 16 columns; multiple warps coalesce the loads from
+// each reconstructed row. Each warp reads the same K16 input fragments.
+template <int K, int Stages, class Out>
+__global__ void project_short(const half *a, const half *w, Out *out, int m, int k, int n) {
+    constexpr int Warps = 4, N = 16 * Warps;
+    __shared__ __align__(128) half weights[Stages][K * N];
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int col0 = blockIdx.x * N, row = lane / 4;
+    a += size_t(blockIdx.z) * m * k;
+    w += size_t(blockIdx.z) * k * n + col0;
+    out += size_t(blockIdx.z) * m * n + col0 + warp * 16;
+    auto load = [&](int stage, int first) {
+#pragma unroll
+        for (int i = threadIdx.x * 8; i < K * N; i += Warps * 32 * 8) {
+            int r = i / N, c = i % N;
+            unsigned dst = __cvta_generic_to_shared(weights[stage] + r * N + (c ^ ((r * 8) % N)));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(w + size_t(first + r) * n + c)
+                         : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    float sum[2][4] = {};
+#pragma unroll
+    for (int i = 0; i < Stages - 1; i++)
+        load(i, i * K);
+    for (int at = 0, s = 0; at < k; at += K, s = (s + 1) % Stages) {
+        int next = at + (Stages - 1) * K;
+        if (next < k) {
+            load((s + Stages - 1) % Stages, next);
+            asm volatile("cp.async.wait_group %0;" ::"n"(Stages - 1) : "memory");
+        } else
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+#pragma unroll
+        for (int d = 0; d < K; d += 16) {
+            int r = d + lane % 16, c = warp * 16 + 8 * (lane / 16);
+            unsigned src = __cvta_generic_to_shared(weights[s] + r * N + (c ^ ((r * 8) % N)));
+            unsigned b[4];
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+                         : "r"(src)
+                         : "memory");
+            auto read = [&](int i, int j) {
+                return i < m ? *reinterpret_cast<const unsigned *>(a + size_t(i) * k + at + d + lane % 4 * 2 + j)
+                             : 0u;
+            };
+            unsigned a0 = read(row, 0), a1 = read(row + 8, 0), a2 = read(row, 8), a3 = read(row + 8, 8);
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                auto &v = sum[j];
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b[2 * j]), "r"(b[2 * j + 1]));
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        int c = lane % 4 * 2 + j * 8;
+        if (row < m)
+            store(out + size_t(row) * n + c, sum[j][0], sum[j][1]);
+        if (row + 8 < m)
+            store(out + size_t(row + 8) * n + c, sum[j][2], sum[j][3]);
+    }
+}
+
 template <class Out> inline cudaError_t launch(cudaStream_t stream, const half* x, const half* weights, Out* out, int m,
                           int k, int n, int groups) {
-    if (m > 128 && (groups > 1 || n >= 16384)) {
+    if (m <= 8 && groups == 1 && k == 1280 && n == 32768) {
+        project_short<32, 4><<<n / 64, 128, 0, stream>>>(x, weights, out, m, k, n);
+    } else if (m <= 8 && groups == 1 && k == 5120 && (n == 1280 || n == 512)) {
+        project_short<64, 2><<<n / 64, 128, 0, stream>>>(x, weights, out, m, k, n);
+    } else if (m > 128 && (groups > 1 || n >= 16384)) {
         project<128>
             <<<dim3(n / 64, (m + 127) / 128, groups), 128, 0, stream>>>(x, weights, out, m, k, n);
     } else {
