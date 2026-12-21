@@ -40,6 +40,8 @@ pub enum WeightType {
     Q5K,
     Q6K,
     Q8K,
+    /// Microsoft MXFP4 blocks used by Mistral 5 expert matrices.
+    MxFp4,
 }
 
 impl WeightType {
@@ -74,6 +76,7 @@ impl WeightType {
             14 => Q6K,
             15 => Q8K,
             30 => Bf16,
+            39 => MxFp4,
             _ => bail!("unsupported GGUF tensor type {id}"),
         })
     }
@@ -95,6 +98,7 @@ impl WeightType {
             Q5K => "Q5_K",
             Q6K => "Q6_K",
             Q8K => "Q8_K",
+            MxFp4 => "MXFP4",
         }
     }
 
@@ -114,6 +118,7 @@ impl WeightType {
             Q5K => (256, 176),
             Q6K => (256, 210),
             Q8K => (256, 292),
+            MxFp4 => (32, 17),
         }
     }
 }
@@ -508,6 +513,15 @@ mod tests {
         assert!(parse(&fixture(32, 64)).is_err());
         assert!(parse(&fixture(32, 97)).is_err());
         assert!(parse(&fixture(32, u64::MAX - 31)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mistral_mxfp4_geometry_is_indexed_without_claiming_projection_support() -> Result<()> {
+        assert_eq!(WeightType::from_id(39)?, WeightType::MxFp4);
+        assert_eq!(WeightType::MxFp4.name(), "MXFP4");
+        assert_eq!(WeightType::MxFp4.block(), (32, 17));
+        assert!(WeightType::MxFp4.projection_type().is_none());
         Ok(())
     }
 }
