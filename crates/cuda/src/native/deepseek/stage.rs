@@ -82,6 +82,15 @@ struct CacheDelta {
     keys: Option<mirror::Rows>,
 }
 
+/// Owned data from one prompt slice. The mutable host relay and each rank's
+/// reusable workspace stay with their owners.
+pub(super) struct StagePacket {
+    next: usize,
+    deltas: BTreeMap<usize, CacheDelta>,
+    selections: BTreeMap<usize, SelectionCopy>,
+    candidates: BTreeMap<usize, CandidateCopy>,
+}
+
 enum LinkTransport<'a> {
     Host,
     Device,
@@ -126,6 +135,27 @@ pub struct StageLink<'a, 'p> {
 }
 
 impl<'a, 'p> StageLink<'a, 'p> {
+    pub(super) fn packet(self) -> StagePacket {
+        StagePacket {
+            next: self.next,
+            deltas: self.deltas,
+            selections: self.selections,
+            candidates: self.candidates,
+        }
+    }
+
+    pub(super) fn resume(&mut self, packet: StagePacket, rank: usize) -> Result<()> {
+        ensure!(
+            self.next == 0 && packet.next == rank,
+            "unexpected DeepSeek pipeline rank"
+        );
+        self.next = packet.next;
+        self.deltas = packet.deltas;
+        self.selections = packet.selections;
+        self.candidates = packet.candidates;
+        Ok(())
+    }
+
     pub fn new(
         cache: &'a CacheBatch<'p>,
         attention: &AttentionLayout,

@@ -53,6 +53,9 @@ pub(super) struct Args {
     /// Check DSpark proposals with the request's ordinary target sampler.
     #[arg(long, requires = "dspark")]
     sampled_dspark: bool,
+    /// Overlap consecutive 256-row prompt slices on verified peer ranks.
+    #[arg(long)]
+    pipeline_prefill: bool,
     #[arg(long, value_enum, default_value = "host")]
     transport: Link,
     #[arg(long, default_value_t = 2048)]
@@ -119,9 +122,19 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         );
     }
     let (context, idle, mixed) = (a.max_context, a.idle_chunk(), a.mixed_chunk);
+    if args.pipeline_prefill {
+        ensure!(
+            matches!(args.transport, Link::RequirePeer)
+                && devices.len() > 1
+                && a.max_running == 1
+                && idle == 256
+                && mixed <= 256,
+            "DeepSeek pipelined prefill requires peer ranks, one slot and 256-row chunks"
+        );
+    }
     let make_scheduler = move |pool, active| -> Result<Scheduler> {
         let mut scheduler = Scheduler::new_paged_recurrent(pool, active, context, model_context)?;
-        scheduler.set_chunks(idle, mixed)?;
+        scheduler.set_chunks(if args.pipeline_prefill { 4096 } else { idle }, mixed)?;
         Ok(scheduler)
     };
     let scheduler = make_scheduler(a.kv_tokens, a.max_running)?;
@@ -187,6 +200,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 cancel.check()?;
             }
             metrics.set_transport_links(pipeline.transport_links());
+            if args.pipeline_prefill {
+                pipeline.enable_pipelined_prefill()?;
+            }
             let (scheduler, active) = if let Some(budget) = auto_kv {
                 let pool = pipeline.kv_tokens();
                 let active = budget.div_ceil(pool);

@@ -136,6 +136,11 @@ impl ResidualBatch {
         } else {
             self.transfer(source, dest)?
         };
+        self.record_transfer(link);
+        Ok(copied)
+    }
+
+    pub(super) fn record_transfer(&self, link: &ampweave_core::transport::Link) {
         let bytes = self.rows
             * (self.layout.stream_width() * size_of::<u16>()
                 + self
@@ -143,7 +148,6 @@ impl ResidualBatch {
                     .as_ref()
                     .map_or(0, |_| self.layout.streams() * size_of::<f32>()));
         link.record(bytes);
-        Ok(copied)
     }
 
     pub fn stream_values_mut(&mut self) -> &mut CudaSlice<u16> {

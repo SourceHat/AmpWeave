@@ -452,6 +452,18 @@ impl Gpu {
             ctx.disable_event_tracking();
         }
         let stream = ctx.new_stream()?;
+        Self::on_stream(stream, sm_count, shared_mem_per_block)
+    }
+
+    // An exclusive scoped stage worker can borrow the original stream, but
+    // creates and destroys its own cuBLAS handles on the calling thread.
+    fn on_stream(
+        stream: Arc<CudaStream>,
+        sm_count: usize,
+        shared_mem_per_block: i32,
+    ) -> Result<Self> {
+        let ctx = Arc::clone(stream.context());
+        ctx.bind_to_thread()?;
         let mut blas = std::ptr::null_mut();
         status(
             unsafe { ampweave_blas_create(stream.cu_stream().cast(), &mut blas) },

@@ -1,4 +1,5 @@
 //! Resident stages for the original DeepSeek text trunk.
+mod prefill;
 #[cfg(test)]
 pub(super) mod verification_trace;
 use super::{
@@ -126,6 +127,7 @@ pub struct Pipeline {
     pool: CachePool,
     links: Links,
     draft: Option<DraftState>,
+    pipelined_prefill: bool,
 }
 
 impl Pipeline {
@@ -419,6 +421,7 @@ impl Pipeline {
         }
         Ok(Self {
             host_relays,
+            pipelined_prefill: false,
             input,
             output,
             ranks,
@@ -470,6 +473,17 @@ impl Pipeline {
 
     pub fn transport_links(&self) -> &Links {
         &self.links
+    }
+
+    pub fn enable_pipelined_prefill(&mut self) -> Result<()> {
+        ensure!(
+            self.ranks.len() > 1
+                && self.links.iter().all(|(_, link)| link.route().is_peer())
+                && self.shape.rows() - self.shape.width() * self.shape.slots() == PAGE,
+            "DeepSeek prefill pipeline needs peer ranks with one page per slice"
+        );
+        self.pipelined_prefill = true;
+        Ok(())
     }
 
     pub fn context(&self) -> usize {
@@ -577,6 +591,12 @@ impl Pipeline {
         segments: &[Segment<'_>],
         greedy: bool,
     ) -> Result<Vec<ScoreRow>> {
+        if self.pipelined_prefill
+            && let [s] = segments
+            && s.tokens.len() > PAGE
+        {
+            return self.prefill_slices(s, greedy);
+        }
         let mut capture = if let Some(d) = &self.draft {
             let width = d.model.layout().window;
             let mut offset = 0usize;

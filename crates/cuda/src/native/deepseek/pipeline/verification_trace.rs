@@ -118,9 +118,7 @@ fn run(p: &mut Pipeline, seg: Segment<'_>, verify: bool) -> Result<Rows> {
     }
     Ok(outputs)
 }
-#[test]
-#[ignore = "requires exclusive peer-connected GPUs and 1214 weights"]
-fn check_parallel_verification() -> Result<()> {
+fn load() -> Result<(Pipeline, Settings, PathBuf)> {
     use std::env;
     let devices = env::var("CUDA_VISIBLE_DEVICES")?
         .split(',')
@@ -138,7 +136,7 @@ fn check_parallel_verification() -> Result<()> {
         workspace_bytes: 256 << 20,
         vram_limit: None,
     };
-    let mut p = Pipeline::load_prepared_observed(
+    let p = Pipeline::load_prepared_observed(
         &devices,
         Checkpoint::open(&model, true)?,
         &tables,
@@ -152,6 +150,141 @@ fn check_parallel_verification() -> Result<()> {
             }
         },
     )?;
+    Ok((p, settings, report))
+}
+
+/// Compare whole score vectors, the draft ring and a restored partial tail.
+/// The two serial passes bracket the overlapped run on the same placement.
+#[test]
+#[ignore = "requires exclusive peer-connected GPUs and 1214 weights"]
+fn check_peer_prefill() -> Result<()> {
+    let (mut p, settings, report) = load()?;
+    let retained = p.retain_projection_bases(settings)?;
+    let lookback = p.lookback();
+    let tokens = (0..45_000)
+        .map(|i| ((i * 2351 + 739) % 94000 + 500) as u32)
+        .collect::<Vec<_>>();
+    let pages = (0..180).map(|p| (p * 31) % 181).collect::<Vec<u32>>();
+    let mut reference = Vec::new();
+    let mut measurements = Vec::new();
+    let mut matched = true;
+    let mut n = 0;
+    for (arm, pipeline) in [false, true, false].into_iter().enumerate() {
+        p.reset(0)?;
+        if pipeline {
+            p.enable_pipelined_prefill()?;
+        } else {
+            p.pipelined_prefill = false;
+        }
+        let mut pos = 0;
+        for (index, length) in [
+            2048usize, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 513, 257, 1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 10 {
+                p.restore_prefix(0, 1)?;
+                p.reset(0)?;
+                p.restore_prefix(1, 0)?;
+            }
+            let start = std::time::Instant::now();
+            let end = pos + length;
+            let mut scores = Vec::new();
+            while pos < end {
+                let width = if pipeline {
+                    end - pos
+                } else {
+                    PAGE.min(end - pos)
+                };
+                let mut part = segment(&tokens, &pages, lookback, 0, pos, width);
+                part.score = pos + width == end;
+                scores.extend(p.forward_committed(&[part], false)?);
+                pos += width;
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let [ScoreRow::Logits(row)] = scores.as_slice() else {
+                anyhow::bail!("expected one scored prompt row")
+            };
+            ensure!(!row.is_empty() && row.iter().all(|v| v.is_finite()));
+            let logits = row.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+            let draft = p.propose(&[(0, pos)], &[tokens[pos]])?;
+            let exact = if arm == 0 {
+                reference.push((logits, draft));
+                true
+            } else {
+                n += row.len();
+                reference[index] == (logits, draft)
+            };
+            matched &= exact;
+            measurements.push(json!([arm, pos, length, elapsed, exact]));
+            std::fs::write(
+                &report,
+                serde_json::to_vec(
+                    &json!({"rows":measurements,"words":n,"retained":retained,"passed":false}),
+                )?,
+            )?;
+            ensure!(
+                exact,
+                "DeepSeek peer prefill changed logits or DSpark proposals"
+            );
+        }
+    }
+    // Probe larger candidate batches from the same committed prefix. Only
+    // the independent one-row path publishes state to the cache.
+    let at = measurements.last().unwrap()[1].as_u64().unwrap() as usize;
+    let mut widths = Vec::new();
+    for pos in [at, 0, 127, 768, 2048] {
+        if pos != at {
+            p.reset(0)?;
+            for start in (0..pos).step_by(PAGE) {
+                let part = segment(&tokens, &pages, lookback, 0, start, (pos - start).min(PAGE));
+                p.forward_impl(&[part], None, false)?;
+            }
+        }
+        let mut measured = Vec::new();
+        for width in [6, 8, 12, 16, 24, 32] {
+            let part = segment(&tokens, &pages, lookback, 0, pos, width);
+            let start = std::time::Instant::now();
+            let hidden = p.forward_impl(&[part], None, true)?;
+            let logits = p.output.score(
+                &p.ranks.last().unwrap().gpu,
+                &hidden,
+                &(0..width as i32).collect::<Vec<_>>(),
+            )?;
+            measured.push((width, start.elapsed().as_secs_f64(), logits));
+        }
+        let mut target = Vec::new();
+        for j in 0..32 {
+            let part = segment(&tokens, &pages, lookback, 0, pos + j, 1);
+            target.extend(p.forward(&[part])?);
+        }
+        for (width, sec, logits) in measured {
+            let diffs = logits
+                .iter()
+                .zip(&target)
+                .filter(|(a, b)| {
+                    a.iter()
+                        .map(|x| x.to_bits())
+                        .ne(b.iter().map(|x| x.to_bits()))
+                })
+                .count();
+            widths.push(json!([pos, width, sec, diffs]));
+        }
+    }
+    std::fs::write(
+        report,
+        serde_json::to_vec(
+            &json!({"rows":measurements,"words":n,"retained":retained,"passed":matched,"widths":widths}),
+        )?,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusive peer-connected GPUs and 1214 weights"]
+fn check_parallel_verification() -> Result<()> {
+    let (mut p, _, report) = load()?;
     let lookback = p.lookback();
     let ids = (0..4608)
         .map(|i| ((i * 2351 + 739) % 94000 + 500) as u32)
