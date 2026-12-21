@@ -2,7 +2,7 @@
 
 The installed shared runtime is `/srv/meshify-work/ampweave-runtime/ampweave`, SHA-256 `1282919fe052859957390b395c0cfe36fe0ea5139fc577d88631a0df2187f0e4`. Qwen loop steering for repeated completed tool calls and long reasoning segments is included in the pushed AmpWeave commit `89253ee`; legitimate polling remains exempt. DeepSeek 2.5/3.4, Qwen4 K8, and Cyber-Frost K6/K8 dashboard profiles use this runtime; the Cyber-Frost NVFP4/vLLM profile remains unchanged.
 
-GPU8 hardware repair is complete: one TPC (two SMs) was disabled on UUID `GPU-412ba3c1-2ab6-fe93-7613-ed8882148df1`. Qwen 8181 is restored on that UUID and is ready on the 48 GiB two-slot tier with the canonical sampler defaults. The readiness receipt is in `../evidence/pex-throughput-20261221/gpu8-repaired-8181-readiness-20261221.json`. The endpoint had live external traffic (54 requests, 14 completed, 2 active, 10 queued, 28 failed at the latest readback); no Xid, CUDA, or OOM error was observed. The isolated tool/reasoning canary remains deferred while that traffic drains; do not interrupt it or add GPU-specific UUID logic to AmpWeave.
+GPU8 hardware repair is complete: one TPC (two SMs) was disabled on UUID `GPU-412ba3c1-2ab6-fe93-7613-ed8882148df1`. Qwen 8181 is restored on that UUID and is ready on the 48 GiB two-slot tier with the canonical sampler defaults. The readiness receipt is in `../evidence/pex-throughput-20261221/gpu8-repaired-8181-readiness-20261221.json`. The endpoint had live external traffic (68 requests, 23 completed, 2 active, 6 queued, 37 failed at the latest readback); no Xid, CUDA, or OOM error was observed. The live-safe tool/reasoning canary passed under concurrent traffic; do not add GPU-specific UUID logic to AmpWeave.
 
 # AmpWeave development handoff
 
