@@ -2,7 +2,10 @@ use ampweave_core::chat::{FunctionCall, Message, ToolCall, tool_name, valid_name
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+};
 
 mod stop;
 pub use stop::StopFilter;
@@ -35,10 +38,13 @@ pub struct ChatRequest {
     seed: Option<i64>,
     speculative_decoding: Option<bool>,
     cache_salt: Option<String>,
+    prompt_cache_key: Option<String>,
     n: Option<u32>,
     stop: Option<Stop>,
     stream: Option<bool>,
     stream_options: Option<StreamOptions>,
+    #[serde(flatten)]
+    _compatibility: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,10 +60,13 @@ pub struct CompletionRequest {
     seed: Option<i64>,
     speculative_decoding: Option<bool>,
     cache_salt: Option<String>,
+    prompt_cache_key: Option<String>,
     n: Option<u32>,
     stop: Option<Stop>,
     stream: Option<bool>,
     stream_options: Option<StreamOptions>,
+    #[serde(flatten)]
+    _compatibility: BTreeMap<String, Value>,
 }
 
 pub struct Options {
@@ -203,7 +212,7 @@ impl ChatRequest {
             self.stream.unwrap_or_default(),
             self.stream_options,
             tools,
-            self.cache_salt,
+            self.cache_salt.or(self.prompt_cache_key),
         )?;
         options.parallel_tool_calls = self.parallel_tool_calls.unwrap_or(true);
         options.prefer_tool = !options.tools.is_empty()
@@ -232,9 +241,55 @@ impl CompletionRequest {
                 self.stream.unwrap_or_default(),
                 self.stream_options,
                 vec![],
-                self.cache_salt,
+                self.cache_salt.or(self.prompt_cache_key),
             )?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::{ChatRequest, CompletionRequest};
+    use serde_json::json;
+
+    #[test]
+    fn chat_accepts_litellm_and_openai_extensions() -> anyhow::Result<()> {
+        let request: ChatRequest = serde_json::from_value(json!({
+            "model": "fixture",
+            "messages": [{"role":"user", "content":"hello"}],
+            "max_tokens": 8,
+            "user": "claude-session",
+            "prompt_cache_key": "claude-session",
+            "parallel_tool_calls": false,
+            "top_k": 20,
+            "frequency_penalty": 0.0,
+            "metadata": {"source":"claude-code"},
+            "litellm_params": {"model":"meshify/glm-5.3-flash"}
+        }))?;
+
+        let (_, options) = request.checked()?;
+        assert_eq!(options.max_output, 8);
+        assert!(!options.parallel_tool_calls);
+        assert_eq!(options.top_k, Some(20));
+        assert_eq!(
+            options.cache_salt,
+            Some(ampweave_core::sha_bytes(b"claude-session"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_accepts_litellm_extensions() -> anyhow::Result<()> {
+        let request: CompletionRequest = serde_json::from_value(json!({
+            "model": "fixture",
+            "prompt": "hello",
+            "max_tokens": 8,
+            "litellm_params": {"model":"meshify/glm-5.3-flash"}
+        }))?;
+
+        let (_, options) = request.checked()?;
+        assert_eq!(options.max_output, 8);
+        Ok(())
     }
 }
 

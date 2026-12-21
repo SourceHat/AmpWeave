@@ -495,6 +495,8 @@ impl ChatTokenizer {
                 add_generation_prompt => true,
                 enable_thinking => qwen_effort.is_some() && effort != "off",
                 reasoning_effort => effort,
+                // Keep prior reasoning so resumed turns render the same reusable prefix.
+                clear_thinking => false,
             })?;
             // The GLM template always opens the reasoning span, even when
             // clients want visible output directly.
@@ -506,6 +508,7 @@ impl ChatTokenizer {
         Ok(template.render(context! {
             messages => messages, tools => tools,
             add_generation_prompt => true, enable_thinking => false,
+            clear_thinking => false,
         })?)
     }
 
@@ -689,5 +692,33 @@ impl serde_json::ser::Formatter for PythonJson {
         out: &mut W,
     ) -> std::io::Result<()> {
         out.write_all(b": ")
+    }
+}
+
+#[cfg(test)]
+mod reasoning_history_tests {
+    use super::{ChatTokenizer, Message};
+    use std::path::Path;
+
+    #[test]
+    fn glm_keeps_prior_reasoning_in_the_rendered_history() -> anyhow::Result<()> {
+        let model_dir = Path::new("/srv/meshify/models/glm-5.3-flash");
+        if !model_dir.is_dir() {
+            return Ok(());
+        }
+        let tokenizer = ChatTokenizer::load_glm5(model_dir)?;
+        let messages = [
+            Message {
+                role: "assistant".into(),
+                content: Some("answer".into()),
+                reasoning_content: Some("earlier reasoning".into()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message::text("user", "continue"),
+        ];
+        let rendered = tokenizer.render_chat(&messages, &[], None)?;
+        assert!(rendered.contains("<think>earlier reasoning</think>"));
+        Ok(())
     }
 }

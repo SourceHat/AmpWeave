@@ -190,7 +190,12 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
         "max_completion_tokens":4,
         "parallel_tool_calls":false,
         "logprobs":true,
+        "user":"claude-session",
+        "prompt_cache_key":"claude-session",
+        "top_k":20,
+        "frequency_penalty":0.0,
         "metadata":{"source":"fixture"},
+        "litellm_params":{"model":"meshify/glm-5.3-flash"},
     });
     let make = |value: &Value| {
         client

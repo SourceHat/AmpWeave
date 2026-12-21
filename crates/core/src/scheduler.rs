@@ -656,13 +656,24 @@ impl Scheduler {
         context: usize,
         model_limit: usize,
     ) -> Result<Self> {
-        Self::new_paged_recurrent_with_prefixes(
+        let mut scheduler = Self::new_paged_recurrent_with_prefixes(
             kv_tokens,
             slots,
             context,
             model_limit,
             InklingPrefixPolicy::EXACT_LIMIT,
-        )
+        )?;
+        // Long contexts use an edited-tail anchor; shorter ones need two exact
+        // snapshots so a follow-up can reuse both its input and generated turn.
+        scheduler.prefix_retention = if context > RecurrentPrefixRetention::MIN_ANCHORED_PREFIX {
+            RecurrentPrefixRetention {
+                exact: 1,
+                anchors: 1,
+            }
+        } else {
+            RecurrentPrefixRetention::exact(InklingPrefixPolicy::EXACT_LIMIT)
+        };
+        Ok(scheduler)
     }
 
     pub fn new_paged_recurrent_with_prefixes(
@@ -2142,6 +2153,47 @@ mod tests {
     }
 
     #[test]
+    fn one_exact_prefix_and_one_anchor_reuse_a_glm_tail_edit() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Scheduler::new_paged_recurrent(262_144, 4, 65_536, 65_536)?;
+        assert_eq!(
+            s.prefix_retention,
+            RecurrentPrefixRetention {
+                exact: 1,
+                anchors: 1,
+            }
+        );
+        s.set_chunks(1024, 256)?;
+
+        let tokens = 49_200;
+        let anchor = 45_056;
+        let exact = 49_152;
+        s.submit(request(1, tokens, 1, 1, now)).unwrap();
+        assert_eq!(
+            finish_prefill(&mut s, 1)?,
+            [snapshot(1, anchor), snapshot(1, exact)]
+        );
+
+        let mut edited = request(2, tokens, 1, 1, now);
+        Arc::make_mut(&mut edited.prompt.0)[47_000] = u32::MAX;
+        s.submit(edited).unwrap();
+        let turn = s.next_turn()?;
+        assert_eq!(turn.admitted[0].cached_tokens, anchor);
+        assert_eq!(turn.admitted[0].restore_state, Some(snapshot(1, anchor)));
+        Ok(())
+    }
+
+    #[test]
+    fn short_recurrent_context_keeps_two_exact_prefixes() -> Result<()> {
+        let s = Scheduler::new_paged_recurrent(16_384, 2, 8192, 8192)?;
+        assert_eq!(
+            s.prefix_retention,
+            RecurrentPrefixRetention::exact(InklingPrefixPolicy::EXACT_LIMIT)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn edited_tail_reuses_an_earlier_state_and_keeps_the_exact_hit() -> Result<()> {
         let now = Instant::now();
         let mut s = Scheduler::new_inkling_with_prefix_policy(
@@ -2432,7 +2484,7 @@ mod tests {
     fn packed_prefill_finishes_a_four_prompt_wave_and_restores_its_retained_prefixes() -> Result<()>
     {
         let now = Instant::now();
-        let mut s = Scheduler::new_paged_recurrent(8192, 4, 4096, 4096)?;
+        let mut s = Scheduler::new_paged_recurrent_with_prefixes(8192, 4, 4096, 4096, 2)?;
         s.set_chunks(256, 128)?;
         s.set_parallel_prefill(true);
         for id in 1..=4 {
