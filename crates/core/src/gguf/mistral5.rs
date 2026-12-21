@@ -10,6 +10,42 @@ use serde::Serialize;
 
 const ARCH: &str = "mistral5";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheMode {
+    F32,
+    F16,
+    Fp8KvFp16Dsa,
+}
+
+impl CacheMode {
+    fn kv_bytes(self) -> u64 {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+            Self::Fp8KvFp16Dsa => 1,
+        }
+    }
+
+    fn dsa_bytes(self) -> u64 {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::Fp8KvFp16Dsa => 2,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct MemoryPlan {
+    pub context_tokens: usize,
+    pub prefill_cap: usize,
+    pub attention_blocks: usize,
+    pub gdp_blocks: usize,
+    pub raw_kv_bytes: u64,
+    pub dsa_and_recurrent_bytes: u64,
+    pub scratch_bytes: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct Config {
     pub variant: String,
@@ -129,6 +165,114 @@ impl Archive {
             "invalid Mistral 5 expert geometry"
         );
         Ok(config)
+    }
+}
+
+impl Config {
+    /// Estimate runtime memory for the selected cache representation.
+    ///
+    /// This mirrors the model-geometry accounting and deliberately excludes
+    /// model weights, CUDA driver allocations, and any host-side spill tier.
+    pub fn memory_plan(
+        &self,
+        context_tokens: usize,
+        requested_prefill: usize,
+        mode: CacheMode,
+        ssd_streaming: bool,
+    ) -> Result<MemoryPlan> {
+        ensure!(context_tokens > 0, "context must be positive");
+        let requested = if requested_prefill == 0 {
+            if ssd_streaming { 4096 } else { 2048 }
+        } else {
+            requested_prefill
+        };
+        let route_limit = 65_535usize / self.expert_used_count.max(1);
+        let prefill_cap = requested.min(route_limit).min(context_tokens).max(1);
+        let attention_blocks = self
+            .hybrid_layer_pattern
+            .chars()
+            .filter(|&c| c == '*')
+            .count()
+            + usize::from(self.nextn_predict_layers > 0);
+        let gdp_blocks = self.hybrid_layer_pattern.chars().filter(|&c| c == 'M').count();
+        ensure!(attention_blocks > 0, "Mistral 5 has no attention blocks");
+
+        let q_dim = self.num_attention_heads as u64 * self.head_dim as u64;
+        let kv_dim = self.num_key_value_heads as u64 * self.head_dim as u64;
+        let qk_dim = self.gdp_qk_heads as u64 * self.gdp_qk_head_dim as u64;
+        let v_dim = self.gdp_v_heads as u64 * self.gdp_v_head_dim as u64;
+        let householder = self.gdp_num_householder as u64;
+        let latent = self.expert_latent_dim as u64;
+        let experts = self.expert_count as u64;
+        let top_k = self.expert_used_count as u64;
+        let expert_hidden = self.expert_intermediate_size as u64;
+        let dense_hidden = self.intermediate_size as u64;
+        let max_q = q_dim.max(qk_dim);
+        let max_k = kv_dim.max(householder * qk_dim);
+        let max_v = kv_dim.max(householder * v_dim);
+        let max_o = q_dim.max(v_dim);
+        let ff = dense_hidden.max(expert_hidden);
+        let max_ff = ff.max(top_k * latent);
+        let mixer = max_q
+            + max_k
+            + max_v
+            + qk_dim
+            + householder * (qk_dim + v_dim);
+        let work = mixer.max(top_k * expert_hidden);
+        let ctx = context_tokens as u64;
+        let attention = attention_blocks as u64;
+        let raw_kv_bytes = attention * 2 * ctx * kv_dim * mode.kv_bytes()
+            + if mode == CacheMode::Fp8KvFp16Dsa {
+                attention * 2 * ctx * 2
+            } else {
+                0
+            };
+        let dsa_cache = if self.dsa_head_count > 0 {
+            attention * ctx * self.dsa_head_dim as u64 * mode.dsa_bytes()
+        } else {
+            0
+        };
+        let conv_tail = self.gdp_conv_kernel.saturating_sub(1).max(1) as u64;
+        let gdp_state = gdp_blocks as u64
+            * (self.gdp_v_heads as u64 * self.gdp_qk_head_dim as u64 * v_dim
+                + conv_tail * (qk_dim + householder * qk_dim + householder * v_dim))
+            * 4;
+        let mut row_f32 = 1 + self.wide_residual_count as u64 * self.hidden_size as u64
+            + 4 * self.hidden_size as u64
+            + work
+            + (1 + householder) * self.gdp_v_heads as u64
+            + 2 * v_dim
+            + max_o
+            + max_ff
+            + experts
+            + 4 * top_k
+            + 3 * latent;
+        if self.dsa_head_count > 0 {
+            row_f32 += self.hidden_size as u64
+                + self.dsa_head_count as u64 * self.dsa_head_dim as u64
+                + self.dsa_head_dim as u64
+                + self.dsa_head_count as u64
+                + self.dsa_top_k as u64;
+        }
+        let score_count = (ctx * prefill_cap as u64).min((128u64 << 20) / 4);
+        let mut scratch_bytes = (prefill_cap as u64 * row_f32 + 3 * self.hidden_size as u64) * 4;
+        if self.dsa_head_count > 0 {
+            scratch_bytes += score_count * 4;
+        }
+        if self.nextn_predict_layers > 0 {
+            scratch_bytes += gdp_state + (8 * self.hidden_size as u64 + dense_hidden + 2 * self.hidden_size as u64) * 4;
+        }
+        let dsa_and_recurrent_bytes = dsa_cache + gdp_state;
+        Ok(MemoryPlan {
+            context_tokens,
+            prefill_cap,
+            attention_blocks,
+            gdp_blocks,
+            raw_kv_bytes,
+            dsa_and_recurrent_bytes,
+            scratch_bytes,
+            total_bytes: raw_kv_bytes + dsa_and_recurrent_bytes + scratch_bytes,
+        })
     }
 }
 

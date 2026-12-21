@@ -72,6 +72,25 @@ enum Projection {
     Exl3MultiRow,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum MistralCacheMode {
+    F32,
+    F16,
+    #[value(name = "fp8_kv_fp16_dsa")]
+    Fp8KvFp16Dsa,
+}
+
+impl MistralCacheMode {
+    fn core(self) -> ampweave_core::gguf::mistral5::CacheMode {
+        use ampweave_core::gguf::mistral5::CacheMode;
+        match self {
+            Self::F32 => CacheMode::F32,
+            Self::F16 => CacheMode::F16,
+            Self::Fp8KvFp16Dsa => CacheMode::Fp8KvFp16Dsa,
+        }
+    }
+}
+
 #[cfg(feature = "native")]
 impl Projection {
     fn mode(self) -> ampweave_cuda::runner::ProjectionMode {
@@ -147,6 +166,19 @@ enum Command {
     InspectMistral5 {
         #[arg(long)]
         file: PathBuf,
+    },
+    /// Plan Mistral 5 cache and prefill memory from GGUF geometry.
+    PlanMistral5Memory {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        context: usize,
+        #[arg(long, default_value_t = 2048)]
+        prefill_chunk: usize,
+        #[arg(long, value_enum, default_value_t = MistralCacheMode::F16)]
+        cache_mode: MistralCacheMode,
+        #[arg(long)]
+        ssd_streaming: bool,
     },
     /// Inspect a Clef or RLCD GGUF and its SystemOne decision geometry.
     InspectClef {
@@ -673,6 +705,23 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&json!({
                     "config": archive.mistral5_config()?,
                     "report": archive.report()?,
+                }))?
+            );
+        }
+        Command::PlanMistral5Memory {
+            file,
+            context,
+            prefill_chunk,
+            cache_mode,
+            ssd_streaming,
+        } => {
+            let archive = ampweave_core::gguf::Archive::open(&file)?;
+            let config = archive.mistral5_config()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config": config,
+                    "memory": config.memory_plan(context, prefill_chunk, cache_mode.core(), ssd_streaming)?,
                 }))?
             );
         }
