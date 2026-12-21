@@ -1,9 +1,73 @@
+# Current deployment handoff (2026-12-21)
+
+The installed shared runtime is `/srv/meshify-work/ampweave-runtime/ampweave`, SHA-256 `1282919fe052859957390b395c0cfe36fe0ea5139fc577d88631a0df2187f0e4`. Qwen loop steering for repeated completed tool calls and long reasoning segments is included in the pushed AmpWeave commit `89253ee`; legitimate polling remains exempt. DeepSeek 2.5/3.4, Qwen4 K8, and Cyber-Frost K6/K8 dashboard profiles use this runtime; the Cyber-Frost NVFP4/vLLM profile remains unchanged.
+
+GPU8 hardware repair is complete: one TPC (two SMs) was disabled on UUID `GPU-412ba3c1-2ab6-fe93-7613-ed8882148df1`. Qwen 8181 is restored on that UUID and is ready on the 48 GiB two-slot tier with the canonical sampler defaults. The readiness receipt is in `../evidence/pex-throughput-20261221/gpu8-repaired-8181-readiness-20261221.json`. The endpoint had live external traffic (27 requests, 5 completed, 2 active, 12 queued, 8 failed at the latest readback); no Xid, CUDA, or OOM error was observed. The isolated tool/reasoning canary remains deferred while that traffic drains; do not interrupt it or add GPU-specific UUID logic to AmpWeave.
+
 # AmpWeave development handoff
 
 The `SourceHat/AmpWeave` repository provides the `ampweave`,
 `ampweave-tools`, and `ampweave-replay` commands. The project license is
 still undecided.
 For Inkling and the checkpoint converter, see [AmpWeave v1](docs/ampweave-v1.md).
+
+## Current restart point - shared cache and reasoning fixes
+
+The latest shared native runtime is installed at
+`/srv/meshify-work/ampweave-runtime/ampweave` with SHA-256
+`133fcd6c0563ef81841544cc6ec99d679bf4208b13c918cc5100b1b81491a6f2`.
+Twenty installed AmpWeave profiles resolve to that same executable; no
+per-profile settings, LiteLLM, routing, or Cyber-Frost jobs were changed.
+GLM-5.3 Flash is managed by Meshify job
+`glm-5-3-flash-mtp1-tp3-1797567550703671041` on port 8125 and UUIDs
+`GPU-9fa6e5f8-29ef-d986-0bf0-4a369234a462`,
+`GPU-50e7f231-f4f6-0ffe-fc8e-72abad13cb1c`, and
+`GPU-f4618417-2477-e7ad-93f5-73312528df67`. It reports ready with 524,288
+context tokens, four slots, and three P2P edges with no host fallback.
+
+The engine now accepts unknown LiteLLM/OpenAI extension fields and maps
+`prompt_cache_key` into the cache namespace. Its shared chat renderer keeps
+earlier reasoning in follow-up turns. Long recurrent contexts retain one exact
+snapshot and one edited-tail anchor; shorter contexts retain two exact
+snapshots. This context-sensitive retention fixed an integration regression
+that otherwise lost the expected 1,024-token short-context hit.
+
+`meshify-background -- cargo test -p ampweave-core -p ampweave` passes 172
+tests (17 ignored), and the locked native release build passes. A guarded
+two-call direct-engine smoke accepted LiteLLM extension fields and reused
+2,816 of 2,829 prompt tokens on the repeated request. At the latest aggregate
+sample there are 239,616 cached and 130,210 computed prompt tokens, three
+completed requests, one failed request, and one active request; attribution is
+unknown and raw request logs are disabled. The three P2P edges report no host
+fallback. The earlier binary showed 681,728 cached prompt tokens over seven
+completed aggregate requests before replacement. The actual LiteLLM gateway
+route has not been tested separately. See the local receipt and ledger in
+`.work/runs/20261218-engine-prefix-reasoning/` before further serving tests.
+Do not restart the current job while its request is active.
+
+## Open tool-interruption triage - 2026-12-18
+
+The user reports repeated `[Tool use interrupted]` messages after the engine
+update. That literal does not occur in AmpWeave source. `failed_total` is not
+reason-coded; it includes abandoned/disconnected streams, admission rejection,
+and worker/output failures. Request/response logging is disabled.
+
+Read-only route checks found `http://127.0.0.1:8000/glm/health` returns 200,
+but `http://127.0.0.1:8000/health` and port 8104 return 503. HAProxy sends the
+default route through the Qwen compatibility proxy. Its root-published
+`/run/meshify-model-tool-proxy/upstreams` file contains only port 8123, last
+updated Dec 7, and nothing listens there. This is a stale default/Qwen
+compatibility route, not evidence that every replica port must be live; do not
+point that default route at GLM or rewrite LiteLLM without confirming which
+model group and API base the client uses.
+
+At 2026-12-18 04:55:29 UTC, aggregate GLM metrics were 25 requests, 20
+completed, 4 failed, 1 active, 2,834,944 cached prompt tokens, and 141,505
+computed prompt tokens. No cause/client attribution is available. Leave the
+active request and service running. Next isolate whether the affected client
+uses the healthy `/glm/` path, the default HAProxy route, or port 8104; then
+test one tool-call stream on the correct route only after the active request
+drains.
 
 The results below are from the first Qwen CMP session on 2026-11-25. Start with
 [status](STATUS.md), [CMP results](CMP_SCREEN.md), the [approved
