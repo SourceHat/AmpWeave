@@ -109,11 +109,25 @@ divided by the actual pool, rounded up. `--max-context` still bounds
 each request. `--resident-projections` uses leftover memory on individual
 ranks to retain reconstructed weights after the common pool is sized.
 
+For a single DeepSeek slot on two or more peer-connected ranks, add
+`--pipeline-prefill` with `--transport require-peer --idle-chunk 256
+--mixed-chunk 256`. The scheduler groups up to 16 pages per turn. Each
+rank processes one page at a time in prompt order while other ranks
+work on adjacent pages. A prefix snapshot still ends the turn. The
+workspace and the math within each page keep their 256-row geometry.
+
 DeepSeek's `--dspark` enables greedy proposals. Sampled proposals require
 the additional `--sampled-dspark` switch. To compare against the ordinary
 target on either model, send `"speculative_decoding": false` with the
 same request, seed and sampler settings. Check emitted sequences and
 cache usage as well as timing.
+
+With one DSpark5 slot, `--copy-draft` can verify seven proposals from
+an exact match in the current prompt or already generated text. Otherwise
+it uses DSpark. The worker reports a maximum depth of seven, while the
+neural drafter still proposes five. The anchor and proposals fit the
+eight-row verification kernels and never cross a private page boundary.
+Turning off speculation does not turn off pipelined prompt processing.
 
 ### Cyber-Frost measurements
 
