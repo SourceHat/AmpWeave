@@ -1,4 +1,32 @@
+# Current deployment handoff (2026-12-21)
+
+The installed shared runtime is `/srv/meshify-work/ampweave-runtime/ampweave`, SHA-256 `1282919fe052859957390b395c0cfe36fe0ea5139fc577d88631a0df2187f0e4`. Qwen loop steering for repeated completed tool calls and long reasoning segments is included in the pushed AmpWeave commit `89253ee`; legitimate polling remains exempt. DeepSeek 2.5/3.4, Qwen4 K8, and Cyber-Frost K6/K8 dashboard profiles use this runtime; the Cyber-Frost NVFP4/vLLM profile remains unchanged.
+
+GPU8 hardware repair is complete: one TPC (two SMs) was disabled on UUID `GPU-412ba3c1-2ab6-fe93-7613-ed8882148df1`. Qwen 8181 is restored on that UUID and is ready on the 48 GiB two-slot tier with the canonical sampler defaults. The readiness receipt is in `../evidence/pex-throughput-20261221/gpu8-repaired-8181-readiness-20261221.json`. The endpoint had live external traffic (27 requests, 5 completed, 2 active, 12 queued, 8 failed at the latest readback); no Xid, CUDA, or OOM error was observed. The isolated tool/reasoning canary remains deferred while that traffic drains; do not interrupt it or add GPU-specific UUID logic to AmpWeave.
+
 # Implementation status - 2026-11-25
+
+## Current shared-engine update - 2026-12-18
+
+The shared AmpWeave runtime now accepts LiteLLM/OpenAI compatibility fields,
+uses `prompt_cache_key` to scope prefix reuse, preserves prior assistant
+reasoning in rendered GLM turns, and retains an exact prefix plus a 4,096-token
+edited-tail anchor for long recurrent contexts. Short contexts keep two exact
+snapshots so generated-turn reuse is not displaced. The installed binary is
+`/srv/meshify-work/ampweave-runtime/ampweave`, SHA-256
+`133fcd6c0563ef81841544cc6ec99d679bf4208b13c918cc5100b1b81491a6f2`.
+
+The GLM profile is ready on port 8125, using three UUID-selected GPUs, a
+524,288-token context, four slots, and the existing P2P transport. A guarded
+two-call synthetic smoke accepted the LiteLLM extension fields and reused
+2,816 of 2,829 prompt tokens on the warm repeat. The latest aggregate sample
+shows 239,616 cached and 130,210 computed prompt tokens, with three completed,
+one failed, and one active request. Client attribution is unavailable; request
+logs are disabled. The three peer edges have no fallback or host bytes. Before
+restart, the previous shared binary recorded 681,728 cached prompt tokens over
+seven completed aggregate requests with zero failures. The CPU suite passed
+172 tests, with 17 ignored; the release build passed. The evidence and ledger
+are local at `.work/runs/20261218-engine-prefix-reasoning/`.
 
 Native execution and the first private serving screens have run on the CMP.
 The full baseline tuning, exact Marlin parity and release gates remain open.
