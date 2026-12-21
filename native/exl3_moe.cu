@@ -727,6 +727,29 @@ extern "C" size_t ampweave_exl3_moe_pair_workspace(const Shape* shape) {
         ? paired_scratch(nullptr, s, *shape).bytes : s.bytes;
 }
 
+// Each DeepSeek verification group has at most eight rows. The gate and up
+// projections can use one route schedule but must keep separate input scales.
+template<int Bits>
+static int deepseek_panel(cudaStream_t stream, Scratch s, PairedScratch second,
+        const Bank* banks, Shape p, const half* x, const int* ids, const float* weights, float* out) {
+    schedule_thin<<<1, Threads, 0, stream>>>(s, ids, p);
+    prepare_input_pair<false><<<dim3(p.hidden / (Threads * 4), p.rows * p.top), Threads, 0, stream>>>(
+        s, second.rotated, banks[0], banks[1], x, ids, p);
+    if constexpr (Bits == 4)
+        launch_paired<4, 2 * N>(stream, s, second, banks[0], banks[1], p);
+    else
+        project_paired_registers<Bits><<<dim3(p.intermediate / RegisterTile, 2 * s.capacity),
+            RegisterThreads, 0, stream>>>(s, second, banks[0], banks[1], p);
+    launch_prepare<true>(stream, true, s, banks[2], nullptr, ids, p, p.intermediate);
+    if constexpr (Bits == 4)
+        launch_tile<4, 2, 2 * N>(stream, s, banks[2], s.values, p.rows, p.intermediate, p.hidden);
+    else
+        project_in_registers<Bits><<<dim3(p.hidden / RegisterTile, s.capacity),
+            RegisterThreads, 0, stream>>>(s, banks[2], s.values, p.rows, p.intermediate, p.hidden);
+    combine<<<dim3(p.hidden / Threads, p.rows), Threads, 0, stream>>>(s, ids, weights, nullptr, out, p);
+    return cudaGetLastError();
+}
+
 static int moe_pair_mode(cudaStream_t stream, const Bank* banks, const Shape* shape,
     const half* x, const int* ids, const float* weights, const float* shared_gate, float* out,
     void* workspace, size_t bytes, int pair_inputs, int pair_mode, cudaEvent_t shared_ready) {
@@ -744,6 +767,18 @@ static int moe_pair_mode(cudaStream_t stream, const Bank* banks, const Shape* sh
     if (bytes < s.bytes) return cudaErrorInvalidValue;
     const dim3 input_grid((p.hidden / 128 + 3) / 4, s.tile, s.capacity);
     const int words = banks[0].words;
+    if (p.rows <= 8 && p.hidden == 5120 && p.intermediate == 2304
+        && ((p.experts == 384 && p.top == 6) || (p.experts == 128 && p.top == 3))
+        && !shared_gate && !shared_ready && s.capacity == p.rows * p.top
+        && banks[1].words == words && banks[2].words == words
+        && banks[0].codebook == 2 && banks[1].codebook == 2 && banks[2].codebook == 2) {
+        const auto extra = paired_scratch(workspace, s, p);
+        if (bytes >= extra.bytes) {
+            if (words == 32) return deepseek_panel<2>(stream, s, extra, banks, p, x, ids, weights, out);
+            if (words == 48) return deepseek_panel<3>(stream, s, extra, banks, p, x, ids, weights, out);
+            if (words == 64) return deepseek_panel<4>(stream, s, extra, banks, p, x, ids, weights, out);
+        }
+    }
     const bool short_panel = (pair_mode & PairShortPanels) && 1 < p.rows && p.rows <= 4 && words == 64
         && s.capacity == p.rows * p.top;
     const bool paired = pair_inputs && (p.rows == 1 || short_panel) && p.intermediate % N == 0

@@ -35,6 +35,7 @@ __device__ void restore_register_tile(const float* in, float* out, const half* s
 }
 
 
+template<int Bits = 4>
 __device__ __forceinline__ void project_register_group(
     Scratch s, Bank b, float* out, int rows, int k, int n, int group) {
     if (group >= *s.total) return;
@@ -47,8 +48,8 @@ __device__ __forceinline__ void project_register_group(
     const half* row0 = r < count ? s.rotated + row * k : nullptr;
     const half* row1 = r + 8 < count ? s.rotated + (row + 8) * k : nullptr;
     const auto* packed = reinterpret_cast<const uint32_t*>(b.packed)
-        + (size_t(g.expert) * (k / 16) * (n / 16) + nt) * 32;
-    const int stride = (n / 16) * 32;
+        + (size_t(g.expert) * (k / 16) * (n / 16) + nt) * (8 * Bits);
+    const int stride = (n / 16) * (8 * Bits);
     const auto zero = __float2half2_rn(0.f);
     FragC acc[2][2];
     #pragma unroll
@@ -70,7 +71,10 @@ __device__ __forceinline__ void project_register_group(
             a[2] = row0 ? *reinterpret_cast<const half2*>(row0 + at + 8) : zero;
             a[3] = row1 ? *reinterpret_cast<const half2*>(row1 + at + 8) : zero;
             FragB first, second;
-            decode_registers(packed + size_t(j) * stride, lane, first, second);
+            if constexpr (Bits == 4)
+                decode_registers(packed + size_t(j) * stride, lane, first, second);
+            else
+                dq_dispatch<Bits, 2>(packed + size_t(j) * stride, lane * 8, first, second);
             ptx_mma_m16n8k16(a, first, acc[j][0]);
             ptx_mma_m16n8k16(a, second, acc[j][1]);
         }
@@ -96,8 +100,9 @@ __device__ __forceinline__ void project_register_group(
             b.output_scale + size_t(g.expert) * n + c);
 }
 
+template<int Bits = 4>
 __global__ void project_in_registers(Scratch s, Bank b, float* out, int rows, int k, int n) {
-    project_register_group(s, b, out, rows, k, n, blockIdx.y);
+    project_register_group<Bits>(s, b, out, rows, k, n, blockIdx.y);
 }
 
 void launch_register_projection(cudaStream_t stream, Scratch s, Bank b, float* out, int rows, int k, int n) {
@@ -106,6 +111,7 @@ void launch_register_projection(cudaStream_t stream, Scratch s, Bank b, float* o
 }
 
 namespace {
+template<int Bits = 4>
 __global__ void project_paired_registers(Scratch s, PairedScratch extra, Bank first, Bank second, Shape p) {
     int group = blockIdx.y;
     float* out = s.gate;
@@ -115,6 +121,6 @@ __global__ void project_paired_registers(Scratch s, PairedScratch extra, Bank fi
         first = second;
         out = s.values;
     }
-    project_register_group(s, first, out, p.rows, p.hidden, p.intermediate, group);
+    project_register_group<Bits>(s, first, out, p.rows, p.hidden, p.intermediate, group);
 }
 }
