@@ -278,9 +278,60 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use super::{CacheMode, Config};
+
+    fn mini() -> Config {
+        Config {
+            variant: "test".into(),
+            hybrid_layer_pattern: "M*M*".into(),
+            block_count: 4,
+            hidden_size: 128,
+            intermediate_size: 256,
+            context_length: 4096,
+            num_attention_heads: 4,
+            num_key_value_heads: 1,
+            head_dim: 32,
+            rms_norm_eps: 1e-5,
+            wide_residual_count: 3,
+            gdp_qk_heads: 4,
+            gdp_v_heads: 4,
+            gdp_qk_head_dim: 16,
+            gdp_v_head_dim: 16,
+            gdp_conv_kernel: 4,
+            gdp_num_householder: 3,
+            gdp_decay_lower_bound: -20.,
+            expert_count: 16,
+            expert_used_count: 4,
+            expert_shared_count: 1,
+            expert_latent_dim: 64,
+            expert_intermediate_size: 128,
+            expert_weight_scale: 3.16,
+            router_bias_space: "score".into(),
+            squared_relu_tanh_clamp_scale: 16.,
+            dsa_head_count: 2,
+            dsa_head_dim: 16,
+            dsa_top_k: 4,
+            nextn_predict_layers: 1,
+        }
+    }
+
     #[test]
     fn module_is_explicitly_metadata_only() {
         // The execution backend must opt into this geometry separately.
         assert_eq!(super::ARCH, "mistral5");
+    }
+
+    #[test]
+    fn memory_plan_counts_mtp_and_fp8_scales() {
+        let config = mini();
+        let f16 = config.memory_plan(4096, 512, CacheMode::F16, false).unwrap();
+        let fp8 = config
+            .memory_plan(4096, 512, CacheMode::Fp8KvFp16Dsa, false)
+            .unwrap();
+        assert_eq!(f16.attention_blocks, 3);
+        assert_eq!(f16.gdp_blocks, 2);
+        assert_eq!(f16.prefill_cap, 512);
+        assert!(fp8.raw_kv_bytes < f16.raw_kv_bytes);
+        assert!(fp8.dsa_and_recurrent_bytes <= f16.dsa_and_recurrent_bytes);
     }
 }
