@@ -75,6 +75,19 @@ greedy, and `top_k=0` or `top_k=-1` disables the cutoff. When both are
 set, nucleus sampling uses the mass of the top-k candidates. Non-thinking
 requests keep their usual defaults.
 
+For Qwen4 agent workloads, use `--default-thinking-temperature 1.0
+--default-thinking-top-p 0.95 --default-thinking-top-k 20`. Omitted effort
+uses xhigh. Chat preserves `reasoning_content` and accepts `reasoning` as a
+fallback for prior assistant text. Responses uses explicit reasoning text
+items. Include the original call ID with each tool result.
+
+After three consecutive single calls with the same function and parsed
+arguments, each followed by its own matching result ID, Qwen4 adds a
+short reminder to use the latest result. The result bodies need not match:
+command wrappers often include a new process ID or timing. Pending jobs,
+multi-call turns and new user messages do not trigger this reminder. The
+reminder neither disables tools nor truncates generation.
+
 ## Memory and concurrency
 
 `--max-context` caps each request. `--kv-tokens` sets the shared KV pool, and
@@ -88,6 +101,11 @@ sets the minimum pool. Set `--mtp-depth` when the checkpoint includes a
 compatible MTP block. `--int8-draft-head` and `--int8-draft-experts` are
 options for the Qwen4 draft path; the target still verifies proposals with
 its original weights.
+
+Qwen4 n-gram lookup reads only requested rows from the checkpoint. On Linux,
+replicas that open the same underlying shard files share the file cache.
+The kernel may reclaim those pages. Each process has separate row buffers
+and each GPU has its own KV cache.
 
 For Qwen4 code editing, use `--prompt-lookup-depth 64 --generated-lookup`
 with MTP enabled. A prompt match can supply up to 64 proposals; repeated
@@ -108,6 +126,9 @@ after loading the model and workspace. The slot count is the budget
 divided by the actual pool, rounded up. `--max-context` still bounds
 each request. `--resident-projections` uses leftover memory on individual
 ranks to retain reconstructed weights after the common pool is sized.
+On supported checkpoints it then keeps whole eight-way `wo_a` groups
+where space remains. Other layers unpack into the original workspace on
+demand, with the same reduction and BF16 rounding.
 
 For a single DeepSeek slot on two or more peer-connected ranks, add
 `--pipeline-prefill` with `--transport require-peer --idle-chunk 256
