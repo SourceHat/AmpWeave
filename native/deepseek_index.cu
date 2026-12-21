@@ -305,6 +305,7 @@ __device__ void load_scoring_keys(const Score& a, ScoringKeys& k, int table, int
 }
 
 // One warp per query, with one decoded key tile across a shared page table.
+template<int HeadTiles>
 __global__ void score_query_tiles(Score a, Rank* out, int first, int rows, int width) {
     const int group = int(blockIdx.y) * QueryWarps;
     const int count = min(QueryWarps, rows - group);
@@ -314,12 +315,15 @@ __global__ void score_query_tiles(Score a, Rank* out, int first, int rows, int w
     for (int i = 0; i < count; ++i)
         visible = max(visible, a.plan[first + group + i].visible);
     __shared__ ScoringKeys keys;
-    __shared__ __align__(32) float dots[QueryWarps][Tile * Tile];
+    __shared__ __align__(32) float dots[QueryWarps][HeadTiles * Tile * Tile];
     load_scoring_keys(a, keys, a.plan[first + group].table, min(visible, width), base);
     if (warp >= count) return;
     const int r = first + group + warp;
     const auto row = a.plan[r];
-    score_head_tile(a.queries + size_t(r) * Tile * Dim, keys.words, dots[warp]);
+    const Bf* q = a.queries + size_t(r) * HeadTiles * Tile * Dim;
+    #pragma unroll
+    for (int h = 0; h < HeadTiles; ++h)
+        score_head_tile(q + h * Tile * Dim, keys.words, dots[warp] + h * Tile * Tile);
     __syncwarp();
     const int logical = base + lane;
     if (lane < Tile && logical < width) {
@@ -344,17 +348,22 @@ void launch_scoring(cudaStream_t stream, const Score& a, Rank* out, int first, i
         int width, const int* host_plan, const int* shared_prefixes) {
     const int tiles = (width + Tile - 1) / Tile;
     int shared_tiles = 0;
-    if (!a.candidates && a.pitch == Tile &&
-            rows >= QueryWarps && width >= 4096) {
+    const bool shared_shape = (a.pitch == Tile && width >= 4096) ||
+                              (a.pitch == 2 * Tile && width >= 32768);
+    if (!a.candidates && shared_shape && rows >= QueryWarps) {
         const int shared = score_shared_prefix(host_plan, shared_prefixes, first, rows, width);
         if (shared == width) shared_tiles = tiles;
         // Only split off a private tail when almost all keys can use the shared path.
         else if (shared > 0 && width - shared <= a.cache.page)
             shared_tiles = shared / Tile;
     }
-    if (shared_tiles)
-        score_query_tiles<<<dim3(shared_tiles, (rows + QueryWarps - 1) / QueryWarps),
-            Threads, 0, stream>>>(a, out, first, rows, width);
+    if (shared_tiles) {
+        const dim3 grid(shared_tiles, (rows + QueryWarps - 1) / QueryWarps);
+        if (a.pitch == Tile)
+            score_query_tiles<1><<<grid, Threads, 0, stream>>>(a, out, first, rows, width);
+        else
+            score_query_tiles<2><<<grid, Threads, 0, stream>>>(a, out, first, rows, width);
+    }
     if (shared_tiles < tiles)
         score_tiles<<<dim3(tiles - shared_tiles, rows), Threads, 0, stream>>>(
             a, out, first, width, shared_tiles * Tile);

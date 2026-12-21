@@ -9,6 +9,7 @@ fn compare(
     page: usize,
     common: usize,
     split: usize,
+    heads: usize,
     timing: bool,
 ) -> Result<Value> {
     let layout = Fp8IndexPages::new(common + 3, page)?;
@@ -68,14 +69,14 @@ fn compare(
         }
     }
     g.stream.memcpy_htod(&bytes, cache.bytes_mut())?;
-    let words = (0..rows * 16 * HEAD)
+    let words = (0..rows * heads * HEAD)
         .map(|i| bf16::from_f32(0.5 + (i % 7) as f32 / 16.).to_bits())
         .collect::<Vec<_>>();
-    let weights = (0..rows * 16)
-        .map(|i| if i / 16 == 0 { 0. } else { 1. })
+    let weights = (0..rows * heads)
+        .map(|i| if i / heads == 0 { 0. } else { 1. })
         .collect::<Vec<_>>();
     let query =
-        |batch| IndexQueries::from_device(batch, 16, g.upload(&words)?, g.upload(&weights)?);
+        |batch| IndexQueries::from_device(batch, heads, g.upload(&words)?, g.upload(&weights)?);
     let input = query(&batch)?;
     let run = |prefixes| {
         ranker.select_with_prefixes(g, &cache, &input, 511, Candidates::None, true, prefixes)
@@ -130,7 +131,7 @@ fn compare(
         }
     }
     Ok(
-        json!({"page_keys":page, "shared_keys":split * page, "visible_keys":plan.max_visible(),
+        json!({"heads":heads, "page_keys":page, "shared_keys":split * page, "visible_keys":plan.max_visible(),
         "query_rows":rows, "checked_winners":new.0.len(), "triplets_ms":samples}),
     )
 }
@@ -148,7 +149,10 @@ fn split_scoring_keeps_exact_ranks_and_private_slots() -> Result<()> {
         let mut cases = Vec::new();
         site = "score_parity";
         for (page, common, split) in [(64, 2047, 2047), (33, 127, 127), (64, 128, 129), (64, 128, 0), (64, 128, 126)] {
-            cases.push(compare(&g, &ranker, page, common, split, timing)?);
+            cases.push(compare(&g, &ranker, page, common, split, 16, timing)?);
+        }
+        for (page, common, split) in [(128, 2047, 2047), (33, 513, 513), (256, 128, 129), (256, 128, 0), (256, 128, 126)] {
+            cases.push(compare(&g, &ranker, page, common, split, 32, timing)?);
         }
         Ok(json!({"passed":true,"timing":timing,"cases":cases}))
     })().unwrap_or_else(|error| {
