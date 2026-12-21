@@ -5,8 +5,11 @@ use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::{
+    ffi::OsString,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    os::unix::process::CommandExt,
     path::PathBuf,
+    process::Command as ProcessCommand,
 };
 
 mod serve_profile;
@@ -161,6 +164,14 @@ enum Command {
     InspectGguf {
         #[arg(long)]
         file: PathBuf,
+    },
+    /// Replace this process with an explicitly selected external serving backend.
+    /// The backend and all of its policy remain caller supplied.
+    ServeExternal {
+        #[arg(long)]
+        program: PathBuf,
+        #[arg(last = true)]
+        args: Vec<OsString>,
     },
     /// Inspect Mistral 5 GGUF geometry and tensor inventory without loading CUDA.
     InspectMistral5 {
@@ -697,6 +708,11 @@ async fn main() -> Result<()> {
         Command::InspectGguf { file } => {
             let archive = ampweave_core::gguf::Archive::open(&file)?;
             println!("{}", serde_json::to_string_pretty(&archive.report()?)?);
+        }
+        Command::ServeExternal { program, args } => {
+            ensure!(program.is_file(), "external serving program does not exist");
+            let error = ProcessCommand::new(&program).args(args).exec();
+            anyhow::bail!("failed to exec external serving backend: {error}");
         }
         Command::InspectMistral5 { file } => {
             let archive = ampweave_core::gguf::Archive::open(&file)?;
