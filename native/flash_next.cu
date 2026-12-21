@@ -279,7 +279,7 @@ extern "C" int ampweave_flash_next_ple(cudaStream_t stream, const Ple* call) {
         !(p.eps > 0.f)) return cudaErrorInvalidValue;
     const int width = p.streams * p.hidden;
     const int window = (p.taps - 1) * p.dilation;
-    if (p.ring < window || p.ring > window + 32) return cudaErrorInvalidValue;
+    if (p.ring < window || p.ring > window + 64) return cudaErrorInvalidValue;
     const int count = min(p.rows, p.ring);
     ple_gate<<<p.rows * p.streams, Threads, 0, stream>>>(p);
     ple_conv_add<<<(size_t(p.rows) * width + Threads - 1) / Threads, Threads, 0, stream>>>(p);

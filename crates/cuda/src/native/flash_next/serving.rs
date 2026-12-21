@@ -61,6 +61,7 @@ struct LookupProposals {
 
 struct PromptDrafts {
     mtp_depth: usize,
+    short_mtp_depth: Option<usize>,
     lookup_depth: usize,
     use_generated: bool,
     index_worker: Option<IndexWorker>,
@@ -70,6 +71,13 @@ struct PromptDrafts {
 }
 
 impl PromptDrafts {
+    fn neural_depth(&self, batch: &Batch) -> usize {
+        match (self.short_mtp_depth, batch.items.as_slice()) {
+            (Some(depth), [work]) if !work.prefill && work.start_pos < 8192 => depth,
+            _ => self.mtp_depth,
+        }
+    }
+
     fn history(&self) -> usize {
         if self.lookup_depth > prompt_lookup::WIDE_DEPTH {
             prompt_lookup::LONG_HISTORY
@@ -80,8 +88,9 @@ impl PromptDrafts {
         }
     }
 
-    fn apply(&mut self, epoch: u64, depths: &mut [usize]) -> &[Hint] {
-        let hints = if self.epoch.take() == Some(epoch) {
+    fn apply(&mut self, batch: &Batch, depths: &mut [usize]) -> &[Hint] {
+        let neural = self.neural_depth(batch);
+        let hints = if self.epoch.take() == Some(batch.epoch) {
             self.hints.as_slice()
         } else {
             &[]
@@ -89,7 +98,7 @@ impl PromptDrafts {
         for (i, depth) in depths.iter_mut().enumerate() {
             let hinted = hints.get(i).map_or(0, |hint| hint.tokens(*depth).len());
             *depth = if hinted == 0 {
-                (*depth).min(self.mtp_depth)
+                (*depth).min(neural)
             } else {
                 hinted
             };
@@ -221,6 +230,7 @@ impl Serving {
         }
         self.prompt_drafts = Some(PromptDrafts {
             mtp_depth,
+            short_mtp_depth: None,
             lookup_depth,
             use_generated,
             index_worker: IndexWorker::new(self.active_slots).ok(),
@@ -228,6 +238,22 @@ impl Serving {
             epoch: None,
             proposed: LookupProposals::default(),
         });
+        Ok(())
+    }
+
+    pub fn set_short_mtp_depth(&mut self, depth: usize) -> Result<()> {
+        let plan = self
+            .prompt_drafts
+            .as_mut()
+            .context("short MTP requires prompt lookup")?;
+        ensure!(
+            (1..=plan
+                .lookup_depth
+                .min(usize::from(super::pipeline::QWEN4_MAX_DRAFT_DEPTH)))
+                .contains(&depth),
+            "short MTP depth exceeds verification capacity"
+        );
+        plan.short_mtp_depth = Some(depth);
         Ok(())
     }
 
@@ -250,7 +276,11 @@ impl Serving {
             return;
         }
         let live = &mut self.live;
-        let (mtp, lookup, use_generated) = (plan.mtp_depth, plan.lookup_depth, plan.use_generated);
+        let (mtp, lookup, use_generated) = (
+            plan.neural_depth(batch),
+            plan.lookup_depth,
+            plan.use_generated,
+        );
         let context = plan.history() + 1;
         let worker = plan.index_worker.as_ref();
         plan.hints
@@ -289,7 +319,9 @@ impl Serving {
                     && hint.tokens(depth).is_empty()
                     && let Some(history) = &state.generated
                 {
-                    return history.propose(&state.prefix, *known, depth, mtp);
+                    // Generated templates diverge at field and identifier
+                    // boundaries more often than verbatim prompt copies.
+                    return history.propose(&state.prefix, *known, depth.min(32), mtp);
                 }
                 hint
             }));
@@ -640,7 +672,7 @@ impl Serving {
         let hints: &[Hint] = self
             .prompt_drafts
             .as_mut()
-            .map_or(&[], |plan| plan.apply(batch.epoch, &mut depths));
+            .map_or(&[], |plan| plan.apply(batch, &mut depths));
         fit_draft_depths(
             &mut depths,
             self.pipeline

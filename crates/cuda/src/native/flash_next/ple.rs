@@ -174,7 +174,7 @@ impl Ple {
 
     pub fn history_with_rewind(&self, gpu: &Gpu, rewind: usize) -> Result<History> {
         let shape = self.shape;
-        ensure!(rewind <= 32, "unsupported Flash Next PLE rewind");
+        ensure!(rewind <= 64, "unsupported Flash Next PLE rewind");
         Ok(History {
             shape,
             processed: 0,

@@ -295,7 +295,7 @@ impl Indexer {
             (PAGE..=i32::MAX as usize).contains(&capacity)
                 && capacity.is_multiple_of(PAGE)
                 && (1..=64).contains(&slots)
-                && rewind <= 32,
+                && rewind <= 64,
             "invalid Flash Next index cache geometry"
         );
         let s = self.spec;

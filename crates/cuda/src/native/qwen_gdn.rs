@@ -400,7 +400,7 @@ impl RewindRows {
     pub fn new(gpu: &Gpu, shape: Shape, slots: usize, steps: usize) -> Result<Self> {
         let shape = shape.checked()?;
         ensure!(
-            (1..=MAX_STATE_SLOTS).contains(&slots) && (1..=31).contains(&steps),
+            (1..=MAX_STATE_SLOTS).contains(&slots) && (1..=63).contains(&steps),
             "invalid GDN rewind geometry"
         );
         let rows = slots * steps;

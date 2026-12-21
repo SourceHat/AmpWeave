@@ -222,7 +222,7 @@ impl DecoderLayout {
                 && (PAGE..=i32::MAX as usize).contains(&pool)
                 && pool.is_multiple_of(PAGE)
                 && (1..=prefix::MAX_STATE_SLOTS).contains(&slots)
-                && rewind <= 32,
+                && rewind <= 64,
             "invalid Flash Next placement geometry"
         );
         let mut layers = self.trunk_weight_bytes(archive)?;

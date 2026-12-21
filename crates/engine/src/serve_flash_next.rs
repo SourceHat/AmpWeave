@@ -53,6 +53,9 @@ pub(super) struct Args {
     /// Maximum draft depth for the original checkpoint's MTP block.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=i64::from(QWEN4_MAX_DRAFT_DEPTH)))]
     mtp_depth: u8,
+    /// Qwen4 neural draft depth for solo decode inside the first 8192 tokens.
+    #[arg(long, requires = "prompt_lookup_depth", value_parser = clap::value_parser!(u8).range(1..=i64::from(QWEN4_MAX_DRAFT_DEPTH)))]
+    short_mtp_depth: Option<u8>,
     /// Use matches in the request's prompt instead of MTP when available.
     #[arg(long)]
     prompt_lookup: bool,
@@ -294,6 +297,12 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     )?
     .set_chunks(a.idle_chunk(), a.mixed_chunk)?;
     let mtp_depth = usize::from(args.mtp_depth);
+    ensure!(
+        args.short_mtp_depth.is_none_or(|short| model.is_qwen4_moe()
+            && mtp_depth > 0
+            && args.prompt_lookup_depth.is_some_and(|d| d >= short)),
+        "short MTP needs Qwen4, enabled MTP and sufficient lookup depth"
+    );
     let lookup_depth = (mtp_depth > 0)
         .then(|| {
             args.prompt_lookup_depth
@@ -384,6 +393,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             let mut model = Serving::new_with_retention(pipeline, active, retained)?;
             if let Some(lookup_depth) = lookup_depth {
                 model.enable_prompt_lookup(mtp_depth, lookup_depth, args.generated_lookup)?;
+                if let Some(depth) = args.short_mtp_depth {
+                    model.set_short_mtp_depth(usize::from(depth))?;
+                }
             }
             model.select_prefetched_projections(args.prefetched_projections || auto_kernels)?;
             if args.recurrent_fast_path || auto_kernels {

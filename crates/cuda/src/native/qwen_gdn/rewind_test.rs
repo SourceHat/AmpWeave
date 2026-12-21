@@ -21,7 +21,7 @@ fn run() -> Result<usize> {
     };
     const V: usize = 4096;
     const W: usize = 8192;
-    const N: usize = 40;
+    const N: usize = 72;
     let f = |i: usize| ((i * 271 % 509) as f32 - 254.) / 1024.;
     let h = |i: usize| 0x2400 + ((i * 193 % 1537) as u16) | if i % 2 == 0 { 0x8000 } else { 0 };
     let conv = (0..W * 4)
@@ -50,10 +50,10 @@ fn run() -> Result<usize> {
     let mut out_ref = gpu.zeros::<u16>(N * V)?;
     let mut out_got = gpu.zeros::<u16>(N * V)?;
     let mut exact = 0;
-    for accepted in 0..32 {
+    for accepted in 0..64 {
         let mut reference = State::new(&gpu, shape, 2)?;
         let mut trial = State::new(&gpu, shape, 2)?;
-        let mut rows = RewindRows::new(&gpu, shape, 1, 31)?;
+        let mut rows = RewindRows::new(&gpu, shape, 1, 63)?;
         scratch.forward(
             &gpu,
             &coeff,
@@ -80,7 +80,7 @@ fn run() -> Result<usize> {
             &coeff,
             &mut trial,
             0,
-            3..36,
+            3..68,
             input,
             &mut out_got,
             1,
@@ -96,7 +96,7 @@ fn run() -> Result<usize> {
             &coeff,
             &mut reference,
             0,
-            36..40,
+            68..72,
             input,
             &mut out_ref,
             None,
@@ -106,15 +106,15 @@ fn run() -> Result<usize> {
             &coeff,
             &mut trial,
             0,
-            36..40,
+            68..72,
             input,
             &mut out_got,
             None,
         )?;
         let x = gpu.download(&out_ref)?;
         let y = gpu.download(&out_got)?;
-        let x = &x[36 * V..];
-        let y = &y[36 * V..];
+        let x = &x[68 * V..];
+        let y = &y[68 * V..];
         ensure!(
             x == y && x.iter().any(|&w| w & 0x7fff != 0) && x.iter().all(|&w| w & 0x7c00 != 0x7c00),
             "rewind parity after {accepted} proposals"
@@ -132,7 +132,7 @@ fn wide_copy_rejection_keeps_the_next_recurrent_rows_exact() -> Result<()> {
     let mut out = OpenOptions::new().create_new(true).write(true).open(path)?;
     serde_json::to_writer_pretty(
         &mut out,
-        &json!({"passed":true,"counts":32,"checked_words":words}),
+        &json!({"passed":true,"counts":64,"checked_words":words}),
     )?;
     writeln!(out)?;
     Ok(())

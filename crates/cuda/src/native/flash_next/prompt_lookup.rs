@@ -19,11 +19,21 @@ const BUCKETS: usize = 1 << 14;
 const PROMPT_WAYS: usize = 4;
 const GENERATED_HISTORY: usize = 4096;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Hint {
     tokens: [u32; QWEN4_MAX_LOOKUP_DEPTH as usize],
     len: usize,
     from_generated: bool,
+}
+
+impl Default for Hint {
+    fn default() -> Self {
+        Self {
+            tokens: [0; QWEN4_MAX_LOOKUP_DEPTH as usize],
+            len: 0,
+            from_generated: false,
+        }
+    }
 }
 
 impl Hint {
