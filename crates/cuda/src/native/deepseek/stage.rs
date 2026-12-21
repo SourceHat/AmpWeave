@@ -926,7 +926,13 @@ impl Stage {
                     let mut result =
                         self.ops
                             .select_slots(gpu, keys, plan, self.index_top, mode, || {
-                                index.prepare(
+                                let prepare = if verifying {
+                                    PackedIndexLayer::prepare_verified
+                                } else {
+                                    PackedIndexLayer::prepare
+                                };
+                                prepare(
+                                    index,
                                     gpu,
                                     tmp,
                                     &self.ops,

@@ -457,6 +457,17 @@ impl PackedIndexLayer {
         norm_query: &CudaSlice<u16>,
         hidden: &CudaSlice<u16>,
     ) -> Result<(CudaSlice<u16>, CudaSlice<f32>)> {
+        self.project_query_rows(gpu, work, norm_query, hidden, false)
+    }
+
+    fn project_query_rows(
+        &self,
+        gpu: &Gpu,
+        work: &mut IndexProjectionScratch,
+        norm_query: &CudaSlice<u16>,
+        hidden: &CudaSlice<u16>,
+        verifying: bool,
+    ) -> Result<(CudaSlice<u16>, CudaSlice<f32>)> {
         let rows = norm_query.len() / self.rank;
         ensure!(
             rows <= hidden.len() / self.hidden,
@@ -472,17 +483,36 @@ impl PackedIndexLayer {
         )?;
         let n = rows * self.heads;
         let mut weights: CudaSlice<u16> = unsafe { gpu.overwritten(n)? };
-        gpu.gemm(
+        // cuBLAS rounds the narrow index-head reduction differently for
+        // multiple rows. A single changed weight can reorder the top keys.
+        let lanes = if verifying && rows > 1 {
+            vec![1; rows]
+        } else {
+            Vec::new()
+        };
+        gpu.gemm_bf16_lanes(
             hidden,
             &self.reducer,
             &mut weights,
             (rows, self.hidden, self.heads),
-            false,
-            true,
+            &lanes,
         )?;
         let mut promoted = unsafe { gpu.overwritten(n)? };
         cast(gpu, &weights, &mut promoted, n, Cast::Bf16ToFloat)?;
         Ok((q, promoted))
+    }
+
+    pub(super) fn prepare_verified<'batch>(
+        &self,
+        gpu: &Gpu,
+        work: &mut IndexProjectionScratch,
+        ops: &IndexOps,
+        batch: &'batch IndexBatch,
+        norm_query: &CudaSlice<u16>,
+        hidden: &CudaSlice<u16>,
+    ) -> Result<IndexQueries<'batch>> {
+        let (q, w) = self.project_query_rows(gpu, work, norm_query, hidden, true)?;
+        ops.prepare(gpu, batch, &q, &w, self.heads)
     }
 
     pub fn prepare<'batch>(
