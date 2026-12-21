@@ -89,6 +89,32 @@ compatible MTP block. `--int8-draft-head` and `--int8-draft-experts` are
 options for the Qwen4 draft path; the target still verifies proposals with
 its original weights.
 
+For Qwen4 code editing, use `--prompt-lookup-depth 64 --generated-lookup`
+with MTP enabled. A prompt match can supply up to 64 proposals; repeated
+generated text can supply up to 32. Without a match, `--mtp-depth` sets
+the neural proposal count. `--short-mtp-depth` overrides that count for a
+single decoding request below position 8,192. A lookup length is a maximum,
+not a guarantee that a block will be copied.
+
+For DeepSeek V4.1 Flash 1214, use `--prompt-1214` with the matching
+checkpoint. Point `--engram-dir` at the verified Engram shards on local
+NVMe. The two tables are read ahead using the preceding tokens; they do
+not need to fit in GPU memory. `--transport require-peer` requires every
+planned GPU link to support peer access, including the draft link.
+
+With `--auto-kv-slot-budget 500000`, a `--kv-tokens` floor of 524288
+and `--max-running 1`, the server measures the largest common KV pool
+after loading the model and workspace. The slot count is the budget
+divided by the actual pool, rounded up. `--max-context` still bounds
+each request. `--resident-projections` uses leftover memory on individual
+ranks to retain reconstructed weights after the common pool is sized.
+
+DeepSeek's `--dspark` enables greedy proposals. Sampled proposals require
+the additional `--sampled-dspark` switch. To compare against the ordinary
+target on either model, send `"speculative_decoding": false` with the
+same request, seed and sampler settings. Check emitted sequences and
+cache usage as well as timing.
+
 ### Cyber-Frost measurements
 
 These figures were measured on single NVIDIA CMP 170HX cards using
