@@ -845,6 +845,13 @@ fn checked_reasoning_chat(
     }
     if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages.iter_mut() {
+            if dialect == ToolDialect::Qwen4
+                && message["role"] == "assistant"
+                && message.get("reasoning_content").is_none_or(Value::is_null)
+                && let Some(reasoning) = message.get("reasoning").and_then(Value::as_str)
+            {
+                message["reasoning_content"] = json!(reasoning);
+            }
             let Some(content) = message.get_mut("content") else {
                 continue;
             };
@@ -1554,6 +1561,15 @@ fn qwen_hybrid_preserves_reasoning_history_and_resolves_effort() -> anyhow::Resu
     assert_eq!(qwen4[0].role, "developer");
     assert_eq!(qwen4[1].content.as_deref(), Some("Second."));
     assert_eq!(qwen4[3].reasoning_content.as_deref(), Some("Think."));
+    let mut alias = req.clone();
+    alias["messages"][3]["reasoning"] = json!("Alternative.");
+    alias["messages"][3]["reasoning_content"] = Value::Null;
+    let (history, _) =
+        checked_reasoning_chat(alias, ToolDialect::Qwen4, Default::default(), accepts)?;
+    assert_eq!(
+        history[3].reasoning_content.as_deref(),
+        Some("Alternative.")
+    );
     assert_eq!(opts.qwen_effort.as_deref(), Some("high"));
     let mut off = req.clone();
     off["reasoning_effort"] = json!("off");

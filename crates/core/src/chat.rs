@@ -9,6 +9,7 @@ use tokenizers::Tokenizer;
 
 pub mod deepseek41;
 pub mod hy4;
+mod qwen4;
 mod text_boundaries;
 mod text_decoder;
 pub use text_boundaries::TextBoundaries;
@@ -454,6 +455,7 @@ impl ChatTokenizer {
             )?
             .text);
         }
+        let replay_hint = self.is_qwen4() && qwen4::repeated_operation(messages);
         let mut messages: Vec<_> = messages
             .iter()
             .map(|message| {
@@ -467,6 +469,9 @@ impl ChatTokenizer {
                 wire
             })
             .collect();
+        if replay_hint {
+            messages.push(json!({"role": "system", "content": qwen4::REPLAY_HINT}));
+        }
         if self.is_inkling() {
             return self.render_inkling(&mut messages, tools, &json!("none"));
         }
