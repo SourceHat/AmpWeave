@@ -700,10 +700,12 @@ async fn main() -> Result<()> {
         }
         Command::InspectMistral5 { file } => {
             let archive = ampweave_core::gguf::Archive::open(&file)?;
+            let config = archive.mistral5_config()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "config": archive.mistral5_config()?,
+                    "config": config,
+                    "tensor_inventory": archive.mistral5_tensor_inventory(&config)?,
                     "report": archive.report()?,
                 }))?
             );

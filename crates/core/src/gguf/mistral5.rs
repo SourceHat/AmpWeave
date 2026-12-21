@@ -47,6 +47,14 @@ pub struct MemoryPlan {
 }
 
 #[derive(Debug, Serialize, Clone)]
+pub struct TensorInventory {
+    pub tensor_count: usize,
+    pub required_count: usize,
+    pub mxfp4_count: usize,
+    pub q2k_count: usize,
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct Config {
     pub variant: String,
     pub hybrid_layer_pattern: String,
@@ -165,6 +173,142 @@ impl Archive {
             "invalid Mistral 5 expert geometry"
         );
         Ok(config)
+    }
+
+    /// Verify the named tensor contract used by the Mistral 5 execution graph.
+    pub fn mistral5_tensor_inventory(&self, config: &Config) -> Result<TensorInventory> {
+        let mut required = Vec::new();
+        required.extend([
+            "token_embd.weight",
+            "output_wide_read.weight",
+            "output_norm.weight",
+            "output.weight",
+        ]
+        .into_iter()
+        .map(String::from));
+        let mut block = 0usize;
+        let chars: Vec<char> = config.hybrid_layer_pattern.chars().collect();
+        let mut pos = 0usize;
+        while pos < chars.len() {
+            let mixer = chars[pos];
+            let ffn = if matches!(mixer, 'M' | '*') && chars.get(pos + 1) == Some(&'E') {
+                pos += 1;
+                'E'
+            } else if mixer == '-' {
+                '-'
+            } else {
+                '\0'
+            };
+            match mixer {
+                'M' | '*' => {
+                    required.extend([
+                        format!("blk.{block}.attn_read.weight"),
+                        format!("blk.{block}.attn_write.weight"),
+                        format!("blk.{block}.attn_retain.weight"),
+                        format!("blk.{block}.attn_norm.weight"),
+                    ]);
+                    if mixer == '*' {
+                        required.extend([
+                            format!("blk.{block}.attn_q.weight"),
+                            format!("blk.{block}.attn_k.weight"),
+                            format!("blk.{block}.attn_v.weight"),
+                            format!("blk.{block}.attn_output.weight"),
+                        ]);
+                        if config.dsa_head_count > 0 {
+                            required.extend([
+                                format!("blk.{block}.idx_q_norm.weight"),
+                                format!("blk.{block}.idx_q_norm.bias"),
+                                format!("blk.{block}.idx_wq_b.weight"),
+                                format!("blk.{block}.idx_wk.weight"),
+                                format!("blk.{block}.idx_k_norm.weight"),
+                                format!("blk.{block}.idx_k_norm.bias"),
+                                format!("blk.{block}.idx_weights.weight"),
+                            ]);
+                        }
+                    } else {
+                        required.extend([
+                            format!("blk.{block}.gdp_q.weight"),
+                            format!("blk.{block}.gdp_k.weight"),
+                            format!("blk.{block}.gdp_v.weight"),
+                            format!("blk.{block}.gdp_decay.weight"),
+                            format!("blk.{block}.gdp_beta.weight"),
+                            format!("blk.{block}.gdp_gate.weight"),
+                            format!("blk.{block}.gdp_out.weight"),
+                            format!("blk.{block}.gdp_q_conv.weight"),
+                            format!("blk.{block}.gdp_k_conv.weight"),
+                            format!("blk.{block}.gdp_v_conv.weight"),
+                            format!("blk.{block}.gdp_a_log.weight"),
+                            format!("blk.{block}.gdp_dt_bias.weight"),
+                            format!("blk.{block}.gdp_o_norm.weight"),
+                        ]);
+                    }
+                }
+                '-' => {
+                    required.extend([
+                        format!("blk.{block}.ffn_read.weight"),
+                        format!("blk.{block}.ffn_write.weight"),
+                        format!("blk.{block}.ffn_retain.weight"),
+                        format!("blk.{block}.ffn_norm.weight"),
+                        format!("blk.{block}.ffn_up.weight"),
+                        format!("blk.{block}.ffn_down.weight"),
+                    ]);
+                }
+                _ => anyhow::bail!("invalid Mistral 5 hybrid layer pattern at character {pos}"),
+            }
+            if ffn == 'E' {
+                required.extend([
+                    format!("blk.{block}.ffn_read.weight"),
+                    format!("blk.{block}.ffn_write.weight"),
+                    format!("blk.{block}.ffn_retain.weight"),
+                    format!("blk.{block}.ffn_norm.weight"),
+                    format!("blk.{block}.moe_sc_read.weight"),
+                    format!("blk.{block}.moe_sc_norm.weight"),
+                    format!("blk.{block}.ffn_gate_inp.weight"),
+                    format!("blk.{block}.ffn_exp_probs_b"),
+                    format!("blk.{block}.moe_down_proj.weight"),
+                    format!("blk.{block}.moe_up_norm.weight"),
+                    format!("blk.{block}.moe_up_proj.weight"),
+                    format!("blk.{block}.ffn_up_exps.weight"),
+                    format!("blk.{block}.ffn_down_exps.weight"),
+                    format!("blk.{block}.ffn_up_shexp.weight"),
+                    format!("blk.{block}.ffn_down_shexp.weight"),
+                ]);
+            }
+            block += 1;
+            pos += 1;
+        }
+        ensure!(block == config.block_count, "hybrid pattern block count mismatch");
+        if config.nextn_predict_layers > 0 {
+            required.extend([
+                "mtp.enorm.weight".into(),
+                "mtp.hnorm.weight".into(),
+                "mtp.eh_proj.weight".into(),
+                "mtp.ffn_norm.weight".into(),
+                "mtp.shared_head_norm.weight".into(),
+            ]);
+        }
+        let missing = required
+            .iter()
+            .filter(|name| !self.tensors().contains_key(name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        ensure!(missing.is_empty(), "missing Mistral 5 tensors: {missing:?}");
+        let mxfp4_count = self
+            .tensors()
+            .values()
+            .filter(|tensor| tensor.ty.name() == "MXFP4")
+            .count();
+        let q2k_count = self
+            .tensors()
+            .values()
+            .filter(|tensor| tensor.ty.name() == "Q2_K")
+            .count();
+        Ok(TensorInventory {
+            tensor_count: self.tensors().len(),
+            required_count: required.len(),
+            mxfp4_count,
+            q2k_count,
+        })
     }
 }
 
