@@ -56,6 +56,7 @@ impl WeightType {
             Self::Q4K => 12,
             Self::Q5K => 13,
             Self::Q6K => 14,
+            Self::MxFp4 => 39,
             _ => return None,
         })
     }
@@ -553,7 +554,7 @@ mod tests {
         assert_eq!(WeightType::from_id(39)?, WeightType::MxFp4);
         assert_eq!(WeightType::MxFp4.name(), "MXFP4");
         assert_eq!(WeightType::MxFp4.block(), (32, 17));
-        assert!(WeightType::MxFp4.projection_type().is_none());
+        assert_eq!(WeightType::MxFp4.projection_type(), Some(39));
         Ok(())
     }
 

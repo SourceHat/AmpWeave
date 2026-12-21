@@ -460,8 +460,8 @@ mod tests {
     }
 
     #[test]
-    fn module_is_explicitly_metadata_only() {
-        // The execution backend must opt into this geometry separately.
+    fn module_keeps_mistral_geometry_explicit() {
+        // Execution still has to opt into this geometry separately.
         assert_eq!(super::ARCH, "mistral5");
     }
 

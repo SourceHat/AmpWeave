@@ -13,9 +13,23 @@ template<> struct Layout<11> { static constexpr int values = 256, bytes = 110; }
 template<> struct Layout<12> { static constexpr int values = 256, bytes = 144; }; // Q4_K
 template<> struct Layout<13> { static constexpr int values = 256, bytes = 176; }; // Q5_K
 template<> struct Layout<14> { static constexpr int values = 256, bytes = 210; }; // Q6_K
+template<> struct Layout<39> { static constexpr int values = 32, bytes = 17; }; // MXFP4
 
 __device__ float half_at(const uint8_t* block, int offset) {
     return __half2float(*reinterpret_cast<const half*>(block + offset));
+}
+
+__device__ float e8m0_at(uint8_t exponent) {
+    const uint32_t bits = exponent == 0 ? 0x00400000u : uint32_t(exponent) << 23;
+    return __int_as_float(bits);
+}
+
+__device__ float mxfp4_value(int code) {
+    constexpr float values[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    return values[code & 0x0f];
 }
 
 __global__ void emulate_q8_1(const half* in, half* out, size_t count) {
@@ -36,6 +50,11 @@ __device__ half value_at(const uint8_t* packed, size_t i) {
     float value;
     if constexpr (Type == 8) {
         value = half_at(b, 0) * int8_t(b[2 + j]);
+    } else if constexpr (Type == 39) {
+        const uint8_t packed = b[1 + (j < 16 ? j : j - 16)];
+        const int code = j < 16 ? packed & 0x0f : packed >> 4;
+        // GGUF stores the low and high nibbles as the first and second halves.
+        value = e8m0_at(b[0]) * mxfp4_value(code);
     } else if constexpr (Type == 6 || Type == 7) {
         constexpr int header = Type == 6 ? 2 : 4;
         const int high = (b[header + j / 8] >> (j % 8)) & 1;
@@ -117,11 +136,19 @@ int dot(cudaStream_t stream, const uint8_t* packed, const uint16_t* input, float
     case 6: return op<6>(__VA_ARGS__); case 7: return op<7>(__VA_ARGS__); \
     case 8: return op<8>(__VA_ARGS__); case 11: return op<11>(__VA_ARGS__); \
     case 12: return op<12>(__VA_ARGS__); case 13: return op<13>(__VA_ARGS__); \
-    case 14: return op<14>(__VA_ARGS__); default: return cudaErrorNotSupported
+    case 14: return op<14>(__VA_ARGS__); \
+    default: return cudaErrorNotSupported
+
+#define GGUF_PROJECTION_TYPES(op, ...) \
+    case 6: return op<6>(__VA_ARGS__); case 7: return op<7>(__VA_ARGS__); \
+    case 8: return op<8>(__VA_ARGS__); case 11: return op<11>(__VA_ARGS__); \
+    case 12: return op<12>(__VA_ARGS__); case 13: return op<13>(__VA_ARGS__); \
+    case 14: return op<14>(__VA_ARGS__); case 39: return op<39>(__VA_ARGS__); \
+    default: return cudaErrorNotSupported
 
 extern "C" int ampweave_gguf_dequant(cudaStream_t stream, const uint8_t* packed,
     uint16_t* dense, size_t values, int type) {
-    switch (type) { GGUF_TYPES(dequant, stream, packed, dense, values); }
+    switch (type) { GGUF_PROJECTION_TYPES(dequant, stream, packed, dense, values); }
 }
 
 extern "C" int ampweave_gguf_emulate_q8_1(cudaStream_t stream, const half* in, half* out,
@@ -133,7 +160,7 @@ extern "C" int ampweave_gguf_emulate_q8_1(cudaStream_t stream, const half* in, h
 
 extern "C" int ampweave_gguf_dot(cudaStream_t stream, const uint8_t* packed,
     const uint16_t* input, float* output, int k, int n, int type) {
-    switch (type) { GGUF_TYPES(dot, stream, packed, input, output, k, n); }
+    switch (type) { GGUF_PROJECTION_TYPES(dot, stream, packed, input, output, k, n); }
 }
 
 namespace {
@@ -803,7 +830,7 @@ extern "C" int ampweave_gguf_gather(cudaStream_t stream, const uint8_t* w, const
         void* out, int rows, int k, int n, int type) {
     if (!stream || !w || !ids || !out || rows < 1 || rows > 4096 || k < 1 || n < 1)
         return cudaErrorInvalidValue;
-    switch (type) { GGUF_TYPES(gather_packed, stream, w, ids, out, rows, k, n); }
+    switch (type) { GGUF_PROJECTION_TYPES(gather_packed, stream, w, ids, out, rows, k, n); }
 }
 
 extern "C" int ampweave_gguf_q8_gather_exact(cudaStream_t stream, const uint8_t* w, const int* ids,
@@ -820,7 +847,7 @@ extern "C" int ampweave_gguf_score(cudaStream_t stream, const uint8_t* w, const 
         float* y, int rows, int k, int n, int type) {
     if (!stream || !w || !x || !y || rows < 1 || rows > 4 || k < 1 || n < 1)
         return cudaErrorInvalidValue;
-    switch (type) { GGUF_TYPES(score_packed, stream, w, x, y, rows, k, n); }
+    switch (type) { GGUF_PROJECTION_TYPES(score_packed, stream, w, x, y, rows, k, n); }
 }
 
 extern "C" size_t ampweave_gguf_score_workspace(int rows, int k) {
