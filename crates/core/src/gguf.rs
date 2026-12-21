@@ -124,6 +124,37 @@ impl WeightType {
     }
 }
 
+/// Decode GGUF MXFP4 blocks to FP32 for reference checks and CPU fixtures.
+/// Production projection kernels can consume the packed 17-byte blocks
+/// directly; this helper intentionally serves as a correctness oracle.
+pub fn decode_mxfp4(bytes: &[u8]) -> Result<Vec<f32>> {
+    const VALUES: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    ensure!(bytes.len().is_multiple_of(17), "MXFP4 payload is not block aligned");
+    let mut out = Vec::with_capacity(bytes.len() / 17 * 32);
+    for block in bytes.chunks_exact(17) {
+        let scale = if block[0] == 0 {
+            f32::from_bits(0x0040_0000)
+        } else {
+            f32::from_bits(u32::from(block[0]) << 23)
+        };
+        for &packed in &block[1..] {
+            out.push(scale * VALUES[(packed & 0x0f) as usize]);
+            out.push(scale * VALUES[(packed >> 4) as usize]);
+        }
+        // The packed halves are laid out as the first 16 values and then the
+        // second 16 values; repair the interleaved temporary order in place.
+        let start = out.len() - 32;
+        let half = out[start..].to_vec();
+        for (i, &value) in half.iter().enumerate() {
+            out[start + (i % 2) * 16 + i / 2] = value;
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug)]
 pub struct Tensor {
     pub ty: WeightType,
@@ -523,6 +554,19 @@ mod tests {
         assert_eq!(WeightType::MxFp4.name(), "MXFP4");
         assert_eq!(WeightType::MxFp4.block(), (32, 17));
         assert!(WeightType::MxFp4.projection_type().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mxfp4_reference_decode_matches_packed_halves_and_e8m0_scale() -> Result<()> {
+        let mut block = vec![127u8]; // E8M0 1.0
+        block.extend(std::iter::repeat_n(0x10, 16));
+        let values = decode_mxfp4(&block)?;
+        assert_eq!(values.len(), 32);
+        assert_eq!(values[0], 0.0);
+        assert_eq!(values[1], 0.0);
+        assert_eq!(values[16], 0.5);
+        assert_eq!(values[17], 0.5);
         Ok(())
     }
 }
