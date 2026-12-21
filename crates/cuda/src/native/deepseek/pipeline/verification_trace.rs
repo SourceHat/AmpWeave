@@ -153,16 +153,18 @@ fn check_parallel_verification() -> Result<()> {
         },
     )?;
     let lookback = p.lookback();
-    let ids = (0..1024)
+    let ids = (0..4608)
         .map(|i| ((i * 2351 + 739) % 94000 + 500) as u32)
         .collect::<Vec<_>>();
     let h = p.residual.hidden();
     let nl = p.residual.layers();
     let sizes = [h, 1280, 512, 32768, 32768, 8192, h, h, h, h];
     let stride = sizes.iter().sum::<usize>();
-    let pages = [[0, 1, 2, 3], [4, 5, 6, 7]];
+    let pages = [(0..18).collect::<Vec<_>>(), (18..36).collect::<Vec<_>>()];
     let mut data = Vec::new();
-    for pos in [65, 126, 199, 251, 286, 511] {
+    for pos in [
+        65, 126, 199, 251, 286, 511, 1023, 2047, 2050, 2561, 2813, 3073, 4093,
+    ] {
         for slot in 0..2 {
             p.reset(slot)?;
             let mut at = 0;
