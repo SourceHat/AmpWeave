@@ -1118,6 +1118,30 @@ impl Runner {
         )
     }
 
+    fn device_read(&self, device: &mut RequestState, b: &BlockWeights) -> Result<()> {
+        let hidden = self.weights.config.hidden_size;
+        let streams = self.weights.config.wide_residual_count;
+        let read = self.device_vector(b, if b.mixer == '*' || b.mixer == 'M' {
+            "attn_read.weight"
+        } else {
+            "ffn_read.weight"
+        })?;
+        let norm = b.device_vectors.get(if b.mixer == '*' || b.mixer == 'M' {
+            "attn_norm.weight"
+        } else {
+            "ffn_norm.weight"
+        }).context("missing Mistral norm vector")?;
+        self.gpu.mistral5_wide_read_rms(
+            &mut device.normalized,
+            &device.residual,
+            read,
+            norm,
+            hidden,
+            streams,
+            self.weights.config.rms_norm_eps,
+        )
+    }
+
     fn device_gdp(
         &self,
         device: &mut RequestState,
@@ -1342,30 +1366,15 @@ impl Runner {
         }
         for index in 0..self.weights.blocks.len() {
             let b = &self.weights.blocks[index];
-            let read = self.device_vector(b, if b.mixer == '*' || b.mixer == 'M' {
-                "attn_read.weight"
-            } else {
-                "ffn_read.weight"
-            })?;
-            let norm = b.device_vectors.get(if b.mixer == '*' || b.mixer == 'M' {
-                "attn_norm.weight"
-            } else {
-                "ffn_norm.weight"
-            }).context("missing Mistral norm vector")?;
-            self.gpu.mistral5_wide_read_rms(
-                &mut device.normalized,
-                &device.residual,
-                read,
-                norm,
-                hidden,
-                streams,
-                self.weights.config.rms_norm_eps,
-            )?;
             if b.mixer == 'M' {
                 if device.graphs[index].is_none() {
-                    if let Some(graph) = self.gpu.capture(|| self.device_gdp(device, b))? {
+                    if let Some(graph) = self.gpu.capture(|| {
+                        self.device_read(device, b)?;
+                        self.device_gdp(device, b)
+                    })? {
                         device.graphs[index] = Some(graph);
                     } else {
+                        self.device_read(device, b)?;
                         self.device_gdp(device, b)?;
                     }
                 }
@@ -1376,9 +1385,13 @@ impl Runner {
             }
             if b.mixer == '-' && !b.routed_ffn {
                 if device.graphs[index].is_none() {
-                    if let Some(graph) = self.gpu.capture(|| self.device_dense(device, b, hidden))? {
+                    if let Some(graph) = self.gpu.capture(|| {
+                        self.device_read(device, b)?;
+                        self.device_dense(device, b, hidden)
+                    })? {
                         device.graphs[index] = Some(graph);
                     } else {
+                        self.device_read(device, b)?;
                         self.device_dense(device, b, hidden)?;
                     }
                 }
@@ -1387,6 +1400,7 @@ impl Runner {
                 }
                 continue;
             }
+            self.device_read(device, b)?;
             // DSA and routed MoE are still executed by the tested reference
             // helpers, but only their narrow boundary crosses PCIe. This keeps
             // the recurrent/dense majority on the native graph while their
