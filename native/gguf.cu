@@ -165,6 +165,35 @@ __global__ void project_q2k_warp_blocks(const uint8_t* packed, const half* input
     }
 }
 
+// MXFP4 is the dominant routed-expert weight. Decode one 32-value block per
+// lane and share the E8M0 scale across the warp instead of calling value_at for
+// every scalar thread in the generic GEMV.
+__global__ void project_mxfp4_warp_blocks(const uint8_t* packed, const half* input,
+                                          float* output, int k) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int blocks = k / 32;
+    const size_t row_bytes = size_t(blocks) * 17;
+    float subtotal = 0.0f;
+    for (int block = warp; block < blocks; block += warps) {
+        const uint8_t* b = packed + size_t(blockIdx.x) * row_bytes + size_t(block) * 17;
+        const float scale = e8m0_at(b[0]);
+        const int code = b[1 + (lane < 16 ? lane : lane - 16)] >> (lane < 16 ? 0 : 4);
+        subtotal = fmaf(scale * mxfp4_value(code), __half2float(input[block * 32 + lane]), subtotal);
+    }
+    for (int delta = 16; delta; delta >>= 1)
+        subtotal += __shfl_down_sync(0xffffffffu, subtotal, delta);
+    __shared__ float warp_sums[4];
+    if (lane == 0) warp_sums[warp] = subtotal;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < warps; ++i) total += warp_sums[i];
+        output[blockIdx.x] = total;
+    }
+}
+
 template<int Type>
 int dequant(cudaStream_t stream, const uint8_t* packed, uint16_t* dense, size_t values) {
     if (!stream || !packed || !dense || values == 0 || values % Layout<Type>::values ||
@@ -217,6 +246,13 @@ extern "C" int ampweave_gguf_dot(cudaStream_t stream, const uint8_t* packed,
         if (!stream || !packed || !input || !output || k < 256 || k % 256 || n < 1)
             return cudaErrorInvalidValue;
         project_q2k_warp_blocks<<<n, 256, 0, stream>>>(
+            packed, reinterpret_cast<const half*>(input), output, k);
+        return cudaPeekAtLastError();
+    }
+    if (type == 39) {
+        if (!stream || !packed || !input || !output || k < 32 || k % 32 || n < 1)
+            return cudaErrorInvalidValue;
+        project_mxfp4_warp_blocks<<<n, 128, 0, stream>>>(
             packed, reinterpret_cast<const half*>(input), output, k);
         return cudaPeekAtLastError();
     }
