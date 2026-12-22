@@ -92,4 +92,14 @@ int ampweave_append(cudaStream_t, const uint16_t* x, uint16_t* pages,
 int ampweave_elementwise(cudaStream_t, uint16_t* a, const uint16_t* b, size_t n, int silu, int fp16);
 int ampweave_greedy(cudaStream_t, const float* logits, float* scores, int32_t* indices,
                   int32_t* winners, int rows, int vocab);
+int ampweave_mistral5_wide_read_rms(cudaStream_t, float* out, const float* residual,
+                  const float* read, const float* norm, int hidden, int streams, float eps);
+int ampweave_mistral5_wide_write(cudaStream_t, float* residual, const float* value,
+                  const float* extra, const float* write, const float* retain,
+                  int hidden, int streams, float max_forget);
+int ampweave_mistral5_rms_f32(cudaStream_t, float* out, const float* x,
+                  const float* weight, int width, float eps);
+int ampweave_mistral5_sqrelu(cudaStream_t, float* values, int count, float clamp);
+int ampweave_mistral5_conv1d_silu(cudaStream_t, float* out, float* history,
+                  const float* input, const float* weights, int channels, int taps);
 }

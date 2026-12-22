@@ -17,7 +17,7 @@ add_library(ampweave_native STATIC awq.cu attention.cu exl3.cu exl3_resident.cu 
     exl3_moe.cu exl3_router.cu exl3_fixed.cu)
 add_library(ampweave_inkling OBJECT ampweave.cu inkling_attention.cu inkling_ops.cu inkling_vision.cu stock_inkling.cu)
 add_library(ampweave_eager OBJECT eager.cu gguf.cu stable_gemm.cu prefetch_gemm.cu thin_gemm.cu convrot.cu
-    ltx.cu ltx_gemma4.cu ltx_modulation.cu ltx_sampling.cu ltx_text.cu ltx_video_vae.cu ltx_audio_vae.cu
+    mistral5_gpu.cu ltx.cu ltx_gemma4.cu ltx_modulation.cu ltx_sampling.cu ltx_text.cu ltx_video_vae.cu ltx_audio_vae.cu
     ltx_video_playback.cu ltx_upscale.cu
     wan.cu wan_sampling.cu wan_text.cu wan_vae.cu)
 add_library(ampweave_qwen_hybrid OBJECT qwen_gdn.cu qwen_attention.cu flash_next.cu draft_head.cu qsa.cu sensenova.cu sensenova_vision.cu clef.cu glm5_sparse.cu glm5_residual.cu glm5_vision.cu hy4.cu deepseek_engram.cu)

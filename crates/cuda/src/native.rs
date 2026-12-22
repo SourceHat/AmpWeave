@@ -80,6 +80,45 @@ struct Paged {
 #[link(name = "ampweave_native", kind = "static")]
 unsafe extern "C" {
     fn ampweave_add_f32(stream: Ptr, x: Ptr, delta: Const, len: i32) -> i32;
+    fn ampweave_mistral5_wide_read_rms(
+        stream: Ptr,
+        out: Ptr,
+        residual: Const,
+        read: Const,
+        norm: Const,
+        hidden: i32,
+        streams: i32,
+        eps: f32,
+    ) -> i32;
+    fn ampweave_mistral5_wide_write(
+        stream: Ptr,
+        residual: Ptr,
+        value: Const,
+        extra: Const,
+        write: Const,
+        retain: Const,
+        hidden: i32,
+        streams: i32,
+        max_forget: f32,
+    ) -> i32;
+    fn ampweave_mistral5_rms_f32(
+        stream: Ptr,
+        out: Ptr,
+        x: Const,
+        weight: Const,
+        width: i32,
+        eps: f32,
+    ) -> i32;
+    fn ampweave_mistral5_sqrelu(stream: Ptr, values: Ptr, count: i32, clamp: f32) -> i32;
+    fn ampweave_mistral5_conv1d_silu(
+        stream: Ptr,
+        out: Ptr,
+        history: Ptr,
+        input: Const,
+        weights: Const,
+        channels: i32,
+        taps: i32,
+    ) -> i32;
     fn ampweave_glm5_draft_join(
         stream: Ptr,
         first: Const,
@@ -573,6 +612,100 @@ impl Gpu {
                 ampweave_add_f32(self.raw(), self.write(x), self.read(delta), len.try_into()?)
             },
             "FP32 residual addition",
+        )
+    }
+
+    pub(crate) fn mistral5_wide_read_rms(
+        &self,
+        out: &mut CudaSlice<f32>,
+        residual: &CudaSlice<f32>,
+        read: &CudaSlice<f32>,
+        norm: &CudaSlice<f32>,
+        hidden: usize,
+        streams: usize,
+        eps: f32,
+    ) -> Result<()> {
+        ensure!(out.len() >= hidden && residual.len() >= hidden * streams);
+        status(
+            unsafe {
+                ampweave_mistral5_wide_read_rms(
+                    self.raw(), self.write(out), self.read(residual), self.read(read),
+                    self.read(norm), hidden.try_into()?, streams.try_into()?, eps,
+                )
+            },
+            "Mistral wide residual read/RMS",
+        )
+    }
+
+    pub(crate) fn mistral5_wide_write(
+        &self,
+        residual: &mut CudaSlice<f32>,
+        value: &CudaSlice<f32>,
+        extra: Option<&CudaSlice<f32>>,
+        write: &CudaSlice<f32>,
+        retain: &CudaSlice<f32>,
+        hidden: usize,
+        streams: usize,
+        max_forget: f32,
+    ) -> Result<()> {
+        ensure!(residual.len() >= hidden * streams && value.len() >= hidden);
+        status(
+            unsafe {
+                ampweave_mistral5_wide_write(
+                    self.raw(), self.write(residual), self.read(value),
+                    extra.map_or(std::ptr::null(), |x| self.read(x)), self.read(write), self.read(retain),
+                    hidden.try_into()?, streams.try_into()?, max_forget,
+                )
+            },
+            "Mistral wide residual write",
+        )
+    }
+
+    pub(crate) fn mistral5_rms_f32(
+        &self,
+        out: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        width: usize,
+        eps: f32,
+    ) -> Result<()> {
+        ensure!(out.len() >= width && x.len() >= width && weight.len() >= width);
+        status(
+            unsafe {
+                ampweave_mistral5_rms_f32(
+                    self.raw(), self.write(out), self.read(x), self.read(weight), width.try_into()?, eps,
+                )
+            },
+            "Mistral FP32 RMSNorm",
+        )
+    }
+
+    pub(crate) fn mistral5_sqrelu(&self, values: &mut CudaSlice<f32>, count: usize, clamp: f32) -> Result<()> {
+        ensure!(count > 0 && values.len() >= count);
+        status(
+            unsafe { ampweave_mistral5_sqrelu(self.raw(), self.write(values), count.try_into()?, clamp) },
+            "Mistral squared ReLU",
+        )
+    }
+
+    pub(crate) fn mistral5_conv1d_silu(
+        &self,
+        out: &mut CudaSlice<f32>,
+        history: &mut CudaSlice<f32>,
+        input: &CudaSlice<f32>,
+        weights: &CudaSlice<f32>,
+        channels: usize,
+        taps: usize,
+    ) -> Result<()> {
+        ensure!(out.len() >= channels && input.len() >= channels && history.len() >= channels * taps.saturating_sub(1));
+        status(
+            unsafe {
+                ampweave_mistral5_conv1d_silu(
+                    self.raw(), self.write(out), self.write(history), self.read(input), self.read(weights),
+                    channels.try_into()?, taps.try_into()?,
+                )
+            },
+            "Mistral GDP convolution",
         )
     }
 
