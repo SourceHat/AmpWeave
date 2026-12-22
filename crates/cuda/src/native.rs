@@ -115,6 +115,14 @@ unsafe extern "C" {
     fn ampweave_mistral5_f16_to_f32(stream: Ptr, input: Const, output: Ptr, count: i32) -> i32;
     fn ampweave_mistral5_silu_mul(stream: Ptr, values: Ptr, gate: Const, count: i32) -> i32;
     fn ampweave_mistral5_axpy(stream: Ptr, output: Ptr, input: Const, scale: f32, count: i32) -> i32;
+    fn ampweave_mistral5_mxfp4_expert_up(
+        stream: Ptr, out: Ptr, latent: Const, ids: Const, experts: Const,
+        top: i32, latent_dim: i32, intermediate: i32, clamp: f32,
+    ) -> i32;
+    fn ampweave_mistral5_q2k_expert_down(
+        stream: Ptr, out: Ptr, hidden: Const, ids: Const, experts: Const,
+        weights: Const, top: i32, intermediate: i32, latent_dim: i32,
+    ) -> i32;
     fn ampweave_mistral5_grouped_rms(
         stream: Ptr,
         values: Ptr,
@@ -786,6 +794,46 @@ impl Gpu {
             },
             "Mistral scaled residual accumulation",
         )
+    }
+
+    pub(crate) fn mistral5_mxfp4_expert_up(
+        &self,
+        out: &mut CudaSlice<f32>,
+        latent: &CudaSlice<f32>,
+        ids: &CudaSlice<u64>,
+        experts: &CudaSlice<i32>,
+        top: usize,
+        latent_dim: usize,
+        intermediate: usize,
+        clamp: f32,
+    ) -> Result<()> {
+        ensure!(out.len() >= top * intermediate && latent.len() >= latent_dim && ids.len() >= 1 && experts.len() >= top);
+        status(unsafe {
+            ampweave_mistral5_mxfp4_expert_up(
+                self.raw(), self.write(out), self.read(latent), self.read(ids), self.read(experts),
+                top.try_into()?, latent_dim.try_into()?, intermediate.try_into()?, clamp,
+            )
+        }, "Mistral fused MXFP4 expert up")
+    }
+
+    pub(crate) fn mistral5_q2k_expert_down(
+        &self,
+        out: &mut CudaSlice<f32>,
+        hidden: &CudaSlice<f32>,
+        ids: &CudaSlice<u64>,
+        experts: &CudaSlice<i32>,
+        weights: &CudaSlice<f32>,
+        top: usize,
+        intermediate: usize,
+        latent_dim: usize,
+    ) -> Result<()> {
+        ensure!(out.len() >= latent_dim && hidden.len() >= top * intermediate && ids.len() >= 1 && experts.len() >= top && weights.len() >= top);
+        status(unsafe {
+            ampweave_mistral5_q2k_expert_down(
+                self.raw(), self.write(out), self.read(hidden), self.read(ids), self.read(experts),
+                self.read(weights), top.try_into()?, intermediate.try_into()?, latent_dim.try_into()?,
+            )
+        }, "Mistral fused Q2_K expert down")
     }
 
     pub(crate) fn mistral5_grouped_rms(

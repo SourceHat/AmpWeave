@@ -86,6 +86,8 @@ pub struct BlockWeights {
     pub device_vectors: BTreeMap<String, CudaSlice<f32>>,
     pub expert_up: Option<Vec<Matrix>>,
     pub expert_down: Option<Vec<Matrix>>,
+    pub expert_up_ptrs: Option<CudaSlice<u64>>,
+    pub expert_down_ptrs: Option<CudaSlice<u64>>,
 }
 
 impl BlockWeights {
@@ -272,6 +274,20 @@ impl Weights {
                 .iter()
                 .map(|(name, values)| Ok((name.clone(), gpu.upload(values)?)))
                 .collect::<Result<_>>()?;
+            let expert_up_ptrs = expert_up.as_ref().map(|bank| {
+                let pointers = bank.iter().map(|m| match m {
+                    Matrix::Packed(weight) => weight.device_address(gpu),
+                    Matrix::Dense(..) => 0,
+                }).collect::<Vec<_>>();
+                gpu.upload(&pointers)
+            }).transpose()?;
+            let expert_down_ptrs = expert_down.as_ref().map(|bank| {
+                let pointers = bank.iter().map(|m| match m {
+                    Matrix::Packed(weight) => weight.device_address(gpu),
+                    Matrix::Dense(..) => 0,
+                }).collect::<Vec<_>>();
+                gpu.upload(&pointers)
+            }).transpose()?;
             blocks.push(BlockWeights {
                 index,
                 mixer,
@@ -281,6 +297,8 @@ impl Weights {
                 device_vectors,
                 expert_up,
                 expert_down,
+                expert_up_ptrs,
+                expert_down_ptrs,
             });
         }
         let mut mtp = BTreeMap::new();
@@ -1227,11 +1245,40 @@ impl Runner {
         ids.truncate(config.expert_used_count);
         let weights = ids.iter().map(|&i| sigmoid(logits[i])).collect::<Vec<_>>();
         let total = weights.iter().sum::<f32>().max(1e-8);
+        let ids_i32 = ids.iter().map(|&i| i as i32).collect::<Vec<_>>();
+        let scaled_weights = weights
+            .iter()
+            .map(|w| config.expert_weight_scale * *w / total)
+            .collect::<Vec<_>>();
+        self.gpu.upload_view(&ids_i32, &mut device.expert_ids.slice_mut(..ids_i32.len()))?;
+        self.gpu.upload_view(&scaled_weights, &mut device.expert_weights.slice_mut(..scaled_weights.len()))?;
 
         self.device_project(device, b.matrix("moe_down_proj.weight")?, DeviceInput::Normalized, config.hidden_size)?;
         self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_latent)?;
-        self.gpu.clear(&mut device.moe_acc)?;
-        for (slot, &expert) in ids.iter().enumerate() {
+        if let (Some(up_ptrs), Some(down_ptrs)) = (&b.expert_up_ptrs, &b.expert_down_ptrs) {
+            self.gpu.mistral5_mxfp4_expert_up(
+                &mut device.moe_hidden,
+                &device.moe_latent,
+                up_ptrs,
+                &device.expert_ids,
+                config.expert_used_count,
+                config.expert_latent_dim,
+                expert_hidden,
+                config.squared_relu_tanh_clamp_scale,
+            )?;
+            self.gpu.mistral5_q2k_expert_down(
+                &mut device.moe_acc,
+                &device.moe_hidden,
+                down_ptrs,
+                &device.expert_ids,
+                &device.expert_weights,
+                config.expert_used_count,
+                expert_hidden,
+                config.expert_latent_dim,
+            )?;
+        } else {
+            self.gpu.clear(&mut device.moe_acc)?;
+            for (slot, &expert) in ids.iter().enumerate() {
             if device.expert_graphs[b.index][expert].is_none() {
                 if let Some(graph) = self.gpu.capture(|| {
                     self.device_expert(device, &up_bank[expert], &down_bank[expert], expert_hidden)
@@ -1244,7 +1291,8 @@ impl Runner {
             if let Some(graph) = &device.expert_graphs[b.index][expert] {
                 graph.launch()?;
             }
-            self.gpu.mistral5_axpy(&mut device.moe_acc, &device.moe_y, config.expert_weight_scale * weights[slot] / total, config.expert_latent_dim)?;
+                self.gpu.mistral5_axpy(&mut device.moe_acc, &device.moe_y, scaled_weights[slot], config.expert_latent_dim)?;
+            }
         }
         let up_norm = self.device_vector(b, "moe_up_norm.weight")?;
         self.gpu.mistral5_rms_f32(&mut device.normalized, &device.moe_acc, up_norm, config.expert_latent_dim, config.rms_norm_eps)?;

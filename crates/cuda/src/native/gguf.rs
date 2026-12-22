@@ -3,7 +3,7 @@
 use super::{Const, Gpu, Ptr, status};
 use ampweave_core::gguf::{Archive, WeightType};
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{CudaSlice, DeviceRepr};
+use cudarc::driver::{CudaSlice, DevicePtr, DeviceRepr};
 
 unsafe extern "C" {
     fn ampweave_gguf_emulate_q8_1(stream: Ptr, input: Const, out: Ptr, count: usize) -> i32;
@@ -152,6 +152,10 @@ impl Q8TensorLinear {
 }
 
 impl PackedLinear {
+    pub(crate) fn device_address(&self, gpu: &Gpu) -> u64 {
+        self.blocks.device_ptr(&gpu.stream).0 as u64
+    }
+
     pub fn input_size(&self) -> usize {
         self.k
     }

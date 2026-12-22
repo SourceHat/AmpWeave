@@ -104,6 +104,11 @@ int ampweave_mistral5_f32_to_f16(cudaStream_t, const float* input, unsigned shor
 int ampweave_mistral5_f16_to_f32(cudaStream_t, const unsigned short* input, float* output, int count);
 int ampweave_mistral5_silu_mul(cudaStream_t, float* values, const float* gate, int count);
 int ampweave_mistral5_axpy(cudaStream_t, float* output, const float* input, float scale, int count);
+int ampweave_mistral5_mxfp4_expert_up(cudaStream_t, float* out, const float* latent,
+    const uint64_t* ids, const int32_t* experts, int top, int latent_dim, int intermediate, float clamp);
+int ampweave_mistral5_q2k_expert_down(cudaStream_t, float* out, const float* hidden,
+    const uint64_t* ids, const int32_t* experts, const float* weights,
+    int top, int intermediate, int latent_dim);
 int ampweave_mistral5_grouped_rms(cudaStream_t, float* values, const float* weight,
     int groups, int width, float eps);
 int ampweave_mistral5_conv1d_silu(cudaStream_t, float* out, float* history,

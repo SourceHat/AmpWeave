@@ -38,6 +38,8 @@ pub struct RequestState {
     pub f16_input: CudaSlice<u16>,
     pub projection: CudaSlice<f32>,
     pub moe_router: CudaSlice<f32>,
+    pub expert_ids: CudaSlice<i32>,
+    pub expert_weights: CudaSlice<f32>,
     pub moe_latent: CudaSlice<f32>,
     pub moe_hidden: CudaSlice<f32>,
     pub moe_y: CudaSlice<f32>,
@@ -89,6 +91,8 @@ impl RequestState {
                 .unwrap_or(hidden),
         )?;
         let moe_router = gpu.zeros(config.expert_count)?;
+        let expert_ids = gpu.zeros(config.expert_used_count)?;
+        let expert_weights = gpu.zeros(config.expert_used_count)?;
         let moe_latent = gpu.zeros(config.expert_latent_dim)?;
         let moe_hidden = gpu.zeros(
             weights
@@ -96,7 +100,7 @@ impl RequestState {
                 .iter()
                 .filter_map(|b| b.expert_up.as_ref())
                 .flat_map(|bank| bank.iter())
-                .map(|m| m.output())
+                .map(|m| m.output() * config.expert_used_count)
                 .max()
                 .unwrap_or(config.expert_intermediate_size),
         )?;
@@ -162,6 +166,8 @@ impl RequestState {
             f16_input,
             projection,
             moe_router,
+            expert_ids,
+            expert_weights,
             moe_latent,
             moe_hidden,
             moe_y,
@@ -189,6 +195,8 @@ impl RequestState {
         copy!(f16_input);
         copy!(projection);
         copy!(moe_router);
+        copy!(expert_ids);
+        copy!(expert_weights);
         copy!(moe_latent);
         copy!(moe_hidden);
         copy!(moe_y);

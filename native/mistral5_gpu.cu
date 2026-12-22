@@ -122,6 +122,73 @@ __global__ void grouped_rms(float* values, const float* weight, int groups,
         values[base + i] *= inverse * weight[base + i];
 }
 
+__device__ float mxfp4_code(int code) {
+    constexpr float values[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+        -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+    return values[code & 15];
+}
+
+__device__ float q2k_value(const uint8_t* b, int j) {
+    const int n = j / 128;
+    const int l = j % 128;
+    const int lane = l % 32;
+    const int section = l / 32;
+    const int scale = 8 * n + lane / 16 + 2 * section;
+    const int q = (b[16 + 32 * n + lane] >> (2 * section)) & 3;
+    const float d = __half2float(*reinterpret_cast<const __half*>(b + 80));
+    const float dm = __half2float(*reinterpret_cast<const __half*>(b + 82));
+    return d * float(b[scale] & 15) * float(q) - dm * float(b[scale] >> 4);
+}
+
+__global__ void mxfp4_expert_up(float* out, const float* latent, const uint64_t* ids,
+                                const int32_t* experts,
+                                int top, int latent_dim, int intermediate, float clamp) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int route = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    if (row >= intermediate) return;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(ids[experts[route]]);
+    float sum = 0.0f;
+    const int blocks = latent_dim / 32;
+    for (int block = lane; block < blocks * 32; block += 32) {
+        const int j = block;
+        const uint8_t* b = base + (size_t(row) * blocks + j / 32) * 17;
+        const uint8_t packed = b[1 + (j % 32 < 16 ? j % 32 : j % 32 - 16)];
+        const int code = j % 32 < 16 ? packed & 15 : packed >> 4;
+        const uint8_t e = b[0];
+        const float scale = e == 0 ? 0x1p-127f : __int_as_float(int(e) << 23);
+        sum = fmaf(scale * mxfp4_code(code), latent[j], sum);
+    }
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+    if (lane == 0) {
+        sum = clamp > 0 ? clamp * tanhf(sum / clamp) : sum;
+        out[route * intermediate + row] = sum > 0 ? sum * sum : 0;
+    }
+}
+
+__global__ void q2k_expert_down(float* out, const float* hidden, const uint64_t* ids,
+                                const int32_t* experts, const float* weights,
+                                int top, int intermediate, int latent_dim) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int token = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    if (row >= latent_dim) return;
+    float sum = 0.0f;
+    for (int slot = 0; slot < top; ++slot) {
+        const int route = token * top + slot;
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(ids[experts[route]]);
+        float part = 0.0f;
+        const int blocks = intermediate / 256;
+        for (int j = lane; j < intermediate; j += 32) {
+            const uint8_t* b = base + (size_t(row) * blocks + j / 256) * 84;
+            part = fmaf(q2k_value(b, j % 256), hidden[route * intermediate + j], part);
+        }
+        for (int d = 16; d; d >>= 1) part += __shfl_down_sync(0xffffffffu, part, d);
+        if (lane == 0) sum = fmaf(weights[route], part, sum);
+    }
+    if (lane == 0) out[token * latent_dim + row] = sum;
+}
+
 __global__ void conv1d_silu(float* out, float* history, const float* input,
                             const float* weights, int channels, int taps) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
@@ -258,6 +325,26 @@ extern "C" int ampweave_mistral5_grouped_rms(cudaStream_t stream, float* values,
     const float* weight, int groups, int width, float eps) {
     if (!stream || !values || !weight || groups < 1 || width < 1) return cudaErrorInvalidValue;
     grouped_rms<<<groups, Threads, 0, stream>>>(values, weight, groups, width, eps);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_mxfp4_expert_up(cudaStream_t stream, float* out,
+    const float* latent, const uint64_t* ids, const int32_t* experts, int top,
+    int latent_dim, int intermediate, float clamp) {
+    if (!stream || !out || !latent || !ids || !experts || top < 1 || latent_dim < 32 || intermediate < 1)
+        return cudaErrorInvalidValue;
+    mxfp4_expert_up<<<dim3((intermediate + 7) / 8, top), 128, 0, stream>>>(
+        out, latent, ids, experts, top, latent_dim, intermediate, clamp);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_q2k_expert_down(cudaStream_t stream, float* out,
+    const float* hidden, const uint64_t* ids, const int32_t* experts, const float* weights,
+    int top, int intermediate, int latent_dim) {
+    if (!stream || !out || !hidden || !ids || !experts || !weights || top < 1 || intermediate < 256 || latent_dim < 1)
+        return cudaErrorInvalidValue;
+    q2k_expert_down<<<dim3((latent_dim + 3) / 4, 1), 128, 0, stream>>>(
+        out, hidden, ids, experts, weights, top, intermediate, latent_dim);
     return cudaPeekAtLastError();
 }
 
