@@ -75,6 +75,9 @@ struct Paged {
     fp16: i32,
 }
 
+// Keep the CUDA kernel archive attached to the native FFI crate so downstream
+// binaries link it as a transitive dependency in both debug and release builds.
+#[link(name = "ampweave_native", kind = "static")]
 unsafe extern "C" {
     fn ampweave_add_f32(stream: Ptr, x: Ptr, delta: Const, len: i32) -> i32;
     fn ampweave_glm5_draft_join(

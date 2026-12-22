@@ -9,6 +9,7 @@ template<int Type> struct Layout;
 template<> struct Layout<6>  { static constexpr int values = 32, bytes = 22; };  // Q5_0
 template<> struct Layout<7>  { static constexpr int values = 32, bytes = 24; };  // Q5_1
 template<> struct Layout<8>  { static constexpr int values = 32, bytes = 34; };  // Q8_0
+template<> struct Layout<10> { static constexpr int values = 256, bytes = 84; };  // Q2_K
 template<> struct Layout<11> { static constexpr int values = 256, bytes = 110; }; // Q3_K
 template<> struct Layout<12> { static constexpr int values = 256, bytes = 144; }; // Q4_K
 template<> struct Layout<13> { static constexpr int values = 256, bytes = 176; }; // Q5_K
@@ -50,6 +51,16 @@ __device__ half value_at(const uint8_t* packed, size_t i) {
     float value;
     if constexpr (Type == 8) {
         value = half_at(b, 0) * int8_t(b[2 + j]);
+    } else if constexpr (Type == 10) {
+        const int n = j / 128;
+        const int l = j % 128;
+        const int lane = l % 32;
+        const int section = l / 32;
+        const int scale = 8 * n + lane / 16 + 2 * section;
+        const int q = (b[16 + 32 * n + lane] >> (2 * section)) & 3;
+        const float d = half_at(b, 80);
+        const float dmin = half_at(b, 82);
+        value = d * (b[scale] & 0x0f) * q - dmin * (b[scale] >> 4);
     } else if constexpr (Type == 39) {
         const uint8_t packed = b[1 + (j < 16 ? j : j - 16)];
         const int code = j < 16 ? packed & 0x0f : packed >> 4;
@@ -141,6 +152,7 @@ int dot(cudaStream_t stream, const uint8_t* packed, const uint16_t* input, float
 
 #define GGUF_PROJECTION_TYPES(op, ...) \
     case 6: return op<6>(__VA_ARGS__); case 7: return op<7>(__VA_ARGS__); \
+    case 10: return op<10>(__VA_ARGS__); \
     case 8: return op<8>(__VA_ARGS__); case 11: return op<11>(__VA_ARGS__); \
     case 12: return op<12>(__VA_ARGS__); case 13: return op<13>(__VA_ARGS__); \
     case 14: return op<14>(__VA_ARGS__); case 39: return op<39>(__VA_ARGS__); \

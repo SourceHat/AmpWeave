@@ -11,8 +11,13 @@ AmpWeave GGUF loader, packed MXFP4/Q2_K/Q8_0 projection path, hybrid residual,
 GDP, attention, latent-MoE and dense-FFN forwarder, request state snapshots,
 Mistral chat style, and the `serve-mistral5` command. It has no GPU UUIDs,
 Meshify paths, or fixed concurrency policy and has no DwarfStar dependency.
-The native path still needs tokenizer-ID parity, vision/MTP, batched prefill
-optimization and direct greedy parity before either Meshify profile is promoted.
+Tekken tokenizer IDs now match the DwarfStar reference for the checked prompts;
+Q2_K dispatch, Mistral residual/GDP/MoE equations, Mistral settings markers and
+native KV page budgets are fixed. The native path still needs vision/MTP,
+GPU-resident batched prefill/decode work, direct greedy parity and throughput
+qualification before either Meshify profile is promoted. Current direct GPU0
+smoke is functional but far below DwarfStar throughput because the reference
+runner synchronizes each projection through the host.
 NemoSand sidecar primitives and four disabled experimental Meshify records now
 exist, but their donor-tokenizer bridge and benchmark qualification remain
 explicitly experimental.

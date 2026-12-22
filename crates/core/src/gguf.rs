@@ -49,6 +49,7 @@ impl WeightType {
     /// GGUF type IDs supported by the native packed projection kernel.
     pub fn projection_type(self) -> Option<i32> {
         Some(match self {
+            Self::Q2K => 10,
             Self::Q5_0 => 6,
             Self::Q5_1 => 7,
             Self::Q8_0 => 8,

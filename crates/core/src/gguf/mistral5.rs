@@ -67,6 +67,7 @@ pub struct Config {
     pub head_dim: usize,
     pub rms_norm_eps: f32,
     pub wide_residual_count: usize,
+    pub wide_residual_max_forget: f32,
     pub gdp_qk_heads: usize,
     pub gdp_v_heads: usize,
     pub gdp_qk_head_dim: usize,
@@ -125,6 +126,7 @@ impl Archive {
             head_dim: u("attention.key_length")?,
             rms_norm_eps: f("attention.layer_norm_rms_epsilon")?,
             wide_residual_count: u("wide_residual.count")?,
+            wide_residual_max_forget: f("wide_residual.max_forget")?,
             gdp_qk_heads: u("gdp.qk_head_count")?,
             gdp_v_heads: u("gdp.v_head_count")?,
             gdp_qk_head_dim: u("gdp.qk_head_dim")?,
@@ -145,10 +147,12 @@ impl Archive {
             dsa_top_k: u("dsa.top_k")?,
             nextn_predict_layers: u("nextn_predict_layers")?,
         };
-        ensure!((1..=256).contains(&config.block_count), "invalid Mistral 5 block count");
         ensure!(
-            !config.hybrid_layer_pattern.is_empty()
-                && config.hybrid_layer_pattern.len() <= 512,
+            (1..=256).contains(&config.block_count),
+            "invalid Mistral 5 block count"
+        );
+        ensure!(
+            !config.hybrid_layer_pattern.is_empty() && config.hybrid_layer_pattern.len() <= 512,
             "invalid Mistral 5 hybrid layer pattern"
         );
         ensure!(
@@ -157,11 +161,19 @@ impl Archive {
                 && config.context_length > 0
                 && config.num_attention_heads > 0
                 && config.num_key_value_heads > 0
-                && config.num_attention_heads.is_multiple_of(config.num_key_value_heads)
+                && config
+                    .num_attention_heads
+                    .is_multiple_of(config.num_key_value_heads)
                 && config.head_dim > 0
                 && config.rms_norm_eps.is_finite()
                 && config.rms_norm_eps > 0.,
             "invalid Mistral 5 attention geometry"
+        );
+        ensure!(
+            config.wide_residual_max_forget.is_finite()
+                && config.wide_residual_max_forget >= 0.
+                && config.wide_residual_max_forget <= 1.,
+            "invalid Mistral 5 residual retention"
         );
         ensure!(
             config.expert_count > 0
@@ -178,14 +190,16 @@ impl Archive {
     /// Verify the named tensor contract used by the Mistral 5 execution graph.
     pub fn mistral5_tensor_inventory(&self, config: &Config) -> Result<TensorInventory> {
         let mut required = Vec::new();
-        required.extend([
-            "token_embd.weight",
-            "output_wide_read.weight",
-            "output_norm.weight",
-            "output.weight",
-        ]
-        .into_iter()
-        .map(String::from));
+        required.extend(
+            [
+                "token_embd.weight",
+                "output_wide_read.weight",
+                "output_norm.weight",
+                "output.weight",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
         let mut block = 0usize;
         let chars: Vec<char> = config.hybrid_layer_pattern.chars().collect();
         let mut pos = 0usize;
@@ -277,7 +291,10 @@ impl Archive {
             block += 1;
             pos += 1;
         }
-        ensure!(block == config.block_count, "hybrid pattern block count mismatch");
+        ensure!(
+            block == config.block_count,
+            "hybrid pattern block count mismatch"
+        );
         if config.nextn_predict_layers > 0 {
             required.extend([
                 "mtp.enorm.weight".into(),
@@ -338,7 +355,11 @@ impl Config {
             .filter(|&c| c == '*')
             .count()
             + usize::from(self.nextn_predict_layers > 0);
-        let gdp_blocks = self.hybrid_layer_pattern.chars().filter(|&c| c == 'M').count();
+        let gdp_blocks = self
+            .hybrid_layer_pattern
+            .chars()
+            .filter(|&c| c == 'M')
+            .count();
         ensure!(attention_blocks > 0, "Mistral 5 has no attention blocks");
 
         let q_dim = self.num_attention_heads as u64 * self.head_dim as u64;
@@ -357,11 +378,7 @@ impl Config {
         let max_o = q_dim.max(v_dim);
         let ff = dense_hidden.max(expert_hidden);
         let max_ff = ff.max(top_k * latent);
-        let mixer = max_q
-            + max_k
-            + max_v
-            + qk_dim
-            + householder * (qk_dim + v_dim);
+        let mixer = max_q + max_k + max_v + qk_dim + householder * (qk_dim + v_dim);
         let work = mixer.max(top_k * expert_hidden);
         let ctx = context_tokens as u64;
         let attention = attention_blocks as u64;
@@ -381,7 +398,8 @@ impl Config {
             * (self.gdp_v_heads as u64 * self.gdp_qk_head_dim as u64 * v_dim
                 + conv_tail * (qk_dim + householder * qk_dim + householder * v_dim))
             * 4;
-        let mut row_f32 = 1 + self.wide_residual_count as u64 * self.hidden_size as u64
+        let mut row_f32 = 1
+            + self.wide_residual_count as u64 * self.hidden_size as u64
             + 4 * self.hidden_size as u64
             + work
             + (1 + householder) * self.gdp_v_heads as u64
@@ -404,7 +422,8 @@ impl Config {
             scratch_bytes += score_count * 4;
         }
         if self.nextn_predict_layers > 0 {
-            scratch_bytes += gdp_state + (8 * self.hidden_size as u64 + dense_hidden + 2 * self.hidden_size as u64) * 4;
+            scratch_bytes += gdp_state
+                + (8 * self.hidden_size as u64 + dense_hidden + 2 * self.hidden_size as u64) * 4;
         }
         let dsa_and_recurrent_bytes = dsa_cache + gdp_state;
         Ok(MemoryPlan {
@@ -437,6 +456,7 @@ mod tests {
             head_dim: 32,
             rms_norm_eps: 1e-5,
             wide_residual_count: 3,
+            wide_residual_max_forget: 0.5,
             gdp_qk_heads: 4,
             gdp_v_heads: 4,
             gdp_qk_head_dim: 16,
@@ -468,7 +488,9 @@ mod tests {
     #[test]
     fn memory_plan_counts_mtp_and_fp8_scales() {
         let config = mini();
-        let f16 = config.memory_plan(4096, 512, CacheMode::F16, false).unwrap();
+        let f16 = config
+            .memory_plan(4096, 512, CacheMode::F16, false)
+            .unwrap();
         let fp8 = config
             .memory_plan(4096, 512, CacheMode::Fp8KvFp16Dsa, false)
             .unwrap();

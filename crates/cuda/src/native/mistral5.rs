@@ -631,6 +631,7 @@ impl Runner {
             "ffn_norm.weight"
         };
         let mut read_x = vec![0.0; e];
+        let residual_in = state.residual.clone();
         for k in 0..wr {
             let w = sigmoid(*read.get(k).unwrap_or(&0.0));
             for d in 0..e {
@@ -667,20 +668,33 @@ impl Runner {
             self.dense_ffn(b, &nx)?
         };
         if b.routed_ffn {
-            let mut sx = vec![0.0; e];
             let r = self.vector(b.vector("moe_sc_read.weight")?)?;
+            let mut router_raw = vec![0.0; e];
             for k in 0..wr {
                 let w = sigmoid(*r.get(k).unwrap_or(&0.0));
                 for d in 0..e {
-                    sx[d] += w * state.residual[k * e + d];
+                    router_raw[d] += w * residual_in[k * e + d];
                 }
             }
-            let sn = rms(
-                &sx,
+            let router_x = rms(
+                &router_raw,
                 &self.vector(b.vector("moe_sc_norm.weight")?)?,
                 self.weights.config.rms_norm_eps,
             );
-            u = self.moe(b, &sn, &nx)?;
+            let mut shared_raw = vec![0.0; e];
+            let shared_read = self.vector(b.vector("ffn_read.weight")?)?;
+            for k in 0..wr {
+                let w = sigmoid(*shared_read.get(k).unwrap_or(&0.0));
+                for d in 0..e {
+                    shared_raw[d] += w * state.residual[k * e + d];
+                }
+            }
+            let shared_x = rms(
+                &shared_raw,
+                &self.vector(b.vector("ffn_norm.weight")?)?,
+                self.weights.config.rms_norm_eps,
+            );
+            u = self.moe(b, &router_x, &shared_x)?;
         }
         let write = self.vector(b.vector(if b.routed_ffn || b.mixer == '-' {
             "ffn_write.weight"
@@ -693,7 +707,7 @@ impl Runner {
             "attn_retain.weight"
         })?)?;
         for k in 0..wr {
-            let gamma = 1.0 - sigmoid(-retain[k]);
+            let gamma = 1.0 - self.weights.config.wide_residual_max_forget * sigmoid(-retain[k]);
             let scale = 2.0 * sigmoid(write[k]);
             for d in 0..e {
                 state.residual[k * e + d] = gamma * state.residual[k * e + d] + scale * u[d];
@@ -841,7 +855,15 @@ impl Runner {
         let group = vh / qh;
         for h in 0..vh {
             let mut s = state.gdp[b.index][h * qd * vd..(h + 1) * qd * vd].to_vec();
-            let d = (-decay[h].abs()).exp();
+            let a_log = self.vector(b.vector("gdp_a_log.weight")?)?[h];
+            let dt_bias = self.vector(b.vector("gdp_dt_bias.weight")?)?[h];
+            let softplus =
+                (decay[h] + dt_bias).max(0.0) + (-(decay[h] + dt_bias).abs()).exp().ln_1p();
+            let mut log_decay = -a_log.exp() * softplus;
+            if log_decay < self.weights.config.gdp_decay_lower_bound {
+                log_decay = self.weights.config.gdp_decay_lower_bound;
+            }
+            let d = log_decay.exp();
             for z in &mut s {
                 *z *= d;
             }
@@ -867,7 +889,7 @@ impl Runner {
         let mut gated = out
             .iter()
             .zip(gate.iter())
-            .map(|(a, g)| a * sigmoid(*g) * (1.0 + *g))
+            .map(|(a, g)| a * *g * sigmoid(*g))
             .collect::<Vec<_>>();
         let on = self.vector(b.vector("gdp_o_norm.weight")?)?;
         for h in 0..qh {
@@ -883,18 +905,19 @@ impl Runner {
         self.project(b.matrix("gdp_out.weight")?, &gated)
     }
 
-    fn moe(&self, b: &BlockWeights, router_x: &[f32], x: &[f32]) -> Result<Vec<f32>> {
+    fn moe(&self, b: &BlockWeights, router_x: &[f32], shared_x: &[f32]) -> Result<Vec<f32>> {
         let logits = self.project(b.matrix("ffn_gate_inp.weight")?, router_x)?;
         let bias = self.vector(b.vector("ffn_exp_probs_b")?)?;
         let mut ids = (0..logits.len()).collect::<Vec<_>>();
-        ids.sort_by(|&a, &b| (logits[b] + bias[b]).total_cmp(&(logits[a] + bias[a])));
+        ids.sort_by(|&a, &b| {
+            let sb = sigmoid(logits[b]) + bias[b];
+            let sa = sigmoid(logits[a]) + bias[a];
+            sb.total_cmp(&sa).then(a.cmp(&b))
+        });
         ids.truncate(self.weights.config.expert_used_count);
         let latent = self.project(b.matrix("moe_down_proj.weight")?, router_x)?;
         let mut acc = vec![0.0; self.weights.config.expert_latent_dim];
-        let ws = ids
-            .iter()
-            .map(|&i| (logits[i] + bias[i]).exp())
-            .collect::<Vec<_>>();
+        let ws = ids.iter().map(|&i| sigmoid(logits[i])).collect::<Vec<_>>();
         let z = ws.iter().sum::<f32>();
         for (slot, &id) in ids.iter().enumerate() {
             let mut h = self.project(
@@ -918,7 +941,7 @@ impl Runner {
         let an = self.vector(b.vector("moe_up_norm.weight")?)?;
         let rn = rms(&acc, &an, self.weights.config.rms_norm_eps);
         let mut out = self.project(b.matrix("moe_up_proj.weight")?, &rn)?;
-        let mut sh = self.project(b.matrix("ffn_up_shexp.weight")?, x)?;
+        let mut sh = self.project(b.matrix("ffn_up_shexp.weight")?, shared_x)?;
         sqrelu(&mut sh, self.weights.config.squared_relu_tanh_clamp_scale);
         let shared = self.project(b.matrix("ffn_down_shexp.weight")?, &sh)?;
         for (a, s) in out.iter_mut().zip(shared) {
@@ -932,13 +955,14 @@ impl Runner {
         // Production Mistral execution does not consult it when the option is absent.
         self.sand_tokens.push(token);
         let emb = self.embedding(token)?;
-        if state.position == 0 {
-            for r in state
-                .residual
-                .chunks_exact_mut(self.weights.config.hidden_size)
-            {
-                r.copy_from_slice(&emb);
-            }
+        // Wide residual streams are per-token activations. GDP/KV histories
+        // live in their dedicated state arrays; do not carry the previous
+        // token's residual into the next forward pass.
+        for r in state
+            .residual
+            .chunks_exact_mut(self.weights.config.hidden_size)
+        {
+            r.copy_from_slice(&emb);
         }
         for index in 0..self.weights.blocks.len() {
             // The immutable weight archive is never mutated; this keeps the

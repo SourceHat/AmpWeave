@@ -2,6 +2,15 @@
 
 ## Mistral 5 native status (2026-12-22)
 
+The native Mistral path now uses Tekken vocabulary-ID-ranked byte-level BPE,
+including the GPT-2 byte decoder, BOS/[INST] framing and model-settings markers.
+The packed CUDA dispatcher includes Q2_K in addition to MXFP4 and Q8_0. The
+forwarder follows the DwarfStar reference for per-token wide residual reset,
+retention, GDP decay/gating and score-space latent-MoE routing. Native Meshify
+budgets are page-aligned (`1,339,904` FP16 tokens and `2,229,760` FP8 tokens).
+These are correctness fixes; the current implementation still synchronizes
+host-side projection results and has not beaten the recorded DwarfStar rates.
+
 The Mistral 5 branch now has a generic native GGUF loader and runner in
 `crates/cuda/src/native/mistral5.rs`, a Mistral chat style in
 `crates/core/src/chat.rs`, and `serve-mistral5` in the engine CLI. The loader
