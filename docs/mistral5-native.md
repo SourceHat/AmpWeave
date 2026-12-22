@@ -21,6 +21,16 @@ direct greedy parity, vision and MTP checks, and the 16K/65K/490K plus five- or
 three-request concurrency probes. Until those checks are run on an admitted
 card, the profiles must not claim native qualification.
 
+The current public candidate is commit `c6fd5b6` on
+`mistral5-native-ampweave`. It keeps static control vectors and dense GDP
+convolution weights in host-side immutable caches, avoiding repeated CUDA
+downloads during the CPU reference walk. This is a correctness-preserving
+control-path optimization, not a throughput qualification: the GPU0 candidate
+smoke measured `2.225 tok/s` median over six eight-token requests, while the
+installed DwarfStar FP16 reference measured `47.71 tok/s` on its streaming
+probe. The native path remains experimental until its device-resident
+execution, direct greedy parity, vision and MTP gates are complete.
+
 ## NemoSand experiment
 
 The experimental profiles `mistral5-nano-nemosand-fp8` and
