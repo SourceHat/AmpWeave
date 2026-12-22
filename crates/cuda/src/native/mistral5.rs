@@ -6,7 +6,10 @@
 
 use super::{Gpu, gguf::PackedLinear};
 use ampweave_core::{
-    gguf::{Archive, WeightType, mistral5::Config},
+    gguf::{
+        Archive, WeightType,
+        mistral5::{CacheMode, Config},
+    },
     scheduler::{Batch, RequestId, SnapshotKey},
 };
 use anyhow::{Context, Result, ensure};
@@ -293,10 +296,80 @@ impl Weights {
 struct State {
     position: usize,
     residual: Vec<f32>,
-    kv_k: Vec<Vec<f32>>,
-    kv_v: Vec<Vec<f32>>,
+    kv_k: Vec<KvCache>,
+    kv_v: Vec<KvCache>,
     idx_k: Vec<Vec<f32>>,
     gdp: Vec<Vec<f32>>,
+}
+
+#[derive(Clone)]
+struct KvCache {
+    mode: CacheMode,
+    width: usize,
+    data: Vec<u8>,
+    scales: Vec<f32>,
+}
+
+impl KvCache {
+    fn new(mode: CacheMode, width: usize, capacity: usize) -> Self {
+        let bytes = match mode {
+            CacheMode::F32 => 4,
+            CacheMode::F16 => 2,
+            CacheMode::Fp8KvFp16Dsa => 1,
+        };
+        Self {
+            mode,
+            width,
+            data: Vec::with_capacity(capacity * width * bytes),
+            scales: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push(&mut self, row: &[f32]) {
+        debug_assert_eq!(row.len(), self.width);
+        match self.mode {
+            CacheMode::F32 => self.data.extend(row.iter().flat_map(|v| v.to_le_bytes())),
+            CacheMode::F16 => self.data.extend(
+                row.iter()
+                    .flat_map(|v| f16::from_f32(*v).to_bits().to_le_bytes()),
+            ),
+            CacheMode::Fp8KvFp16Dsa => {
+                let scale = row.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-8) / 127.0;
+                self.scales.push(scale);
+                self.data.extend(
+                    row.iter()
+                        .map(|v| (v / scale).round().clamp(-127.0, 127.0) as i8 as u8),
+                );
+            }
+        }
+        if self.mode != CacheMode::Fp8KvFp16Dsa {
+            self.scales.push(1.0);
+        }
+    }
+
+    fn row(&self, index: usize) -> Vec<f32> {
+        let stride = self.width
+            * match self.mode {
+                CacheMode::F32 => 4,
+                CacheMode::F16 => 2,
+                CacheMode::Fp8KvFp16Dsa => 1,
+            };
+        let start = index * stride;
+        match self.mode {
+            CacheMode::F32 => self.data[start..start + stride]
+                .chunks_exact(4)
+                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+                .collect(),
+            CacheMode::F16 => self.data[start..start + stride]
+                .chunks_exact(2)
+                .map(|x| f16::from_bits(u16::from_le_bytes(x.try_into().unwrap())).to_f32())
+                .collect(),
+            CacheMode::Fp8KvFp16Dsa => self.data[start..start + stride]
+                .iter()
+                .map(|x| (*x as i8 as f32) * self.scales[index])
+                .collect(),
+        }
+    }
 }
 
 /// Native Mistral forwarder.  Projection work is dispatched through the
@@ -307,6 +380,7 @@ pub struct Runner {
     pub weights: Arc<Weights>,
     pub context: usize,
     pub slots: usize,
+    pub cache_mode: CacheMode,
     states: BTreeMap<RequestId, State>,
     saved: BTreeMap<SnapshotKey, State>,
     scratch: RefCell<CudaSlice<u16>>,
@@ -356,7 +430,13 @@ fn sqrelu(x: &mut [f32], clamp: f32) {
 }
 
 impl Runner {
-    pub fn load(gpu: Gpu, archive: &Archive, context: usize, slots: usize) -> Result<Self> {
+    pub fn load(
+        gpu: Gpu,
+        archive: &Archive,
+        context: usize,
+        slots: usize,
+        cache_mode: CacheMode,
+    ) -> Result<Self> {
         let weights = Weights::load(&gpu, archive)?;
         ensure!(context > 0 && context <= weights.config.context_length && slots > 0);
         let max_dense = weights
@@ -376,6 +456,7 @@ impl Runner {
             weights,
             context,
             slots,
+            cache_mode,
             states: BTreeMap::new(),
             saved: BTreeMap::new(),
             scratch: RefCell::new(scratch),
@@ -391,11 +472,11 @@ impl Runner {
         let mut gdp = Vec::with_capacity(self.weights.blocks.len());
         for b in &self.weights.blocks {
             if b.mixer == '*' {
-                kv_k.push(Vec::with_capacity(self.context * kv));
-                kv_v.push(Vec::with_capacity(self.context * kv));
+                kv_k.push(KvCache::new(self.cache_mode, kv, self.context));
+                kv_v.push(KvCache::new(self.cache_mode, kv, self.context));
             } else {
-                kv_k.push(Vec::new());
-                kv_v.push(Vec::new());
+                kv_k.push(KvCache::new(self.cache_mode, 0, 0));
+                kv_v.push(KvCache::new(self.cache_mode, 0, 0));
             }
             idx_k.push(if b.mixer == '*' {
                 Vec::with_capacity(self.context * self.weights.config.dsa_head_dim)
@@ -537,8 +618,8 @@ impl Runner {
         let q = self.project(b.matrix("attn_q.weight")?, x)?;
         let k = self.project(b.matrix("attn_k.weight")?, x)?;
         let v = self.project(b.matrix("attn_v.weight")?, x)?;
-        state.kv_k[b.index].extend_from_slice(&k);
-        state.kv_v[b.index].extend_from_slice(&v);
+        state.kv_k[b.index].push(&k);
+        state.kv_v[b.index].push(&v);
         if self.weights.config.dsa_head_count > 0 {
             let raw = self.project(b.matrix("idx_wk.weight")?, x)?;
             let key = layer_norm(
@@ -589,7 +670,8 @@ impl Runner {
             let mut scores = Vec::with_capacity(selected.len());
             let mut mx = f32::NEG_INFINITY;
             for &p in &selected {
-                let kk = &state.kv_k[b.index][p * kvh * hd + kh * hd..p * kvh * hd + (kh + 1) * hd];
+                let krow = state.kv_k[b.index].row(p);
+                let kk = &krow[kh * hd..(kh + 1) * hd];
                 let s = qh.iter().zip(kk).map(|(a, c)| a * c).sum::<f32>() * scale;
                 mx = mx.max(s);
                 scores.push(s);
@@ -603,7 +685,8 @@ impl Runner {
                 .sum::<f32>();
             for (i, s) in scores.into_iter().enumerate() {
                 let p = selected[i];
-                let vv = &state.kv_v[b.index][p * kvh * hd + kh * hd..p * kvh * hd + (kh + 1) * hd];
+                let vrow = state.kv_v[b.index].row(p);
+                let vv = &vrow[kh * hd..(kh + 1) * hd];
                 for d in 0..hd {
                     out[head * hd + d] += s / z * vv[d];
                 }

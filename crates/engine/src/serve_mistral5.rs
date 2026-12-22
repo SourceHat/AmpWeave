@@ -22,6 +22,8 @@ pub(super) struct Args {
     kv_tokens: usize,
     #[arg(long)]
     max_running: usize,
+    #[arg(long, value_enum, default_value = "f16")]
+    cache_mode: CacheArg,
     #[arg(long, default_value_t = 512)]
     idle_chunk: usize,
     #[arg(long, default_value_t = 256)]
@@ -38,6 +40,13 @@ pub(super) struct Args {
     api_token_env: String,
     #[arg(long)]
     allow_unauthenticated: bool,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CacheArg {
+    F32,
+    F16,
+    Fp8KvFp16Dsa,
 }
 
 pub(super) async fn serve(args: Args) -> Result<()> {
@@ -66,6 +75,11 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let uuid = args.device.clone();
     let context = args.max_context;
     let slots = args.max_running;
+    let cache_mode = match args.cache_mode {
+        CacheArg::F32 => ampweave_core::gguf::mistral5::CacheMode::F32,
+        CacheArg::F16 => ampweave_core::gguf::mistral5::CacheMode::F16,
+        CacheArg::Fp8KvFp16Dsa => ampweave_core::gguf::mistral5::CacheMode::Fp8KvFp16Dsa,
+    };
     super::serve_http(
         SocketAddr::new(args.host, args.port),
         token,
@@ -77,7 +91,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         move |chat, rx, metrics| {
             metrics.report_startup(StartupStage::Weights, None);
             let gpu = Gpu::open_ampweave(&uuid)?;
-            let model = Runner::load(gpu, &archive, context, slots)?;
+            let model = Runner::load(gpu, &archive, context, slots, cache_mode)?;
             metrics.report_startup(StartupStage::Warmup, None);
             worker::run(model, &chat, &[], scheduler, rx, metrics)
         },
