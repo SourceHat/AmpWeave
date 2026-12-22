@@ -123,6 +123,13 @@ unsafe extern "C" {
         stream: Ptr, out: Ptr, hidden: Const, ids: Const, experts: Const,
         weights: Const, top: i32, intermediate: i32, latent_dim: i32,
     ) -> i32;
+    fn ampweave_mistral5_attention_append_f16(
+        stream: Ptr, cache_k: Ptr, cache_v: Ptr, k: Const, v: Const, pos: i32, width: i32,
+    ) -> i32;
+    fn ampweave_mistral5_attention_f16(
+        stream: Ptr, out: Ptr, q: Const, cache_k: Const, cache_v: Const,
+        length: i32, heads: i32, kv_heads: i32, head_dim: i32,
+    ) -> i32;
     fn ampweave_mistral5_grouped_rms(
         stream: Ptr,
         values: Ptr,
@@ -836,6 +843,44 @@ impl Gpu {
         }, "Mistral fused Q2_K expert down")
     }
 
+    pub(crate) fn mistral5_attention_append_f16(
+        &self,
+        cache_k: &mut CudaSlice<u16>,
+        cache_v: &mut CudaSlice<u16>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        pos: usize,
+        width: usize,
+    ) -> Result<()> {
+        ensure!(cache_k.len() >= (pos + 1) * width && cache_v.len() >= (pos + 1) * width && k.len() >= width && v.len() >= width);
+        status(unsafe {
+            ampweave_mistral5_attention_append_f16(
+                self.raw(), self.write(cache_k), self.write(cache_v), self.read(k), self.read(v),
+                pos.try_into()?, width.try_into()?,
+            )
+        }, "Mistral device KV append")
+    }
+
+    pub(crate) fn mistral5_attention_f16(
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        cache_k: &CudaSlice<u16>,
+        cache_v: &CudaSlice<u16>,
+        length: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        ensure!(out.len() >= heads * head_dim && q.len() >= heads * head_dim && cache_k.len() >= length * kv_heads * head_dim && cache_v.len() >= length * kv_heads * head_dim);
+        status(unsafe {
+            ampweave_mistral5_attention_f16(
+                self.raw(), self.write(out), self.read(q), self.read(cache_k), self.read(cache_v),
+                length.try_into()?, heads.try_into()?, kv_heads.try_into()?, head_dim.try_into()?,
+            )
+        }, "Mistral device MQA attention")
+    }
+
     pub(crate) fn mistral5_grouped_rms(
         &self,
         values: &mut CudaSlice<f32>,
@@ -1055,10 +1100,6 @@ impl Gpu {
             "CUDA buffer size overflow"
         );
         Ok(self.stream.alloc_zeros(len)?)
-    }
-
-    pub(crate) fn clear<T: DeviceRepr + ValidAsZeroBits>(&self, slice: &mut impl DevicePtrMut<T>) -> Result<()> {
-        Ok(self.stream.memset_zeros(slice)?)
     }
 
     pub(crate) fn capture(&self, record: impl FnOnce() -> Result<()>) -> Result<Option<CudaGraph>> {

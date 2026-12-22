@@ -1059,8 +1059,6 @@ impl Runner {
         let source = match input {
             DeviceInput::Normalized => &device.normalized,
             DeviceInput::Projection => &device.projection,
-            DeviceInput::MoeLatent => &device.moe_latent,
-            DeviceInput::MoeHidden => &device.moe_hidden,
             DeviceInput::MoeSharedHidden => &device.moe_shared_hidden,
         };
         ensure!(
@@ -1199,31 +1197,6 @@ impl Runner {
         self.device_write(device, b, DeviceValue::Projection, None, false)
     }
 
-    fn device_expert(
-        &self,
-        device: &mut RequestState,
-        up: &Matrix,
-        down: &Matrix,
-        expert_hidden: usize,
-    ) -> Result<()> {
-        let config = &self.weights.config;
-        self.device_project(device, up, DeviceInput::MoeLatent, config.expert_latent_dim)?;
-        self.gpu.copy_view(
-            &device.projection.slice(..expert_hidden),
-            &mut device.moe_hidden.slice_mut(..expert_hidden),
-        )?;
-        self.gpu.mistral5_sqrelu(
-            &mut device.moe_hidden,
-            expert_hidden,
-            config.squared_relu_tanh_clamp_scale,
-        )?;
-        self.device_project(device, down, DeviceInput::MoeHidden, expert_hidden)?;
-        self.gpu.copy_view(
-            &device.projection.slice(..config.expert_latent_dim),
-            &mut device.moe_y,
-        )
-    }
-
     fn device_moe_tail(
         &self,
         device: &mut RequestState,
@@ -1322,46 +1295,29 @@ impl Runner {
     fn attention_device(
         &self,
         device: &mut RequestState,
-        state: &mut State,
         b: &BlockWeights,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         let config = &self.weights.config;
+        let mut attn = device.attention[b.index].take().context("missing device attention state")?;
+        let q_len = config.num_attention_heads * config.head_dim;
+        let kv_len = config.num_key_value_heads * config.head_dim;
         self.device_project(device, b.matrix("attn_q.weight")?, DeviceInput::Normalized, config.hidden_size)?;
-        let q = self.gpu.download_prefix(&device.projection, b.matrix("attn_q.weight")?.output())?;
+        self.gpu.copy_view(&device.projection.slice(..q_len), &mut attn.q)?;
         self.device_project(device, b.matrix("attn_k.weight")?, DeviceInput::Normalized, config.hidden_size)?;
-        let k = self.gpu.download_prefix(&device.projection, b.matrix("attn_k.weight")?.output())?;
+        self.gpu.copy_view(&device.projection.slice(..kv_len), &mut attn.k)?;
         self.device_project(device, b.matrix("attn_v.weight")?, DeviceInput::Normalized, config.hidden_size)?;
-        let v = self.gpu.download_prefix(&device.projection, b.matrix("attn_v.weight")?.output())?;
-        state.kv_k[b.index].push(&k);
-        state.kv_v[b.index].push(&v);
-        let h = config.num_attention_heads;
-        let kvh = config.num_key_value_heads;
-        let hd = config.head_dim;
-        let len = state.position + 1;
-        let rep = h / kvh;
-        let scale = (hd as f32).sqrt().recip();
-        let selected = 0..len;
-        let mut out = vec![0.0; h * hd];
-        for head in 0..h {
-            let kh = head / rep;
-            let qh = &q[head * hd..(head + 1) * hd];
-            let mut scores = Vec::with_capacity(len);
-            let mut mx = f32::NEG_INFINITY;
-            for p in selected.clone() {
-                let krow = state.kv_k[b.index].row(p);
-                let kk = &krow[kh * hd..(kh + 1) * hd];
-                let s = qh.iter().zip(kk).map(|(a, c)| a * c).sum::<f32>() * scale;
-                mx = mx.max(s);
-                scores.push(s);
-            }
-            let z = scores.iter_mut().map(|s| { *s = (*s - mx).exp(); *s }).sum::<f32>();
-            for (i, s) in scores.into_iter().enumerate() {
-                let vrow = state.kv_v[b.index].row(i);
-                let vv = &vrow[kh * hd..(kh + 1) * hd];
-                for d in 0..hd { out[head * hd + d] += s / z * vv[d]; }
-            }
-        }
-        Ok(out)
+        self.gpu.copy_view(&device.projection.slice(..kv_len), &mut attn.v)?;
+        self.gpu.mistral5_attention_append_f16(
+            &mut attn.cache_k, &mut attn.cache_v, &attn.k, &attn.v, device.position, kv_len,
+        )?;
+        self.gpu.mistral5_attention_f16(
+            &mut attn.out, &attn.q, &attn.cache_k, &attn.cache_v, device.position + 1,
+            config.num_attention_heads, config.num_key_value_heads, config.head_dim,
+        )?;
+        self.gpu.copy_view(&attn.out, &mut device.normalized)?;
+        self.device_project(device, b.matrix("attn_output.weight")?, DeviceInput::Normalized, q_len)?;
+        device.attention[b.index] = Some(attn);
+        self.device_write(device, b, DeviceValue::Projection, None, false)
     }
 
     fn device_token(
@@ -1450,14 +1406,15 @@ impl Runner {
                 self.device_moe(device, b)?;
                 continue;
             }
-            let out = if b.mixer == '*' {
-                self.attention_device(device, state, b)?
+            if b.mixer == '*' {
+                self.attention_device(device, b)?;
+                continue;
             } else {
                 let nx = self.gpu.download(&device.normalized)?;
-                self.attention(state, b, &nx)?
+                let out = self.attention(state, b, &nx)?;
+                let out_device = self.gpu.upload(&out)?;
+                self.device_write(device, b, DeviceValue::External(&out_device), None, false)?;
             };
-            let out_device = self.gpu.upload(&out)?;
-            self.device_write(device, b, DeviceValue::External(&out_device), None, b.routed_ffn)?;
         }
         self.gpu.mistral5_wide_read_rms(
             &mut device.normalized,
@@ -1561,8 +1518,6 @@ impl Runner {
 enum DeviceInput {
     Normalized,
     Projection,
-    MoeLatent,
-    MoeHidden,
     MoeSharedHidden,
 }
 

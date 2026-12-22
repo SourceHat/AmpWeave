@@ -32,6 +32,15 @@ pub struct GdpState {
     pub dt_bias: CudaSlice<f32>,
 }
 
+pub struct AttnState {
+    pub q: CudaSlice<f32>,
+    pub k: CudaSlice<f32>,
+    pub v: CudaSlice<f32>,
+    pub out: CudaSlice<f32>,
+    pub cache_k: CudaSlice<u16>,
+    pub cache_v: CudaSlice<u16>,
+}
+
 pub struct RequestState {
     pub residual: CudaSlice<f32>,
     pub normalized: CudaSlice<f32>,
@@ -48,8 +57,8 @@ pub struct RequestState {
     pub moe_shared_out: CudaSlice<f32>,
     pub moe_main_out: CudaSlice<f32>,
     pub gdp: Vec<Option<GdpState>>,
+    pub attention: Vec<Option<AttnState>>,
     pub graphs: Vec<Option<CudaGraph>>,
-    pub expert_graphs: Vec<Vec<Option<CudaGraph>>>,
     pub position: usize,
     pub cache_mode: CacheMode,
 }
@@ -118,47 +127,51 @@ impl RequestState {
         let moe_shared_out = gpu.zeros(hidden)?;
         let moe_main_out = gpu.zeros(hidden)?;
         let mut gdp = Vec::with_capacity(weights.blocks.len());
+        let mut attention = Vec::with_capacity(weights.blocks.len());
         for block in &weights.blocks {
             if block.mixer != 'M' {
                 gdp.push(None);
-                continue;
+            } else {
+                let qdim = config.gdp_qk_heads * config.gdp_qk_head_dim;
+                let kdim = config.gdp_qk_heads * config.gdp_num_householder * config.gdp_qk_head_dim;
+                let vdim = config.gdp_v_heads * config.gdp_num_householder * config.gdp_v_head_dim;
+                let history = config.gdp_conv_kernel.saturating_sub(1);
+                let block_index = gdp.len();
+                let block = &weights.blocks[block_index];
+                let dense_control = |name: &str| -> Result<CudaSlice<f32>> {
+                    let values = block.matrix(name)?.dense_f32(gpu)?;
+                    Ok(gpu.upload(&values)?)
+                };
+                let vector_control = |name: &str| -> Result<CudaSlice<f32>> {
+                    Ok(gpu.upload(block.vector(name)?)?)
+                };
+                ensure!(context > 0);
+                gdp.push(Some(GdpState {
+                    recurrent: gpu.zeros(config.gdp_v_heads * config.gdp_qk_head_dim * config.gdp_v_head_dim)?,
+                    q_history: gpu.zeros(history * qdim)?,
+                    k_history: gpu.zeros(history * kdim)?,
+                    v_history: gpu.zeros(history * vdim)?,
+                    q_conv: dense_control("gdp_q_conv.weight")?,
+                    k_conv: dense_control("gdp_k_conv.weight")?,
+                    v_conv: dense_control("gdp_v_conv.weight")?,
+                    q: gpu.zeros(qdim)?, k: gpu.zeros(kdim)?, v: gpu.zeros(vdim)?,
+                    q_raw: gpu.zeros(qdim)?, k_raw: gpu.zeros(kdim)?, v_raw: gpu.zeros(vdim)?,
+                    decay: gpu.zeros(config.gdp_v_heads)?, beta: gpu.zeros(config.gdp_v_heads * config.gdp_num_householder)?,
+                    gate: gpu.zeros(config.gdp_v_heads * config.gdp_v_head_dim)?,
+                    output: gpu.zeros(config.gdp_v_heads * config.gdp_v_head_dim)?,
+                    norm_weight: vector_control("gdp_o_norm.weight")?,
+                    a_log: vector_control("gdp_a_log.weight")?, dt_bias: vector_control("gdp_dt_bias.weight")?,
+                }));
             }
-            let qdim = config.gdp_qk_heads * config.gdp_qk_head_dim;
-            let kdim = config.gdp_qk_heads * config.gdp_num_householder * config.gdp_qk_head_dim;
-            let vdim = config.gdp_v_heads * config.gdp_num_householder * config.gdp_v_head_dim;
-            let history = config.gdp_conv_kernel.saturating_sub(1);
-            let block_index = gdp.len();
-            let block = &weights.blocks[block_index];
-            let dense_control = |name: &str| -> Result<CudaSlice<f32>> {
-                let values = block.matrix(name)?.dense_f32(gpu)?;
-                Ok(gpu.upload(&values)?)
-            };
-            let vector_control = |name: &str| -> Result<CudaSlice<f32>> {
-                Ok(gpu.upload(block.vector(name)?)?)
-            };
-            ensure!(context > 0);
-            gdp.push(Some(GdpState {
-                recurrent: gpu.zeros(config.gdp_v_heads * config.gdp_qk_head_dim * config.gdp_v_head_dim)?,
-                q_history: gpu.zeros(history * qdim)?,
-                k_history: gpu.zeros(history * kdim)?,
-                v_history: gpu.zeros(history * vdim)?,
-                q_conv: dense_control("gdp_q_conv.weight")?,
-                k_conv: dense_control("gdp_k_conv.weight")?,
-                v_conv: dense_control("gdp_v_conv.weight")?,
-                q: gpu.zeros(qdim)?,
-                k: gpu.zeros(kdim)?,
-                v: gpu.zeros(vdim)?,
-                q_raw: gpu.zeros(qdim)?,
-                k_raw: gpu.zeros(kdim)?,
-                v_raw: gpu.zeros(vdim)?,
-                decay: gpu.zeros(config.gdp_v_heads)?,
-                beta: gpu.zeros(config.gdp_v_heads * config.gdp_num_householder)?,
-                gate: gpu.zeros(config.gdp_v_heads * config.gdp_v_head_dim)?,
-                output: gpu.zeros(config.gdp_v_heads * config.gdp_v_head_dim)?,
-                norm_weight: vector_control("gdp_o_norm.weight")?,
-                a_log: vector_control("gdp_a_log.weight")?,
-                dt_bias: vector_control("gdp_dt_bias.weight")?,
-            }));
+            if block.mixer == '*' {
+                let kv_width = config.num_key_value_heads * config.head_dim;
+                attention.push(Some(AttnState {
+                    q: gpu.zeros(config.num_attention_heads * config.head_dim)?,
+                    k: gpu.zeros(kv_width)?, v: gpu.zeros(kv_width)?,
+                    out: gpu.zeros(config.num_attention_heads * config.head_dim)?,
+                    cache_k: gpu.zeros(context * kv_width)?, cache_v: gpu.zeros(context * kv_width)?,
+                }));
+            } else { attention.push(None); }
         }
         Ok(Self {
             residual,
@@ -176,10 +189,8 @@ impl RequestState {
             moe_shared_out,
             moe_main_out,
             gdp,
+            attention,
             graphs: (0..weights.blocks.len()).map(|_| None).collect(),
-            expert_graphs: (0..weights.blocks.len())
-                .map(|_| (0..config.expert_count).map(|_| None).collect())
-                .collect(),
             position: 0,
             cache_mode,
         })
@@ -230,6 +241,18 @@ impl RequestState {
             copy_gdp!(norm_weight);
             copy_gdp!(a_log);
             copy_gdp!(dt_bias);
+        }
+        for (source, target) in self.attention.iter().zip(out.attention.iter_mut()) {
+            let (Some(source), Some(target)) = (source, target.as_mut()) else { continue; };
+            macro_rules! copy_attn {
+                ($name:ident) => { gpu.copy(&source.$name, &mut target.$name)?; };
+            }
+            copy_attn!(q);
+            copy_attn!(k);
+            copy_attn!(v);
+            copy_attn!(out);
+            copy_attn!(cache_k);
+            copy_attn!(cache_v);
         }
         Ok(out)
     }

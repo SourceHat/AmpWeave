@@ -189,6 +189,47 @@ __global__ void q2k_expert_down(float* out, const float* hidden, const uint64_t*
     if (lane == 0) out[token * latent_dim + row] = sum;
 }
 
+__global__ void attention_append_f16(__half* cache_k, __half* cache_v,
+                                     const float* k, const float* v, int pos, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    cache_k[pos * width + i] = __float2half_rn(k[i]);
+    cache_v[pos * width + i] = __float2half_rn(v[i]);
+}
+
+__global__ void mqa_attention(float* out, const float* q, const __half* cache_k,
+                              const __half* cache_v, int length, int heads, int kv_heads,
+                              int head_dim) {
+    const int head = blockIdx.x;
+    const int d = threadIdx.x;
+    if (head >= heads || d >= head_dim) return;
+    const int group = heads / kv_heads;
+    const int kv_head = head / group;
+    const float* qh = q + head * head_dim;
+    const int kv_width = kv_heads * head_dim;
+    const float scale = rsqrtf(float(head_dim));
+    float mx = -CUDART_INF_F;
+    for (int p = 0; p < length; ++p) {
+        float score = 0.0f;
+        const __half* kh = cache_k + p * kv_width + kv_head * head_dim;
+        for (int j = 0; j < head_dim; ++j)
+            score = fmaf(qh[j], __half2float(kh[j]), score);
+        mx = fmaxf(mx, score * scale);
+    }
+    float z = 0.0f;
+    float value = 0.0f;
+    for (int p = 0; p < length; ++p) {
+        float score = 0.0f;
+        const __half* kh = cache_k + p * kv_width + kv_head * head_dim;
+        for (int j = 0; j < head_dim; ++j)
+            score = fmaf(qh[j], __half2float(kh[j]), score);
+        const float w = expf(score * scale - mx);
+        z += w;
+        value = fmaf(w, __half2float(cache_v[p * kv_width + kv_head * head_dim + d]), value);
+    }
+    out[head * head_dim + d] = value / z;
+}
+
 __global__ void conv1d_silu(float* out, float* history, const float* input,
                             const float* weights, int channels, int taps) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
@@ -345,6 +386,28 @@ extern "C" int ampweave_mistral5_q2k_expert_down(cudaStream_t stream, float* out
         return cudaErrorInvalidValue;
     q2k_expert_down<<<dim3((latent_dim + 3) / 4, 1), 128, 0, stream>>>(
         out, hidden, ids, experts, weights, top, intermediate, latent_dim);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_attention_append_f16(cudaStream_t stream,
+    unsigned short* cache_k, unsigned short* cache_v, const float* k, const float* v,
+    int pos, int width) {
+    if (!stream || !cache_k || !cache_v || !k || !v || pos < 0 || width < 1)
+        return cudaErrorInvalidValue;
+    attention_append_f16<<<(width + Threads - 1) / Threads, Threads, 0, stream>>>(
+        reinterpret_cast<__half*>(cache_k), reinterpret_cast<__half*>(cache_v), k, v, pos, width);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_attention_f16(cudaStream_t stream, float* out,
+    const float* q, const unsigned short* cache_k, const unsigned short* cache_v,
+    int length, int heads, int kv_heads, int head_dim) {
+    if (!stream || !out || !q || !cache_k || !cache_v || length < 1 || heads < 1 ||
+        kv_heads < 1 || heads % kv_heads || head_dim < 1 || head_dim > 256)
+        return cudaErrorInvalidValue;
+    mqa_attention<<<heads, head_dim, 0, stream>>>(out, q,
+        reinterpret_cast<const __half*>(cache_k), reinterpret_cast<const __half*>(cache_v),
+        length, heads, kv_heads, head_dim);
     return cudaPeekAtLastError();
 }
 
