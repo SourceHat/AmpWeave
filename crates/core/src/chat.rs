@@ -648,6 +648,12 @@ impl ChatTokenizer {
             .to_vec())
     }
 
+    pub fn decode_text(&self, ids: &[u32]) -> Result<String> {
+        self.tokenizer
+            .decode(ids, false)
+            .map_err(|err| anyhow!("tokenizer decode: {err}"))
+    }
+
     pub fn encode_deepseek41_1214(
         &self,
         messages: &[Message],

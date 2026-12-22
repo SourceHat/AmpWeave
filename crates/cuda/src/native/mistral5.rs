@@ -6,6 +6,7 @@
 
 use super::{Gpu, gguf::PackedLinear};
 use ampweave_core::{
+    chat::ChatTokenizer,
     gguf::{
         Archive, WeightType,
         mistral5::{CacheMode, Config},
@@ -397,6 +398,8 @@ pub struct Runner {
     pub cache_mode: CacheMode,
     sand: Option<crate::native::nemosand::Runtime>,
     sand_tokens: Vec<u32>,
+    sand_recipient_tokenizer: Option<Arc<ChatTokenizer>>,
+    sand_donor_tokenizer: Option<Arc<ChatTokenizer>>,
     states: BTreeMap<RequestId, State>,
     saved: BTreeMap<SnapshotKey, State>,
     scratch: RefCell<CudaSlice<u16>>,
@@ -472,6 +475,8 @@ impl Runner {
         slots: usize,
         cache_mode: CacheMode,
         sand: Option<crate::native::nemosand::Runtime>,
+        sand_recipient_tokenizer: Option<Arc<ChatTokenizer>>,
+        sand_donor_tokenizer: Option<Arc<ChatTokenizer>>,
     ) -> Result<Self> {
         let weights = Weights::load(&gpu, archive)?;
         ensure!(context > 0 && context <= weights.config.context_length && slots > 0);
@@ -495,6 +500,8 @@ impl Runner {
             cache_mode,
             sand,
             sand_tokens: Vec::new(),
+            sand_recipient_tokenizer,
+            sand_donor_tokenizer,
             states: BTreeMap::new(),
             saved: BTreeMap::new(),
             scratch: RefCell::new(scratch),
@@ -635,14 +642,15 @@ impl Runner {
             // Its cross-tokenizer bridge is intentionally opt-in and uses the supplied
             // token IDs until a donor tokenizer is attached by the deployment layer.
             let sand = self.sand.as_mut().unwrap();
-            let delta = sand.inject(
-                &self.gpu,
-                &self.sand_tokens,
-                &read_x,
-                0.80,
-                0.05,
-                [0.0, 0.0, 1.0],
-            )?;
+            let donor_ids = if let (Some(recipient), Some(donor)) =
+                (&self.sand_recipient_tokenizer, &self.sand_donor_tokenizer)
+            {
+                let text = recipient.decode_text(&self.sand_tokens)?;
+                donor.encode(&text)?
+            } else {
+                self.sand_tokens.clone()
+            };
+            let delta = sand.inject(&self.gpu, &donor_ids, &read_x, 0.80, 0.05, [0.0, 0.0, 1.0])?;
             for stream in 0..wr.min(3) {
                 for d in 0..e {
                     state.residual[stream * e + d] += delta[stream * e + d];

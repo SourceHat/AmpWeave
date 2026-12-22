@@ -48,6 +48,8 @@ pub(super) struct Args {
     nemosand_engram: Option<PathBuf>,
     #[arg(long)]
     nemosand_adapter_dir: Option<PathBuf>,
+    #[arg(long)]
+    nemosand_donor_tokenizer_dir: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "true-hash")]
     nemosand_mode: NemoSandArg,
     #[arg(long, default_value_t = 42)]
@@ -111,6 +113,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let sand_map = args.nemosand_token_map.clone();
     let sand_file = args.nemosand_engram.clone();
     let sand_adapter = args.nemosand_adapter_dir.clone();
+    let sand_donor_tokenizer_dir = args.nemosand_donor_tokenizer_dir.clone();
     let sand_mode = match args.nemosand_mode {
         NemoSandArg::TrueHash => ampweave_cuda::native::nemosand::Mode::TrueHash,
         NemoSandArg::ShuffledHash => ampweave_cuda::native::nemosand::Mode::ShuffledHash,
@@ -123,7 +126,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         args.model_alias,
         args.max_context,
         fingerprint,
-        chat,
+        chat.clone(),
         move |chat, rx, metrics| {
             metrics.report_startup(StartupStage::Weights, None);
             let gpu = Gpu::open_ampweave(&uuid)?;
@@ -140,7 +143,21 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 }
                 _ => None,
             };
-            let model = Runner::load(gpu, &archive, context, slots, cache_mode, sand)?;
+            let donor = sand_donor_tokenizer_dir
+                .as_ref()
+                .map(|dir| ChatTokenizer::load(dir))
+                .transpose()?
+                .map(Arc::new);
+            let model = Runner::load(
+                gpu,
+                &archive,
+                context,
+                slots,
+                cache_mode,
+                sand,
+                Some(chat.clone()),
+                donor,
+            )?;
             metrics.report_startup(StartupStage::Warmup, None);
             worker::run(model, &chat, &[], scheduler, rx, metrics)
         },
