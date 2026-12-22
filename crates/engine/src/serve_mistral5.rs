@@ -13,7 +13,7 @@ pub(super) struct Args {
     #[arg(long)]
     model_file: PathBuf,
     #[arg(long)]
-    tokenizer_dir: PathBuf,
+    tokenizer_dir: Option<PathBuf>,
     #[arg(long)]
     device: String,
     #[arg(long)]
@@ -64,7 +64,10 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let archive = Arc::new(Archive::open(&args.model_file)?);
     let config = archive.mistral5_config()?;
     let fingerprint = sha256(&serde_json::to_vec(&(archive.digest()?, &config))?);
-    let chat = Arc::new(ChatTokenizer::load_mistral5(&args.tokenizer_dir)?);
+    let chat = Arc::new(match args.tokenizer_dir {
+        Some(dir) => ChatTokenizer::load_mistral5(&dir)?,
+        None => ChatTokenizer::load_mistral5_gguf(&archive)?,
+    });
     let mut scheduler = Scheduler::new_paged_recurrent(
         args.kv_tokens,
         args.max_running,

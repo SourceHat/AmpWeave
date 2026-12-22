@@ -5,7 +5,15 @@ use minijinja::{Environment, context, value::Kwargs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
-use tokenizers::Tokenizer;
+use tokenizers::{
+    AddedToken, SplitDelimiterBehavior, Tokenizer,
+    models::bpe::{BPE, Vocab},
+    pre_tokenizers::{
+        byte_level::ByteLevel,
+        sequence::Sequence,
+        split::{Split, SplitPattern},
+    },
+};
 
 pub mod deepseek41;
 pub mod hy4;
@@ -231,6 +239,83 @@ impl ChatTokenizer {
 
     pub fn load_mistral5(dir: &Path) -> Result<Self> {
         Self::load_inner(dir, ChatStyle::Mistral5, None)
+    }
+
+    /// Build the Mistral tokenizer directly from GGUF's embedded vocabulary.
+    /// This keeps a native deployment independent of a Python tokenizer package.
+    pub fn load_mistral5_gguf(archive: &crate::gguf::Archive) -> Result<Self> {
+        ensure!(
+            archive.string("tokenizer.ggml.pre")?.as_deref() == Some("tekken"),
+            "expected Tekken tokenizer"
+        );
+        let words = archive.strings("tokenizer.ggml.tokens")?;
+        let merges = archive
+            .strings("tokenizer.ggml.merges")?
+            .into_iter()
+            .map(|line| {
+                let (a, b) = line.split_once(' ').context("invalid Mistral BPE merge")?;
+                Ok((a.to_owned(), b.to_owned()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let vocab: Vocab = words
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        ensure!(
+            vocab.len() == words.len(),
+            "duplicate Mistral vocabulary entry"
+        );
+        let model = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .build()
+            .map_err(|e| anyhow!("Mistral BPE: {e}"))?;
+        let mut tokenizer = Tokenizer::new(model);
+        let split = Split::new(SplitPattern::Regex(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+".to_owned()), SplitDelimiterBehavior::Isolated, false).map_err(|e| anyhow!("Mistral pre-tokenizer: {e}"))?;
+        tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![
+            split.into(),
+            ByteLevel::new(false, false, false).into(),
+        ])));
+        let controls = [
+            "[INST]",
+            "[/INST]",
+            "[SYSTEM_PROMPT]",
+            "[/SYSTEM_PROMPT]",
+            "[THINK]",
+            "[/THINK]",
+            "[TOOL_CALLS]",
+            "[TOOL_RESULTS]",
+            "[/TOOL_RESULTS]",
+        ]
+        .into_iter()
+        .filter(|t| words.iter().any(|word| word == t))
+        .map(|t| AddedToken::from(t, true))
+        .collect::<Vec<_>>();
+        tokenizer.add_special_tokens(&controls);
+        let mut env = Environment::new();
+        env.add_function(
+            "raise_exception",
+            |message: String| -> std::result::Result<String, minijinja::Error> {
+                Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    message,
+                ))
+            },
+        );
+        env.add_template_owned("chat", MISTRAL5_TEMPLATE.to_owned())?;
+        let raw = serde_json::to_vec(&(words, archive.strings("tokenizer.ggml.merges")?))?;
+        Ok(Self {
+            text_boundaries: TextBoundaries::detect(&tokenizer, &raw),
+            byte_pieces: BytePieces::load(&tokenizer),
+            tokenizer,
+            literal_tokenizer: None,
+            env,
+            tokenizer_sha256: sha256(&raw),
+            template_sha256: sha256(MISTRAL5_TEMPLATE.as_bytes()),
+            style: ChatStyle::Mistral5,
+            reasoning_vision: None,
+            vision: None,
+        })
     }
 
     pub fn load_inkling_gguf(dir: &Path, archive: &crate::gguf::Archive) -> Result<Self> {

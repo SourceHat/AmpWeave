@@ -130,10 +130,12 @@ impl WeightType {
 /// directly; this helper intentionally serves as a correctness oracle.
 pub fn decode_mxfp4(bytes: &[u8]) -> Result<Vec<f32>> {
     const VALUES: [f32; 16] = [
-        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
     ];
-    ensure!(bytes.len().is_multiple_of(17), "MXFP4 payload is not block aligned");
+    ensure!(
+        bytes.len().is_multiple_of(17),
+        "MXFP4 payload is not block aligned"
+    );
     let mut out = Vec::with_capacity(bytes.len() / 17 * 32);
     for block in bytes.chunks_exact(17) {
         let scale = if block[0] == 0 {
@@ -226,7 +228,7 @@ impl Archive {
         Ok(Some(String::from_utf8(out)?))
     }
 
-    pub(crate) fn strings(&self, key: &str) -> Result<Vec<String>> {
+    pub fn strings(&self, key: &str) -> Result<Vec<String>> {
         let v = self
             .index
             .metadata
