@@ -13,6 +13,9 @@ Mistral chat style, and the `serve-mistral5` command. It has no GPU UUIDs,
 Meshify paths, or fixed concurrency policy and has no DwarfStar dependency.
 The native path still needs tokenizer-ID parity, vision/MTP, batched prefill
 optimization and direct greedy parity before either Meshify profile is promoted.
+NemoSand sidecar primitives and four disabled experimental Meshify records now
+exist, but their donor-tokenizer bridge and benchmark qualification remain
+explicitly experimental.
 
 # AmpWeave development handoff
 

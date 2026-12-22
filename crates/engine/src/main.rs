@@ -82,6 +82,15 @@ enum MistralCacheMode {
     Fp8KvFp16Dsa,
 }
 
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum NemoSandMode {
+    #[value(name = "true-hash")]
+    TrueHash,
+    #[value(name = "shuffled-hash")]
+    ShuffledHash,
+}
+
 impl MistralCacheMode {
     fn core(self) -> ampweave_core::gguf::mistral5::CacheMode {
         use ampweave_core::gguf::mistral5::CacheMode;
@@ -168,6 +177,22 @@ enum Command {
     InspectMistral5 {
         #[arg(long)]
         file: PathBuf,
+    },
+    /// Validate a NemoSand Engram sidecar and print its hash geometry.
+    #[cfg(feature = "native")]
+    InspectNemoSand {
+        #[arg(long)]
+        meta: PathBuf,
+        #[arg(long)]
+        token_map: PathBuf,
+        #[arg(long)]
+        engram: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        slot: usize,
+        #[arg(long, value_enum, default_value = "true-hash")]
+        mode: NemoSandMode,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
     },
     /// Plan Mistral 5 cache and prefill memory from GGUF geometry.
     PlanMistral5Memory {
@@ -713,6 +738,28 @@ async fn main() -> Result<()> {
                     "tensor_inventory": archive.mistral5_tensor_inventory(&config)?,
                     "report": archive.report()?,
                 }))?
+            );
+        }
+        #[cfg(feature = "native")]
+        Command::InspectNemoSand {
+            meta,
+            token_map,
+            engram,
+            slot,
+            mode,
+            seed,
+        } => {
+            let mode = match mode {
+                NemoSandMode::TrueHash => ampweave_cuda::native::nemosand::Mode::TrueHash,
+                NemoSandMode::ShuffledHash => ampweave_cuda::native::nemosand::Mode::ShuffledHash,
+            };
+            let sidecar = ampweave_cuda::native::nemosand::Sidecar::open(
+                meta, token_map, engram, mode, seed,
+            )?;
+            let rows = sidecar.row_ids(&[0, 1, 2, 3, 4, 5, 6, 7], slot)?;
+            println!(
+                "{}",
+                serde_json::json!({"path":sidecar.path(),"rows":sidecar.row_count(),"sample_row_ids":rows})
             );
         }
         Command::PlanMistral5Memory {

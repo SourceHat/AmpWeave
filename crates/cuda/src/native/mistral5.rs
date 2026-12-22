@@ -395,6 +395,8 @@ pub struct Runner {
     pub context: usize,
     pub slots: usize,
     pub cache_mode: CacheMode,
+    sand: Option<crate::native::nemosand::Runtime>,
+    sand_tokens: Vec<u32>,
     states: BTreeMap<RequestId, State>,
     saved: BTreeMap<SnapshotKey, State>,
     scratch: RefCell<CudaSlice<u16>>,
@@ -469,6 +471,7 @@ impl Runner {
         context: usize,
         slots: usize,
         cache_mode: CacheMode,
+        sand: Option<crate::native::nemosand::Runtime>,
     ) -> Result<Self> {
         let weights = Weights::load(&gpu, archive)?;
         ensure!(context > 0 && context <= weights.config.context_length && slots > 0);
@@ -490,6 +493,8 @@ impl Runner {
             context,
             slots,
             cache_mode,
+            sand,
+            sand_tokens: Vec::new(),
             states: BTreeMap::new(),
             saved: BTreeMap::new(),
             scratch: RefCell::new(scratch),
@@ -600,7 +605,12 @@ impl Runner {
             .collect())
     }
 
-    fn block_forward(&self, state: &mut State, b: &BlockWeights, _x: &[f32]) -> Result<Vec<f32>> {
+    fn block_forward(
+        &mut self,
+        state: &mut State,
+        b: &BlockWeights,
+        _x: &[f32],
+    ) -> Result<Vec<f32>> {
         let e = self.weights.config.hidden_size;
         let wr = self.weights.config.wide_residual_count;
         let read = self.vector(b.vector(if b.mixer == '*' || b.mixer == 'M' {
@@ -618,6 +628,25 @@ impl Runner {
             let w = sigmoid(*read.get(k).unwrap_or(&0.0));
             for d in 0..e {
                 read_x[d] += w * state.residual[k * e + d];
+            }
+        }
+        if (b.index == 1 || b.index == 14) && self.sand.is_some() {
+            // The experimental sidecar is injected into the early residual streams.
+            // Its cross-tokenizer bridge is intentionally opt-in and uses the supplied
+            // token IDs until a donor tokenizer is attached by the deployment layer.
+            let sand = self.sand.as_mut().unwrap();
+            let delta = sand.inject(
+                &self.gpu,
+                &self.sand_tokens,
+                &read_x,
+                0.80,
+                0.05,
+                [0.0, 0.0, 1.0],
+            )?;
+            for stream in 0..wr.min(3) {
+                for d in 0..e {
+                    state.residual[stream * e + d] += delta[stream * e + d];
+                }
             }
         }
         let norm = self.vector(b.vector(norm_name)?)?;
@@ -890,7 +919,10 @@ impl Runner {
         Ok(out)
     }
 
-    fn token(&self, state: &mut State, token: u32) -> Result<Vec<f32>> {
+    fn token(&mut self, state: &mut State, token: u32) -> Result<Vec<f32>> {
+        // Runner owns one causal token history for the experimental sidecar.
+        // Production Mistral execution does not consult it when the option is absent.
+        self.sand_tokens.push(token);
         let emb = self.embedding(token)?;
         if state.position == 0 {
             for r in state
@@ -900,7 +932,10 @@ impl Runner {
                 r.copy_from_slice(&emb);
             }
         }
-        for b in &self.weights.blocks {
+        for index in 0..self.weights.blocks.len() {
+            // The immutable weight archive is never mutated; this keeps the
+            // optional experimental sidecar state mutable during the walk.
+            let b = unsafe { &*self.weights.blocks.as_ptr().add(index) };
             let _ = self.block_forward(state, b, &emb)?;
         }
         let e = self.weights.config.hidden_size;
