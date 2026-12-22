@@ -97,6 +97,57 @@ __global__ void conv1d_silu(float* out, float* history, const float* input,
         history[(history_taps - 1) * channels + channel] = input[channel];
     }
 }
+
+__device__ float softplus_m5(float value) {
+    if (value > 20.0f) return value;
+    if (value < -20.0f) return expf(value);
+    return log1pf(expf(value));
+}
+
+__global__ void gdp_scan_one(float* out, float* state, const float* q, const float* k,
+                             const float* v, const float* decay, const float* beta,
+                             const float* a_log, const float* dt_bias, int q_heads,
+                             int v_heads, int q_dim, int v_dim, int householder,
+                             float decay_lower_bound) {
+    const int head = blockIdx.x;
+    const int column = threadIdx.x;
+    if (head >= v_heads || column >= v_dim) return;
+    const int q_head = head / (v_heads / q_heads);
+    float s[128];
+    for (int i = 0; i < q_dim; ++i)
+        s[i] = state[(head * q_dim + i) * v_dim + column];
+    float log_decay = -expf(a_log[head]) * softplus_m5(decay[head] + dt_bias[head]);
+    if (log_decay < decay_lower_bound) log_decay = decay_lower_bound;
+    const float keep = expf(log_decay);
+    for (int i = 0; i < q_dim; ++i) s[i] *= keep;
+    for (int u = 0; u < householder; ++u) {
+        float norm = 0.0f;
+        for (int i = 0; i < q_dim; ++i) {
+            const float value = k[(q_head * householder + u) * q_dim + i];
+            norm = fmaf(value, value, norm);
+        }
+        norm = rsqrtf(norm + 1e-6f);
+        float predicted = 0.0f;
+        for (int i = 0; i < q_dim; ++i)
+            predicted += s[i] * k[(q_head * householder + u) * q_dim + i] * norm;
+        const float gain = 1.0f / (1.0f + expf(-beta[head * householder + u]));
+        const float delta = (v[(head * householder + u) * v_dim + column] - predicted) * gain;
+        for (int i = 0; i < q_dim; ++i)
+            s[i] += k[(q_head * householder + u) * q_dim + i] * norm * delta;
+    }
+    float q_norm = 0.0f;
+    for (int i = 0; i < q_dim; ++i) {
+        const float value = q[q_head * q_dim + i];
+        q_norm = fmaf(value, value, q_norm);
+    }
+    q_norm = rsqrtf(q_norm + 1e-6f) * rsqrtf(float(q_dim));
+    float result = 0.0f;
+    for (int i = 0; i < q_dim; ++i)
+        result += s[i] * q[q_head * q_dim + i] * q_norm;
+    out[head * v_dim + column] = result;
+    for (int i = 0; i < q_dim; ++i)
+        state[(head * q_dim + i) * v_dim + column] = s[i];
+}
 }
 
 extern "C" int ampweave_mistral5_wide_read_rms(cudaStream_t stream, float* out,
@@ -139,5 +190,17 @@ extern "C" int ampweave_mistral5_conv1d_silu(cudaStream_t stream, float* out,
         return cudaErrorInvalidValue;
     conv1d_silu<<<(channels + Threads - 1) / Threads, Threads, 0, stream>>>(
         out, history, input, weights, channels, taps);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_gdp_scan(cudaStream_t stream, float* out, float* state,
+    const float* q, const float* k, const float* v, const float* decay, const float* beta,
+    const float* a_log, const float* dt_bias, int q_heads, int v_heads, int q_dim,
+    int v_dim, int householder, float decay_lower_bound) {
+    if (!stream || !out || !state || !q || !k || !v || !decay || !beta || !a_log || !dt_bias ||
+        q_heads < 1 || v_heads < 1 || q_dim < 1 || q_dim > 128 || v_dim < 1 || householder < 1)
+        return cudaErrorInvalidValue;
+    gdp_scan_one<<<v_heads, v_dim, 0, stream>>>(out, state, q, k, v, decay, beta,
+        a_log, dt_bias, q_heads, v_heads, q_dim, v_dim, householder, decay_lower_bound);
     return cudaPeekAtLastError();
 }

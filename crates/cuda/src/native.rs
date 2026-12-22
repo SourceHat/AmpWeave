@@ -119,6 +119,24 @@ unsafe extern "C" {
         channels: i32,
         taps: i32,
     ) -> i32;
+    fn ampweave_mistral5_gdp_scan(
+        stream: Ptr,
+        out: Ptr,
+        state: Ptr,
+        q: Const,
+        k: Const,
+        v: Const,
+        decay: Const,
+        beta: Const,
+        a_log: Const,
+        dt_bias: Const,
+        q_heads: i32,
+        v_heads: i32,
+        q_dim: i32,
+        v_dim: i32,
+        householder: i32,
+        decay_lower_bound: f32,
+    ) -> i32;
     fn ampweave_glm5_draft_join(
         stream: Ptr,
         first: Const,
@@ -706,6 +724,38 @@ impl Gpu {
                 )
             },
             "Mistral GDP convolution",
+        )
+    }
+
+    pub(crate) fn mistral5_gdp_scan(
+        &self,
+        out: &mut CudaSlice<f32>,
+        state: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        decay: &CudaSlice<f32>,
+        beta: &CudaSlice<f32>,
+        a_log: &CudaSlice<f32>,
+        dt_bias: &CudaSlice<f32>,
+        q_heads: usize,
+        v_heads: usize,
+        q_dim: usize,
+        v_dim: usize,
+        householder: usize,
+        decay_lower_bound: f32,
+    ) -> Result<()> {
+        ensure!(out.len() >= v_heads * v_dim && state.len() >= v_heads * q_dim * v_dim);
+        status(
+            unsafe {
+                ampweave_mistral5_gdp_scan(
+                    self.raw(), self.write(out), self.write(state), self.read(q), self.read(k),
+                    self.read(v), self.read(decay), self.read(beta), self.read(a_log),
+                    self.read(dt_bias), q_heads.try_into()?, v_heads.try_into()?, q_dim.try_into()?,
+                    v_dim.try_into()?, householder.try_into()?, decay_lower_bound,
+                )
+            },
+            "Mistral GDP scan",
         )
     }
 

@@ -102,4 +102,8 @@ int ampweave_mistral5_rms_f32(cudaStream_t, float* out, const float* x,
 int ampweave_mistral5_sqrelu(cudaStream_t, float* values, int count, float clamp);
 int ampweave_mistral5_conv1d_silu(cudaStream_t, float* out, float* history,
                   const float* input, const float* weights, int channels, int taps);
+int ampweave_mistral5_gdp_scan(cudaStream_t, float* out, float* state, const float* q,
+                  const float* k, const float* v, const float* decay, const float* beta,
+                  const float* a_log, const float* dt_bias, int q_heads, int v_heads,
+                  int q_dim, int v_dim, int householder, float decay_lower_bound);
 }
