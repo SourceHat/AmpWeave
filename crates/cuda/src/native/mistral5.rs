@@ -897,7 +897,7 @@ impl Clone for State {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_pattern;
+    use super::{CacheMode, KvCache, parse_pattern};
 
     #[test]
     fn parses_hybrid_markers_and_e_suffix() {
@@ -911,5 +911,25 @@ mod tests {
                 (4, '-', false)
             ]
         );
+    }
+
+    #[test]
+    fn kv_cache_round_trips_selected_precisions() {
+        for mode in [CacheMode::F32, CacheMode::F16, CacheMode::Fp8KvFp16Dsa] {
+            let mut cache = KvCache::new(mode, 4, 2);
+            cache.push(&[0.25, -1.5, 2.0, 0.0]);
+            cache.push(&[1.0, 0.5, -0.75, 3.0]);
+            let row = cache.row(1);
+            let tolerance = if mode == CacheMode::Fp8KvFp16Dsa {
+                0.03
+            } else {
+                0.002
+            };
+            assert!(
+                row.iter()
+                    .zip([1.0, 0.5, -0.75, 3.0])
+                    .all(|(a, b)| (*a - b).abs() <= tolerance)
+            );
+        }
     }
 }
