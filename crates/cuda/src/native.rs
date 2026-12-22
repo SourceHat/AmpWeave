@@ -1,7 +1,7 @@
 use crate::{INKLING_ARCHS, check_released};
 use anyhow::{Context, Result, bail, ensure};
 use cudarc::driver::{
-    CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, ValidAsZeroBits,
+    CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, ValidAsZeroBits,
     result, sys,
 };
 use std::{
@@ -36,6 +36,7 @@ pub mod mimo;
 pub mod mimo_attention;
 pub mod minimax_h3;
 pub mod mistral5;
+pub(crate) mod mistral5_device;
 pub mod nemosand;
 mod page_runs;
 mod prompt_lookup;
@@ -110,6 +111,18 @@ unsafe extern "C" {
         eps: f32,
     ) -> i32;
     fn ampweave_mistral5_sqrelu(stream: Ptr, values: Ptr, count: i32, clamp: f32) -> i32;
+    fn ampweave_mistral5_f32_to_f16(stream: Ptr, input: Const, output: Ptr, count: i32) -> i32;
+    fn ampweave_mistral5_f16_to_f32(stream: Ptr, input: Const, output: Ptr, count: i32) -> i32;
+    fn ampweave_mistral5_silu_mul(stream: Ptr, values: Ptr, gate: Const, count: i32) -> i32;
+    fn ampweave_mistral5_axpy(stream: Ptr, output: Ptr, input: Const, scale: f32, count: i32) -> i32;
+    fn ampweave_mistral5_grouped_rms(
+        stream: Ptr,
+        values: Ptr,
+        weight: Const,
+        groups: i32,
+        width: i32,
+        eps: f32,
+    ) -> i32;
     fn ampweave_mistral5_conv1d_silu(
         stream: Ptr,
         out: Ptr,
@@ -706,6 +719,95 @@ impl Gpu {
         )
     }
 
+    pub(crate) fn mistral5_f32_to_f16(
+        &self,
+        input: &CudaSlice<f32>,
+        output: &mut CudaSlice<u16>,
+        count: usize,
+    ) -> Result<()> {
+        ensure!(count > 0 && input.len() >= count && output.len() >= count);
+        status(
+            unsafe {
+                ampweave_mistral5_f32_to_f16(
+                    self.raw(), self.read(input), self.write(output), count.try_into()?,
+                )
+            },
+            "Mistral FP32 to FP16 conversion",
+        )
+    }
+
+    pub(crate) fn mistral5_f16_to_f32(
+        &self,
+        input: &CudaSlice<u16>,
+        output: &mut CudaSlice<f32>,
+        count: usize,
+    ) -> Result<()> {
+        ensure!(count > 0 && input.len() >= count && output.len() >= count);
+        status(
+            unsafe {
+                ampweave_mistral5_f16_to_f32(
+                    self.raw(), self.read(input), self.write(output), count.try_into()?,
+                )
+            },
+            "Mistral FP16 to FP32 conversion",
+        )
+    }
+
+    pub(crate) fn mistral5_silu_mul(
+        &self,
+        values: &mut CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        count: usize,
+    ) -> Result<()> {
+        ensure!(count > 0 && values.len() >= count && gate.len() >= count);
+        status(
+            unsafe {
+                ampweave_mistral5_silu_mul(
+                    self.raw(), self.write(values), self.read(gate), count.try_into()?,
+                )
+            },
+            "Mistral SiLU gate",
+        )
+    }
+
+    pub(crate) fn mistral5_axpy(
+        &self,
+        output: &mut CudaSlice<f32>,
+        input: &CudaSlice<f32>,
+        scale: f32,
+        count: usize,
+    ) -> Result<()> {
+        ensure!(count > 0 && output.len() >= count && input.len() >= count);
+        status(
+            unsafe {
+                ampweave_mistral5_axpy(
+                    self.raw(), self.write(output), self.read(input), scale, count.try_into()?,
+                )
+            },
+            "Mistral scaled residual accumulation",
+        )
+    }
+
+    pub(crate) fn mistral5_grouped_rms(
+        &self,
+        values: &mut CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        groups: usize,
+        width: usize,
+        eps: f32,
+    ) -> Result<()> {
+        ensure!(groups > 0 && width > 0 && values.len() >= groups * width && weight.len() >= groups * width);
+        status(
+            unsafe {
+                ampweave_mistral5_grouped_rms(
+                    self.raw(), self.write(values), self.read(weight), groups.try_into()?,
+                    width.try_into()?, eps,
+                )
+            },
+            "Mistral grouped RMSNorm",
+        )
+    }
+
     pub(crate) fn mistral5_conv1d_silu(
         &self,
         out: &mut CudaSlice<f32>,
@@ -809,6 +911,14 @@ impl Gpu {
         Ok(self.stream.memcpy_dtod(src, dst)?)
     }
 
+    pub(crate) fn copy_view<T: DeviceRepr>(
+        &self,
+        src: &impl DevicePtr<T>,
+        dst: &mut impl DevicePtrMut<T>,
+    ) -> Result<()> {
+        Ok(self.stream.memcpy_dtod(src, dst)?)
+    }
+
     pub fn upload<T: DeviceRepr>(&self, values: &[T]) -> Result<CudaSlice<T>> {
         Ok(self.stream.clone_htod(values)?)
     }
@@ -897,6 +1007,24 @@ impl Gpu {
             "CUDA buffer size overflow"
         );
         Ok(self.stream.alloc_zeros(len)?)
+    }
+
+    pub(crate) fn clear<T: DeviceRepr + ValidAsZeroBits>(&self, slice: &mut impl DevicePtrMut<T>) -> Result<()> {
+        Ok(self.stream.memset_zeros(slice)?)
+    }
+
+    pub(crate) fn capture(&self, record: impl FnOnce() -> Result<()>) -> Result<Option<CudaGraph>> {
+        if self.stream.capture_status()? != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+            return Ok(None);
+        }
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let emitted = record();
+        let captured = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        emitted?;
+        let Some(graph) = captured? else { return Ok(None); };
+        graph.upload()?;
+        Ok(Some(graph))
     }
 
     /// Allocate scratch that will be fully written on this stream before any read.

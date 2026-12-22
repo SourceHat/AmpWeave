@@ -82,6 +82,46 @@ __global__ void sqrelu(float* values, int count, float clamp) {
     }
 }
 
+__global__ void f32_to_f16(const float* input, __half* output, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x)
+        output[i] = __float2half_rn(input[i]);
+}
+
+__global__ void f16_to_f32(const __half* input, float* output, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x)
+        output[i] = __half2float(input[i]);
+}
+
+__global__ void silu_mul(float* values, const float* gate, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x) {
+        const float g = gate[i];
+        values[i] *= g / (1.0f + expf(-g));
+    }
+}
+
+__global__ void axpy(float* output, const float* input, float scale, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x)
+        output[i] = fmaf(input[i], scale, output[i]);
+}
+
+__global__ void grouped_rms(float* values, const float* weight, int groups,
+                            int width, float eps) {
+    const int group = blockIdx.x;
+    if (group >= groups) return;
+    const int base = group * width;
+    __shared__ float partial[8];
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        sum = fmaf(values[base + i], values[base + i], sum);
+    const float inverse = rsqrtf(block_sum(sum, partial) / float(width) + eps);
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        values[base + i] *= inverse * weight[base + i];
+}
+
 __global__ void conv1d_silu(float* out, float* history, const float* input,
                             const float* weights, int channels, int taps) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
@@ -181,6 +221,43 @@ extern "C" int ampweave_mistral5_sqrelu(cudaStream_t stream, float* values,
     if (!stream || !values || count < 1)
         return cudaErrorInvalidValue;
     sqrelu<<<(count + Threads - 1) / Threads, Threads, 0, stream>>>(values, count, clamp);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_f32_to_f16(cudaStream_t stream, const float* input,
+    unsigned short* output, int count) {
+    if (!stream || !input || !output || count < 1) return cudaErrorInvalidValue;
+    f32_to_f16<<<(count + Threads - 1) / Threads, Threads, 0, stream>>>(input,
+        reinterpret_cast<__half*>(output), count);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_f16_to_f32(cudaStream_t stream, const unsigned short* input,
+    float* output, int count) {
+    if (!stream || !input || !output || count < 1) return cudaErrorInvalidValue;
+    f16_to_f32<<<(count + Threads - 1) / Threads, Threads, 0, stream>>>(
+        reinterpret_cast<const __half*>(input), output, count);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_silu_mul(cudaStream_t stream, float* values,
+    const float* gate, int count) {
+    if (!stream || !values || !gate || count < 1) return cudaErrorInvalidValue;
+    silu_mul<<<(count + Threads - 1) / Threads, Threads, 0, stream>>>(values, gate, count);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_axpy(cudaStream_t stream, float* output,
+    const float* input, float scale, int count) {
+    if (!stream || !output || !input || count < 1) return cudaErrorInvalidValue;
+    axpy<<<(count + Threads - 1) / Threads, Threads, 0, stream>>>(output, input, scale, count);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_grouped_rms(cudaStream_t stream, float* values,
+    const float* weight, int groups, int width, float eps) {
+    if (!stream || !values || !weight || groups < 1 || width < 1) return cudaErrorInvalidValue;
+    grouped_rms<<<groups, Threads, 0, stream>>>(values, weight, groups, width, eps);
     return cudaPeekAtLastError();
 }
 

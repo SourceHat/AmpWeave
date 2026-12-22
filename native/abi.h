@@ -100,6 +100,12 @@ int ampweave_mistral5_wide_write(cudaStream_t, float* residual, const float* val
 int ampweave_mistral5_rms_f32(cudaStream_t, float* out, const float* x,
                   const float* weight, int width, float eps);
 int ampweave_mistral5_sqrelu(cudaStream_t, float* values, int count, float clamp);
+int ampweave_mistral5_f32_to_f16(cudaStream_t, const float* input, unsigned short* output, int count);
+int ampweave_mistral5_f16_to_f32(cudaStream_t, const unsigned short* input, float* output, int count);
+int ampweave_mistral5_silu_mul(cudaStream_t, float* values, const float* gate, int count);
+int ampweave_mistral5_axpy(cudaStream_t, float* output, const float* input, float scale, int count);
+int ampweave_mistral5_grouped_rms(cudaStream_t, float* values, const float* weight,
+    int groups, int width, float eps);
 int ampweave_mistral5_conv1d_silu(cudaStream_t, float* out, float* history,
                   const float* input, const float* weights, int channels, int taps);
 int ampweave_mistral5_gdp_scan(cudaStream_t, float* out, float* state, const float* q,

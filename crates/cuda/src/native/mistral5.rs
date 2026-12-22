@@ -4,7 +4,7 @@
 //! is described by `ampweave_core::gguf::mistral5`; model-specific deployment
 //! policy belongs to callers, not this public engine.
 
-use super::{Gpu, gguf::PackedLinear};
+use super::{Gpu, gguf::PackedLinear, mistral5_device::RequestState};
 use ampweave_core::{
     chat::ChatTokenizer,
     gguf::{
@@ -62,7 +62,7 @@ impl Matrix {
         }
     }
 
-    fn dense_f32(&self, gpu: &Gpu) -> Result<Vec<f32>> {
+    pub(crate) fn dense_f32(&self, gpu: &Gpu) -> Result<Vec<f32>> {
         let Self::Dense(_, _, _, values) = self else {
             anyhow::bail!("expected dense Mistral control matrix")
         };
@@ -81,6 +81,9 @@ pub struct BlockWeights {
     // Control vectors are consumed by the CPU reference path. Keeping a host
     // copy avoids a synchronous device download on every token.
     pub vectors: BTreeMap<String, Vec<f32>>,
+    /// Device copies used by the native graph. Host vectors remain for the
+    /// reference/diagnostic path and serialization-free scheduler logic.
+    pub device_vectors: BTreeMap<String, CudaSlice<f32>>,
     pub expert_up: Option<Vec<Matrix>>,
     pub expert_down: Option<Vec<Matrix>>,
 }
@@ -109,6 +112,8 @@ pub struct Weights {
     pub output: Matrix,
     pub output_wide_read: Vec<f32>,
     pub output_norm: Vec<f32>,
+    pub output_wide_read_device: CudaSlice<f32>,
+    pub output_norm_device: CudaSlice<f32>,
     pub blocks: Vec<BlockWeights>,
     pub mtp: BTreeMap<String, Matrix>,
     pub mtp_vectors: BTreeMap<String, Vec<f32>>,
@@ -263,12 +268,17 @@ impl Weights {
                     matrices.insert(suffix.to_owned(), load_matrix(gpu, archive, name)?);
                 }
             }
+            let device_vectors = vectors
+                .iter()
+                .map(|(name, values)| Ok((name.clone(), gpu.upload(values)?)))
+                .collect::<Result<_>>()?;
             blocks.push(BlockWeights {
                 index,
                 mixer,
                 routed_ffn,
                 matrices,
                 vectors,
+                device_vectors,
                 expert_up,
                 expert_down,
             });
@@ -288,6 +298,8 @@ impl Weights {
             }
         }
         gpu.synchronize()?;
+        let output_wide_read_device = gpu.upload(&output_wide_read)?;
+        let output_norm_device = gpu.upload(&output_norm)?;
         Ok(Arc::new(Self {
             config,
             vocab_size,
@@ -295,6 +307,8 @@ impl Weights {
             output,
             output_wide_read,
             output_norm,
+            output_wide_read_device,
+            output_norm_device,
             blocks,
             mtp,
             mtp_vectors,
@@ -401,6 +415,7 @@ pub struct Runner {
     sand_recipient_tokenizer: Option<Arc<ChatTokenizer>>,
     sand_donor_tokenizer: Option<Arc<ChatTokenizer>>,
     states: BTreeMap<RequestId, State>,
+    device_states: BTreeMap<RequestId, RequestState>,
     saved: BTreeMap<SnapshotKey, State>,
     scratch: RefCell<CudaSlice<u16>>,
     input_scratch: RefCell<CudaSlice<u16>>,
@@ -506,6 +521,8 @@ impl Runner {
             .iter()
             .flat_map(|b| b.matrices.values())
             .chain(weights.mtp.values())
+            .chain(std::iter::once(&weights.embedding))
+            .chain(std::iter::once(&weights.output))
             .map(Matrix::output)
             .max()
             .unwrap_or(1);
@@ -523,6 +540,7 @@ impl Runner {
             sand_recipient_tokenizer,
             sand_donor_tokenizer,
             states: BTreeMap::new(),
+            device_states: BTreeMap::new(),
             saved: BTreeMap::new(),
             scratch: RefCell::new(scratch),
             input_scratch: RefCell::new(input_scratch),
@@ -1011,6 +1029,362 @@ impl Runner {
         self.project(&self.weights.output, &norm)
     }
 
+    fn device_project(
+        &self,
+        device: &mut RequestState,
+        matrix: &Matrix,
+        input: DeviceInput,
+        input_len: usize,
+    ) -> Result<()> {
+        let source = match input {
+            DeviceInput::Normalized => &device.normalized,
+            DeviceInput::Projection => &device.projection,
+            DeviceInput::MoeLatent => &device.moe_latent,
+            DeviceInput::MoeHidden => &device.moe_hidden,
+            DeviceInput::MoeSharedHidden => &device.moe_shared_hidden,
+        };
+        ensure!(
+            input_len == matrix.input() && source.len() >= input_len,
+            "device projection input mismatch: requested {input_len}, matrix expects {}, source has {}",
+            matrix.input(),
+            source.len()
+        );
+        self.gpu
+            .mistral5_f32_to_f16(source, &mut device.f16_input, input_len)?;
+        matrix.apply(
+            &self.gpu,
+            &device.f16_input,
+            &mut device.projection,
+            1,
+            &mut self.scratch.borrow_mut(),
+        )
+    }
+
+    fn device_vector<'a>(&self, b: &'a BlockWeights, name: &str) -> Result<&'a CudaSlice<f32>> {
+        b.device_vectors
+            .get(name)
+            .with_context(|| format!("missing device Mistral block {} vector {name}", b.index))
+    }
+
+    fn device_write(
+        &self,
+        device: &mut RequestState,
+        b: &BlockWeights,
+        value: DeviceValue<'_>,
+        extra: Option<&CudaSlice<f32>>,
+        routed: bool,
+    ) -> Result<()> {
+        let write = self.device_vector(b, if routed || b.mixer == '-' {
+            "ffn_write.weight"
+        } else {
+            "attn_write.weight"
+        })?;
+        let retain = self.device_vector(b, if routed || b.mixer == '-' {
+            "ffn_retain.weight"
+        } else {
+            "attn_retain.weight"
+        })?;
+        let value = match value {
+            DeviceValue::Projection => &device.projection,
+            DeviceValue::External(value) => value,
+        };
+        self.gpu.mistral5_wide_write(
+            &mut device.residual,
+            value,
+            extra,
+            write,
+            retain,
+            self.weights.config.hidden_size,
+            self.weights.config.wide_residual_count,
+            self.weights.config.wide_residual_max_forget,
+        )
+    }
+
+    fn device_gdp(
+        &self,
+        device: &mut RequestState,
+        b: &BlockWeights,
+    ) -> Result<()> {
+        let config = &self.weights.config;
+        let mut gdp = device.gdp[b.index].take().context("missing GDP device state")?;
+        let result = (|| {
+        let qdim = config.gdp_qk_heads * config.gdp_qk_head_dim;
+        let kdim = config.gdp_qk_heads * config.gdp_num_householder * config.gdp_qk_head_dim;
+        let vdim = config.gdp_v_heads * config.gdp_num_householder * config.gdp_v_head_dim;
+        self.device_project(device, b.matrix("gdp_q.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(&device.projection.slice(..qdim), &mut gdp.q_raw)?;
+        self.device_project(device, b.matrix("gdp_k.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(&device.projection.slice(..kdim), &mut gdp.k_raw)?;
+        self.device_project(device, b.matrix("gdp_v.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(&device.projection.slice(..vdim), &mut gdp.v_raw)?;
+        self.gpu.mistral5_conv1d_silu(
+            &mut gdp.q, &mut gdp.q_history, &gdp.q_raw, &gdp.q_conv, qdim, config.gdp_conv_kernel,
+        )?;
+        self.gpu.mistral5_conv1d_silu(
+            &mut gdp.k, &mut gdp.k_history, &gdp.k_raw, &gdp.k_conv, kdim, config.gdp_conv_kernel,
+        )?;
+        self.gpu.mistral5_conv1d_silu(
+            &mut gdp.v, &mut gdp.v_history, &gdp.v_raw, &gdp.v_conv, vdim, config.gdp_conv_kernel,
+        )?;
+        self.device_project(device, b.matrix("gdp_decay.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(&device.projection.slice(..config.gdp_v_heads), &mut gdp.decay)?;
+        self.device_project(device, b.matrix("gdp_beta.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(
+            &device.projection.slice(..config.gdp_v_heads * config.gdp_num_householder),
+            &mut gdp.beta,
+        )?;
+        self.device_project(device, b.matrix("gdp_gate.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(
+            &device.projection.slice(..config.gdp_v_heads * config.gdp_v_head_dim),
+            &mut gdp.gate,
+        )?;
+        self.gpu.mistral5_gdp_scan(
+            &mut gdp.output,
+            &mut gdp.recurrent,
+            &gdp.q,
+            &gdp.k,
+            &gdp.v,
+            &gdp.decay,
+            &gdp.beta,
+            &gdp.a_log,
+            &gdp.dt_bias,
+            config.gdp_qk_heads,
+            config.gdp_v_heads,
+            config.gdp_qk_head_dim,
+            config.gdp_v_head_dim,
+            config.gdp_num_householder,
+            config.gdp_decay_lower_bound,
+        )?;
+        let output_len = gdp.output.len();
+        self.gpu.mistral5_silu_mul(&mut gdp.output, &gdp.gate, output_len)?;
+        self.gpu.mistral5_grouped_rms(
+            &mut gdp.output,
+            &gdp.norm_weight,
+            config.gdp_qk_heads,
+            output_len / config.gdp_qk_heads,
+            config.rms_norm_eps,
+        )?;
+        self.device_project(device, b.matrix("gdp_out.weight")?, DeviceInput::Projection, output_len)?;
+        self.device_write(device, b, DeviceValue::Projection, None, false)
+        })();
+        device.gdp[b.index] = Some(gdp);
+        result
+    }
+
+    fn device_dense(&self, device: &mut RequestState, b: &BlockWeights, hidden: usize) -> Result<()> {
+        self.device_project(device, b.matrix("ffn_up.weight")?, DeviceInput::Normalized, hidden)?;
+        let up_len = b.matrix("ffn_up.weight")?.output();
+        self.gpu.mistral5_sqrelu(&mut device.projection, up_len, self.weights.config.squared_relu_tanh_clamp_scale)?;
+        self.device_project(device, b.matrix("ffn_down.weight")?, DeviceInput::Projection, up_len)?;
+        self.device_write(device, b, DeviceValue::Projection, None, false)
+    }
+
+    fn device_moe(&self, device: &mut RequestState, b: &BlockWeights) -> Result<()> {
+        let config = &self.weights.config;
+        let up_bank = b.expert_up.as_ref().context("missing Mistral expert up bank")?;
+        let down_bank = b.expert_down.as_ref().context("missing Mistral expert down bank")?;
+        ensure!(up_bank.len() == config.expert_count && down_bank.len() == config.expert_count);
+        let expert_hidden = up_bank[0].output();
+        let shared_hidden = b.matrix("ffn_up_shexp.weight")?.output();
+
+        self.device_project(device, b.matrix("ffn_gate_inp.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(&device.projection.slice(..config.expert_count), &mut device.moe_router)?;
+        let logits = self.gpu.download(&device.moe_router)?;
+        let bias = b.vector("ffn_exp_probs_b")?;
+        let mut ids = (0..config.expert_count).collect::<Vec<_>>();
+        ids.sort_by(|&a, &b| {
+            let sb = sigmoid(logits[b]) + bias[b];
+            let sa = sigmoid(logits[a]) + bias[a];
+            sb.total_cmp(&sa).then(a.cmp(&b))
+        });
+        ids.truncate(config.expert_used_count);
+        let weights = ids.iter().map(|&i| sigmoid(logits[i])).collect::<Vec<_>>();
+        let total = weights.iter().sum::<f32>().max(1e-8);
+
+        self.device_project(device, b.matrix("moe_down_proj.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_latent)?;
+        self.gpu.clear(&mut device.moe_acc)?;
+        for (slot, &expert) in ids.iter().enumerate() {
+            self.device_project(device, &up_bank[expert], DeviceInput::MoeLatent, config.expert_latent_dim)?;
+        self.gpu.copy_view(&device.projection.slice(..expert_hidden), &mut device.moe_hidden.slice_mut(..expert_hidden))?;
+            self.gpu.mistral5_sqrelu(&mut device.moe_hidden, expert_hidden, config.squared_relu_tanh_clamp_scale)?;
+            self.device_project(device, &down_bank[expert], DeviceInput::MoeHidden, expert_hidden)?;
+            self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_y)?;
+            self.gpu.mistral5_axpy(&mut device.moe_acc, &device.moe_y, config.expert_weight_scale * weights[slot] / total, config.expert_latent_dim)?;
+        }
+        let up_norm = self.device_vector(b, "moe_up_norm.weight")?;
+        self.gpu.mistral5_rms_f32(&mut device.normalized, &device.moe_acc, up_norm, config.expert_latent_dim, config.rms_norm_eps)?;
+        self.device_project(device, b.matrix("moe_up_proj.weight")?, DeviceInput::Normalized, config.expert_latent_dim)?;
+        self.gpu.copy_view(&device.projection.slice(..config.hidden_size), &mut device.moe_main_out)?;
+
+        let shared_read = self.device_vector(b, "ffn_read.weight")?;
+        let shared_norm = self.device_vector(b, "ffn_norm.weight")?;
+        self.gpu.mistral5_wide_read_rms(&mut device.normalized, &device.residual, shared_read, shared_norm, config.hidden_size, config.wide_residual_count, config.rms_norm_eps)?;
+        self.device_project(device, b.matrix("ffn_up_shexp.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(&device.projection.slice(..shared_hidden), &mut device.moe_shared_hidden)?;
+        self.gpu.mistral5_sqrelu(&mut device.moe_shared_hidden, shared_hidden, config.squared_relu_tanh_clamp_scale)?;
+        self.device_project(device, b.matrix("ffn_down_shexp.weight")?, DeviceInput::MoeSharedHidden, shared_hidden)?;
+        self.gpu.copy_view(&device.projection.slice(..config.hidden_size), &mut device.moe_shared_out)?;
+        self.gpu.copy_view(&device.moe_main_out, &mut device.projection)?;
+        self.gpu.mistral5_axpy(&mut device.projection, &device.moe_shared_out, 1.0, config.hidden_size)?;
+        self.device_write(device, b, DeviceValue::Projection, None, true)
+    }
+
+    fn attention_device(
+        &self,
+        device: &mut RequestState,
+        state: &mut State,
+        b: &BlockWeights,
+    ) -> Result<Vec<f32>> {
+        let config = &self.weights.config;
+        self.device_project(device, b.matrix("attn_q.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        let q = self.gpu.download_prefix(&device.projection, b.matrix("attn_q.weight")?.output())?;
+        self.device_project(device, b.matrix("attn_k.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        let k = self.gpu.download_prefix(&device.projection, b.matrix("attn_k.weight")?.output())?;
+        self.device_project(device, b.matrix("attn_v.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        let v = self.gpu.download_prefix(&device.projection, b.matrix("attn_v.weight")?.output())?;
+        state.kv_k[b.index].push(&k);
+        state.kv_v[b.index].push(&v);
+        let h = config.num_attention_heads;
+        let kvh = config.num_key_value_heads;
+        let hd = config.head_dim;
+        let len = state.position + 1;
+        let rep = h / kvh;
+        let scale = (hd as f32).sqrt().recip();
+        let selected = 0..len;
+        let mut out = vec![0.0; h * hd];
+        for head in 0..h {
+            let kh = head / rep;
+            let qh = &q[head * hd..(head + 1) * hd];
+            let mut scores = Vec::with_capacity(len);
+            let mut mx = f32::NEG_INFINITY;
+            for p in selected.clone() {
+                let krow = state.kv_k[b.index].row(p);
+                let kk = &krow[kh * hd..(kh + 1) * hd];
+                let s = qh.iter().zip(kk).map(|(a, c)| a * c).sum::<f32>() * scale;
+                mx = mx.max(s);
+                scores.push(s);
+            }
+            let z = scores.iter_mut().map(|s| { *s = (*s - mx).exp(); *s }).sum::<f32>();
+            for (i, s) in scores.into_iter().enumerate() {
+                let vrow = state.kv_v[b.index].row(i);
+                let vv = &vrow[kh * hd..(kh + 1) * hd];
+                for d in 0..hd { out[head * hd + d] += s / z * vv[d]; }
+            }
+        }
+        Ok(out)
+    }
+
+    fn device_token(
+        &mut self,
+        state: &mut State,
+        device: &mut RequestState,
+        token: u32,
+    ) -> Result<Vec<f32>> {
+        let hidden = self.weights.config.hidden_size;
+        let streams = self.weights.config.wide_residual_count;
+        let Matrix::Packed(weight) = &self.weights.embedding else {
+            anyhow::bail!("Mistral embedding must be packed")
+        };
+        let ids = self.gpu.upload(&[token as i32])?;
+        weight.gather_rows(&self.gpu, &ids, &mut device.f16_input)?;
+        self.gpu.mistral5_f16_to_f32(&device.f16_input, &mut device.normalized, hidden)?;
+        for stream in 0..streams {
+            self.gpu.copy_view(
+                &device.normalized.slice(..hidden),
+                &mut device.residual.slice_mut(stream * hidden..(stream + 1) * hidden),
+            )?;
+        }
+        for index in 0..self.weights.blocks.len() {
+            let b = &self.weights.blocks[index];
+            let read = self.device_vector(b, if b.mixer == '*' || b.mixer == 'M' {
+                "attn_read.weight"
+            } else {
+                "ffn_read.weight"
+            })?;
+            let norm = b.device_vectors.get(if b.mixer == '*' || b.mixer == 'M' {
+                "attn_norm.weight"
+            } else {
+                "ffn_norm.weight"
+            }).context("missing Mistral norm vector")?;
+            self.gpu.mistral5_wide_read_rms(
+                &mut device.normalized,
+                &device.residual,
+                read,
+                norm,
+                hidden,
+                streams,
+                self.weights.config.rms_norm_eps,
+            )?;
+            if b.mixer == 'M' {
+                if device.graphs[index].is_none() {
+                    if let Some(graph) = self.gpu.capture(|| self.device_gdp(device, b))? {
+                        device.graphs[index] = Some(graph);
+                    } else {
+                        self.device_gdp(device, b)?;
+                    }
+                }
+                if let Some(graph) = &device.graphs[index] {
+                    graph.launch()?;
+                }
+                continue;
+            }
+            if b.mixer == '-' && !b.routed_ffn {
+                if device.graphs[index].is_none() {
+                    if let Some(graph) = self.gpu.capture(|| self.device_dense(device, b, hidden))? {
+                        device.graphs[index] = Some(graph);
+                    } else {
+                        self.device_dense(device, b, hidden)?;
+                    }
+                }
+                if let Some(graph) = &device.graphs[index] {
+                    graph.launch()?;
+                }
+                continue;
+            }
+            // DSA and routed MoE are still executed by the tested reference
+            // helpers, but only their narrow boundary crosses PCIe. This keeps
+            // the recurrent/dense majority on the native graph while their
+            // dedicated kernels are added incrementally.
+            if b.routed_ffn {
+                let router_read = self.device_vector(b, "moe_sc_read.weight")?;
+                let router_norm = self.device_vector(b, "moe_sc_norm.weight")?;
+                self.gpu.mistral5_wide_read_rms(
+                    &mut device.normalized,
+                    &device.residual,
+                    router_read,
+                    router_norm,
+                    hidden,
+                    streams,
+                    self.weights.config.rms_norm_eps,
+                )?;
+                self.device_moe(device, b)?;
+                continue;
+            }
+            let out = if b.mixer == '*' {
+                self.attention_device(device, state, b)?
+            } else {
+                let nx = self.gpu.download(&device.normalized)?;
+                self.attention(state, b, &nx)?
+            };
+            let out_device = self.gpu.upload(&out)?;
+            self.device_write(device, b, DeviceValue::External(&out_device), None, b.routed_ffn)?;
+        }
+        self.gpu.mistral5_wide_read_rms(
+            &mut device.normalized,
+            &device.residual,
+            &self.weights.output_wide_read_device,
+            &self.weights.output_norm_device,
+            hidden,
+            streams,
+            self.weights.config.rms_norm_eps,
+        )?;
+        self.device_project(device, &self.weights.output, DeviceInput::Normalized, hidden)?;
+        state.position += 1;
+        device.position += 1;
+        self.gpu.download_prefix(&device.projection, self.weights.output.output())
+    }
+
     pub fn schedule(
         &mut self,
         live: &[RequestId],
@@ -1018,9 +1392,16 @@ impl Runner {
         retained: &[SnapshotKey],
     ) -> Result<()> {
         self.states.retain(|id, _| live.contains(id));
+        self.device_states.retain(|id, _| live.contains(id));
         for &id in live {
             let fresh = self.new_state();
             self.states.entry(id).or_insert(fresh);
+            if !self.device_states.contains_key(&id) {
+                self.device_states.insert(
+                    id,
+                    RequestState::new(&self.gpu, &self.weights, self.context, self.cache_mode)?,
+                );
+            }
         }
         for &(id, key) in restore {
             let saved = self
@@ -1049,11 +1430,21 @@ impl Runner {
                 .states
                 .remove(&item.id)
                 .unwrap_or_else(|| self.new_state());
+            let mut device = self
+                .device_states
+                .remove(&item.id)
+                .unwrap_or(RequestState::new(
+                    &self.gpu,
+                    &self.weights,
+                    self.context,
+                    self.cache_mode,
+                )?);
             let mut logits = Vec::new();
             for &token in &item.tokens {
-                logits = self.token(&mut state, token)?;
+                logits = self.device_token(&mut state, &mut device, token)?;
             }
             self.states.insert(item.id, state);
+            self.device_states.insert(item.id, device);
             if item.logits {
                 out.push((item.id, logits));
             }
@@ -1063,6 +1454,19 @@ impl Runner {
         }
         Ok(out)
     }
+}
+
+enum DeviceInput {
+    Normalized,
+    Projection,
+    MoeLatent,
+    MoeHidden,
+    MoeSharedHidden,
+}
+
+enum DeviceValue<'a> {
+    Projection,
+    External(&'a CudaSlice<f32>),
 }
 
 impl Clone for State {
