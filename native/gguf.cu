@@ -124,6 +124,47 @@ __global__ void project(const uint8_t* packed, const half* input, float* output,
     if (t == 0) output[blockIdx.x] = warps[0] + warps[1] + warps[2] + warps[3];
 }
 
+// Q2_K has eight 32-value sections per block. Each warp owns one section so
+// scale/min decoding is shared across the row reduction instead of repeated by
+// every scalar lane in the generic path.
+__global__ void project_q2k_warp_blocks(const uint8_t* packed, const half* input,
+                                        float* output, int k) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int blocks = k / 256;
+    const size_t row_bytes = size_t(blocks) * 84;
+    float subtotal = 0.0f;
+    for (int block = warp; block < blocks; block += warps) {
+        const uint8_t* b = packed + size_t(blockIdx.x) * row_bytes + size_t(block) * 84;
+        const float d = half_at(b, 80);
+        const float dmin = half_at(b, 82);
+        for (int segment = 0; segment < 8; ++segment) {
+            const int j = segment * 32 + lane;
+            const int n = j / 128;
+            const int l = j % 128;
+            const int qlane = l % 32;
+            const int section = l / 32;
+            const int scale = 8 * n + qlane / 16 + 2 * section;
+            const int q = (b[16 + 32 * n + qlane] >> (2 * section)) & 3;
+            const float weight = d * float(b[scale] & 0x0f) * float(q)
+                - dmin * float(b[scale] >> 4);
+            float part = weight * __half2float(input[block * 256 + j]);
+            for (int delta = 16; delta; delta >>= 1)
+                part += __shfl_down_sync(0xffffffff, part, delta);
+            if (lane == 0) subtotal += part;
+        }
+    }
+    __shared__ float warp_sums[8];
+    if (lane == 0) warp_sums[warp] = subtotal;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < warps; ++i) total += warp_sums[i];
+        output[blockIdx.x] = total;
+    }
+}
+
 template<int Type>
 int dequant(cudaStream_t stream, const uint8_t* packed, uint16_t* dense, size_t values) {
     if (!stream || !packed || !dense || values == 0 || values % Layout<Type>::values ||
@@ -172,6 +213,13 @@ extern "C" int ampweave_gguf_emulate_q8_1(cudaStream_t stream, const half* in, h
 
 extern "C" int ampweave_gguf_dot(cudaStream_t stream, const uint8_t* packed,
     const uint16_t* input, float* output, int k, int n, int type) {
+    if (type == 10) {
+        if (!stream || !packed || !input || !output || k < 256 || k % 256 || n < 1)
+            return cudaErrorInvalidValue;
+        project_q2k_warp_blocks<<<n, 256, 0, stream>>>(
+            packed, reinterpret_cast<const half*>(input), output, k);
+        return cudaPeekAtLastError();
+    }
     switch (type) { GGUF_PROJECTION_TYPES(dot, stream, packed, input, output, k, n); }
 }
 

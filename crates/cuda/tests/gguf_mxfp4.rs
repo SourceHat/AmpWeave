@@ -40,3 +40,29 @@ fn gguf_mxfp4_dequant_and_dot_match_reference() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "needs one Meshify-admitted CUDA device"]
+fn gguf_q2k_dot_matches_uniform_reference() -> Result<()> {
+    let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
+    ensure!(uuid.starts_with("GPU-") && !uuid.contains(','), "one admitted UUID required");
+    let gpu = Gpu::open_ampweave(&uuid)?;
+    let (k, n) = (256, 2);
+    let mut packed = vec![0u8; n * 84];
+    for col in 0..n {
+        let b = &mut packed[col * 84..(col + 1) * 84];
+        b[..16].fill(1); // d=1, dmin=0 and unit sub-block scales.
+        b[80..82].copy_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+        b[82..84].copy_from_slice(&f16::from_f32(0.0).to_bits().to_le_bytes());
+        b[16..80].fill(0x55); // q=1 in all four two-bit sections.
+    }
+    let weight = PackedLinear::upload(&gpu, WeightType::Q2K, k, n, &packed)?;
+    let x = gpu.upload(&vec![f16::from_f32(1.0).to_bits(); k])?;
+    let mut out = gpu.zeros::<f32>(n)?;
+    let mut dense = gpu.zeros(k * n)?;
+    weight.apply(&gpu, &x, &mut out, 1, &mut dense)?;
+    for (col, got) in gpu.download(&out)?.into_iter().enumerate() {
+        assert!((got - 256.0).abs() < 0.1, "column {col}: {got}");
+    }
+    Ok(())
+}
