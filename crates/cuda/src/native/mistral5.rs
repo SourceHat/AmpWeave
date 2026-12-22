@@ -403,6 +403,8 @@ pub struct Runner {
     states: BTreeMap<RequestId, State>,
     saved: BTreeMap<SnapshotKey, State>,
     scratch: RefCell<CudaSlice<u16>>,
+    input_scratch: RefCell<CudaSlice<u16>>,
+    output_scratch: RefCell<CudaSlice<f32>>,
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -491,7 +493,25 @@ impl Runner {
             })
             .max()
             .unwrap_or(1);
+        let max_input = weights
+            .blocks
+            .iter()
+            .flat_map(|b| b.matrices.values())
+            .chain(weights.mtp.values())
+            .map(Matrix::input)
+            .max()
+            .unwrap_or(1);
+        let max_output = weights
+            .blocks
+            .iter()
+            .flat_map(|b| b.matrices.values())
+            .chain(weights.mtp.values())
+            .map(Matrix::output)
+            .max()
+            .unwrap_or(1);
         let scratch = gpu.zeros(max_dense.max(1))?;
+        let input_scratch = gpu.zeros(max_input.max(1))?;
+        let output_scratch = gpu.zeros(max_output.max(1))?;
         Ok(Self {
             gpu,
             weights,
@@ -505,6 +525,8 @@ impl Runner {
             states: BTreeMap::new(),
             saved: BTreeMap::new(),
             scratch: RefCell::new(scratch),
+            input_scratch: RefCell::new(input_scratch),
+            output_scratch: RefCell::new(output_scratch),
         })
     }
 
@@ -581,8 +603,9 @@ impl Runner {
             .iter()
             .map(|v| f16::from_f32(*v).to_bits())
             .collect::<Vec<_>>();
-        let input = self.gpu.upload(&words)?;
-        let mut out = self.gpu.zeros(m.output())?;
+        let mut input = self.input_scratch.borrow_mut();
+        self.gpu.upload_view(&words, &mut input.slice_mut(..words.len()))?;
+        let mut out = self.output_scratch.borrow_mut();
         m.apply(
             &self.gpu,
             &input,
@@ -590,7 +613,7 @@ impl Runner {
             1,
             &mut self.scratch.borrow_mut(),
         )?;
-        self.gpu.download(&out)
+        self.gpu.download_prefix(&out, m.output())
     }
 
     fn vector<'a>(&self, v: &'a [f32]) -> Result<&'a [f32]> {
