@@ -417,6 +417,7 @@ pub struct Runner {
     states: BTreeMap<RequestId, State>,
     device_states: BTreeMap<RequestId, RequestState>,
     saved: BTreeMap<SnapshotKey, State>,
+    saved_device: BTreeMap<SnapshotKey, RequestState>,
     scratch: RefCell<CudaSlice<u16>>,
     input_scratch: RefCell<CudaSlice<u16>>,
     output_scratch: RefCell<CudaSlice<f32>>,
@@ -542,6 +543,7 @@ impl Runner {
             states: BTreeMap::new(),
             device_states: BTreeMap::new(),
             saved: BTreeMap::new(),
+            saved_device: BTreeMap::new(),
             scratch: RefCell::new(scratch),
             input_scratch: RefCell::new(input_scratch),
             output_scratch: RefCell::new(output_scratch),
@@ -1409,8 +1411,15 @@ impl Runner {
                 .get(&key)
                 .context("missing Mistral prefix state")?;
             self.states.insert(id, saved.clone());
+            let saved_device = self
+                .saved_device
+                .get(&key)
+                .context("missing Mistral device prefix state")?
+                .snapshot(&self.gpu, &self.weights, self.context)?;
+            self.device_states.insert(id, saved_device);
         }
         self.saved.retain(|k, _| retained.contains(k));
+        self.saved_device.retain(|k, _| retained.contains(k));
         Ok(())
     }
 
@@ -1420,6 +1429,12 @@ impl Runner {
             .get(&key.request)
             .context("missing Mistral request")?;
         self.saved.insert(key, state.clone());
+        let device = self
+            .device_states
+            .get(&key.request)
+            .context("missing Mistral device request")?;
+        self.saved_device
+            .insert(key, device.snapshot(&self.gpu, &self.weights, self.context)?);
         Ok(())
     }
 

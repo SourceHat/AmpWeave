@@ -174,4 +174,51 @@ impl RequestState {
             cache_mode,
         })
     }
+
+    pub fn snapshot(&self, gpu: &Gpu, weights: &Weights, context: usize) -> Result<Self> {
+        let mut out = Self::new(gpu, weights, context, self.cache_mode)?;
+        macro_rules! copy {
+            ($name:ident) => { gpu.copy(&self.$name, &mut out.$name)?; };
+        }
+        copy!(residual);
+        copy!(normalized);
+        copy!(f16_input);
+        copy!(projection);
+        copy!(moe_router);
+        copy!(moe_latent);
+        copy!(moe_hidden);
+        copy!(moe_y);
+        copy!(moe_acc);
+        copy!(moe_shared_hidden);
+        copy!(moe_shared_out);
+        copy!(moe_main_out);
+        out.position = self.position;
+        for (source, target) in self.gdp.iter().zip(out.gdp.iter_mut()) {
+            let (Some(source), Some(target)) = (source, target.as_mut()) else { continue; };
+            macro_rules! copy_gdp {
+                ($name:ident) => { gpu.copy(&source.$name, &mut target.$name)?; };
+            }
+            copy_gdp!(recurrent);
+            copy_gdp!(q_history);
+            copy_gdp!(k_history);
+            copy_gdp!(v_history);
+            copy_gdp!(q_conv);
+            copy_gdp!(k_conv);
+            copy_gdp!(v_conv);
+            copy_gdp!(q);
+            copy_gdp!(k);
+            copy_gdp!(v);
+            copy_gdp!(q_raw);
+            copy_gdp!(k_raw);
+            copy_gdp!(v_raw);
+            copy_gdp!(decay);
+            copy_gdp!(beta);
+            copy_gdp!(gate);
+            copy_gdp!(output);
+            copy_gdp!(norm_weight);
+            copy_gdp!(a_log);
+            copy_gdp!(dt_bias);
+        }
+        Ok(out)
+    }
 }
