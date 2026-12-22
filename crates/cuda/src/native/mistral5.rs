@@ -60,6 +60,17 @@ impl Matrix {
             }
         }
     }
+
+    fn dense_f32(&self, gpu: &Gpu) -> Result<Vec<f32>> {
+        let Self::Dense(words, _, _) = self else {
+            anyhow::bail!("expected dense Mistral control matrix")
+        };
+        Ok(gpu
+            .download(words)?
+            .into_iter()
+            .map(|x| f16::from_bits(x).to_f32())
+            .collect())
+    }
 }
 
 /// One Mistral hybrid block.  Optional fields are selected by the validated
@@ -300,6 +311,9 @@ struct State {
     kv_v: Vec<KvCache>,
     idx_k: Vec<Vec<f32>>,
     gdp: Vec<Vec<f32>>,
+    gdp_q_hist: Vec<Vec<f32>>,
+    gdp_k_hist: Vec<Vec<f32>>,
+    gdp_v_hist: Vec<Vec<f32>>,
 }
 
 #[derive(Clone)]
@@ -429,6 +443,25 @@ fn sqrelu(x: &mut [f32], clamp: f32) {
     }
 }
 
+fn conv_silu(history: &mut [f32], raw: &[f32], weights: &[f32], taps: usize) -> Vec<f32> {
+    let channels = raw.len();
+    let hist_t = taps.saturating_sub(1);
+    let mut out = vec![0.0; channels];
+    for c in 0..channels {
+        let mut sum = 0.0;
+        for t in 0..hist_t {
+            sum += weights[c * taps + t] * history[t * channels + c];
+        }
+        sum += weights[c * taps + hist_t] * raw[c];
+        out[c] = sum * sigmoid(sum);
+    }
+    if hist_t > 0 {
+        history.rotate_left(channels);
+        history[(hist_t - 1) * channels..hist_t * channels].copy_from_slice(raw);
+    }
+    out
+}
+
 impl Runner {
     pub fn load(
         gpu: Gpu,
@@ -470,6 +503,9 @@ impl Runner {
         let mut kv_v = Vec::with_capacity(self.weights.blocks.len());
         let mut idx_k = Vec::with_capacity(self.weights.blocks.len());
         let mut gdp = Vec::with_capacity(self.weights.blocks.len());
+        let mut gdp_q_hist = Vec::with_capacity(self.weights.blocks.len());
+        let mut gdp_k_hist = Vec::with_capacity(self.weights.blocks.len());
+        let mut gdp_v_hist = Vec::with_capacity(self.weights.blocks.len());
         for b in &self.weights.blocks {
             if b.mixer == '*' {
                 kv_k.push(KvCache::new(self.cache_mode, kv, self.context));
@@ -493,6 +529,27 @@ impl Runner {
             } else {
                 gdp.push(Vec::new());
             }
+            let qdim = self.weights.config.gdp_qk_heads * self.weights.config.gdp_qk_head_dim;
+            let kdim = self.weights.config.gdp_num_householder * qdim;
+            let vdim = self.weights.config.gdp_v_heads
+                * self.weights.config.gdp_num_householder
+                * self.weights.config.gdp_v_head_dim;
+            let hist = self.weights.config.gdp_conv_kernel.saturating_sub(1);
+            gdp_q_hist.push(if b.mixer == 'M' {
+                vec![0.0; hist * qdim]
+            } else {
+                Vec::new()
+            });
+            gdp_k_hist.push(if b.mixer == 'M' {
+                vec![0.0; hist * kdim]
+            } else {
+                Vec::new()
+            });
+            gdp_v_hist.push(if b.mixer == 'M' {
+                vec![0.0; hist * vdim]
+            } else {
+                Vec::new()
+            });
         }
         State {
             position: 0,
@@ -501,6 +558,9 @@ impl Runner {
             kv_v,
             idx_k,
             gdp,
+            gdp_q_hist,
+            gdp_k_hist,
+            gdp_v_hist,
         }
     }
 
@@ -701,9 +761,27 @@ impl Runner {
         let qd = self.weights.config.gdp_qk_head_dim;
         let vd = self.weights.config.gdp_v_head_dim;
         let nh = self.weights.config.gdp_num_householder;
-        let q = self.project(b.matrix("gdp_q.weight")?, x)?;
-        let k = self.project(b.matrix("gdp_k.weight")?, x)?;
-        let v = self.project(b.matrix("gdp_v.weight")?, x)?;
+        let q_raw = self.project(b.matrix("gdp_q.weight")?, x)?;
+        let k_raw = self.project(b.matrix("gdp_k.weight")?, x)?;
+        let v_raw = self.project(b.matrix("gdp_v.weight")?, x)?;
+        let q = conv_silu(
+            &mut state.gdp_q_hist[b.index],
+            &q_raw,
+            &b.matrix("gdp_q_conv.weight")?.dense_f32(&self.gpu)?,
+            self.weights.config.gdp_conv_kernel,
+        );
+        let k = conv_silu(
+            &mut state.gdp_k_hist[b.index],
+            &k_raw,
+            &b.matrix("gdp_k_conv.weight")?.dense_f32(&self.gpu)?,
+            self.weights.config.gdp_conv_kernel,
+        );
+        let v = conv_silu(
+            &mut state.gdp_v_hist[b.index],
+            &v_raw,
+            &b.matrix("gdp_v_conv.weight")?.dense_f32(&self.gpu)?,
+            self.weights.config.gdp_conv_kernel,
+        );
         let decay = self.project(b.matrix("gdp_decay.weight")?, x)?;
         let beta = self.project(b.matrix("gdp_beta.weight")?, x)?;
         let gate = self.project(b.matrix("gdp_gate.weight")?, x)?;
@@ -891,13 +969,16 @@ impl Clone for State {
             kv_v: self.kv_v.clone(),
             idx_k: self.idx_k.clone(),
             gdp: self.gdp.clone(),
+            gdp_q_hist: self.gdp_q_hist.clone(),
+            gdp_k_hist: self.gdp_k_hist.clone(),
+            gdp_v_hist: self.gdp_v_hist.clone(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheMode, KvCache, parse_pattern};
+    use super::{CacheMode, KvCache, conv_silu, parse_pattern};
 
     #[test]
     fn parses_hybrid_markers_and_e_suffix() {
@@ -931,5 +1012,15 @@ mod tests {
                     .all(|(a, b)| (*a - b).abs() <= tolerance)
             );
         }
+    }
+
+    #[test]
+    fn gdp_short_convolution_keeps_history_order() {
+        let mut history = vec![0.0; 4];
+        let weights = vec![0.25, 0.5, 1.0, 0.25, 0.5, 1.0];
+        let first = conv_silu(&mut history, &[2.0, 4.0], &weights, 3);
+        let second = conv_silu(&mut history, &[1.0, 3.0], &weights, 3);
+        assert!(first[0] > 1.7 && first[1] > 3.8);
+        assert!(second[0] > first[0] * 0.5 && second[1] > first[1] * 0.5);
     }
 }
