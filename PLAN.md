@@ -9,8 +9,11 @@ keeps MXFP4, Q2_K and Q8_0 tensors packed and validates the full hybrid tensor
 contract before allocation. The runner owns per-request GDP/attention state and
 implements the hybrid residual, GDP, no-position-encoding attention, dense
 squared-ReLU FFN and latent expert route. It is an initial native reference
-path, not yet a qualified production profile: DSA top-k, FP8/FP16 cache storage,
-vision, MTP, tokenizer-ID parity and benchmark evidence remain release gates.
+path, not yet a qualified production profile: vision, MTP, tokenizer-ID parity,
+batched prefill optimization and benchmark evidence remain release gates. The
+runner now has selectable F32, FP16 and FP8-style per-row KV storage, with
+round-trip unit coverage; this is a storage implementation, not a parity or
+performance qualification.
 Meshify profiles stay unchanged until those gates pass. No public source file
 contains GPU UUIDs, Meshify ports or DwarfStar integration.
 

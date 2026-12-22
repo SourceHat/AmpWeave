@@ -11,8 +11,8 @@ AmpWeave GGUF loader, packed MXFP4/Q2_K/Q8_0 projection path, hybrid residual,
 GDP, attention, latent-MoE and dense-FFN forwarder, request state snapshots,
 Mistral chat style, and the `serve-mistral5` command. It has no GPU UUIDs,
 Meshify paths, or fixed concurrency policy and has no DwarfStar dependency.
-The native path still needs tokenizer parity, DSA/FP8 cache implementation,
-vision/MTP, and direct greedy parity before either Meshify profile is promoted.
+The native path still needs tokenizer-ID parity, vision/MTP, batched prefill
+optimization and direct greedy parity before either Meshify profile is promoted.
 
 # AmpWeave development handoff
 
