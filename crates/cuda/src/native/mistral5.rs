@@ -23,21 +23,21 @@ use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 /// converted to FP16/FP32 once while loading.
 pub enum Matrix {
     Packed(PackedLinear),
-    Dense(CudaSlice<u16>, usize, usize),
+    Dense(CudaSlice<u16>, usize, usize, Vec<f32>),
 }
 
 impl Matrix {
     pub fn input(&self) -> usize {
         match self {
             Self::Packed(w) => w.input_size(),
-            Self::Dense(_, k, _) => *k,
+            Self::Dense(_, k, _, _) => *k,
         }
     }
 
     pub fn output(&self) -> usize {
         match self {
             Self::Packed(w) => w.output_size(),
-            Self::Dense(_, _, n) => *n,
+            Self::Dense(_, _, n, _) => *n,
         }
     }
 
@@ -55,7 +55,7 @@ impl Matrix {
         ensure!(output.len() >= rows * self.output());
         match self {
             Self::Packed(weight) => weight.apply(gpu, input, output, rows, dense_scratch),
-            Self::Dense(weight, k, n) => {
+            Self::Dense(weight, k, n, _) => {
                 ensure!(*k == self.input() && *n == self.output());
                 gpu.gemm(input, weight, output, (rows, *k, *n), true, true)
             }
@@ -63,14 +63,11 @@ impl Matrix {
     }
 
     fn dense_f32(&self, gpu: &Gpu) -> Result<Vec<f32>> {
-        let Self::Dense(words, _, _) = self else {
+        let Self::Dense(_, _, _, values) = self else {
             anyhow::bail!("expected dense Mistral control matrix")
         };
-        Ok(gpu
-            .download(words)?
-            .into_iter()
-            .map(|x| f16::from_bits(x).to_f32())
-            .collect())
+        let _ = gpu;
+        Ok(values.clone())
     }
 }
 
@@ -81,7 +78,9 @@ pub struct BlockWeights {
     pub mixer: char,
     pub routed_ffn: bool,
     pub matrices: BTreeMap<String, Matrix>,
-    pub vectors: BTreeMap<String, CudaSlice<f32>>,
+    // Control vectors are consumed by the CPU reference path. Keeping a host
+    // copy avoids a synchronous device download on every token.
+    pub vectors: BTreeMap<String, Vec<f32>>,
     pub expert_up: Option<Vec<Matrix>>,
     pub expert_down: Option<Vec<Matrix>>,
 }
@@ -93,10 +92,11 @@ impl BlockWeights {
             .with_context(|| format!("missing Mistral block {} matrix {suffix}", self.index))
     }
 
-    pub fn vector(&self, suffix: &str) -> Result<&CudaSlice<f32>> {
+    pub fn vector(&self, suffix: &str) -> Result<&[f32]> {
         self.vectors
             .get(suffix)
             .with_context(|| format!("missing Mistral block {} vector {suffix}", self.index))
+            .map(Vec::as_slice)
     }
 }
 
@@ -107,11 +107,11 @@ pub struct Weights {
     pub vocab_size: usize,
     pub embedding: Matrix,
     pub output: Matrix,
-    pub output_wide_read: CudaSlice<f32>,
-    pub output_norm: CudaSlice<f32>,
+    pub output_wide_read: Vec<f32>,
+    pub output_norm: Vec<f32>,
     pub blocks: Vec<BlockWeights>,
     pub mtp: BTreeMap<String, Matrix>,
-    pub mtp_vectors: BTreeMap<String, CudaSlice<f32>>,
+    pub mtp_vectors: BTreeMap<String, Vec<f32>>,
     pub digest: String,
 }
 
@@ -135,7 +135,7 @@ fn float_values(archive: &Archive, name: &str, ty: WeightType, bytes: usize) -> 
     }
 }
 
-fn load_vector(gpu: &Gpu, archive: &Archive, name: &str) -> Result<CudaSlice<f32>> {
+fn load_vector(archive: &Archive, name: &str) -> Result<Vec<f32>> {
     let t = archive.tensors().get(name).context("missing vector")?;
     ensure!(t.dimensions.len() == 1, "expected vector tensor {name}");
     let values = float_values(archive, name, t.ty, t.bytes.try_into()?)?;
@@ -143,7 +143,7 @@ fn load_vector(gpu: &Gpu, archive: &Archive, name: &str) -> Result<CudaSlice<f32
         values.len() == t.dimensions[0] as usize,
         "vector span mismatch: {name}"
     );
-    gpu.upload(&values)
+    Ok(values)
 }
 
 fn load_dense(gpu: &Gpu, archive: &Archive, name: &str) -> Result<Matrix> {
@@ -160,10 +160,10 @@ fn load_dense(gpu: &Gpu, archive: &Archive, name: &str) -> Result<Matrix> {
     let values = float_values(archive, name, t.ty, t.bytes.try_into()?)?;
     ensure!(values.len() == k * n, "matrix span mismatch: {name}");
     let words = values
-        .into_iter()
-        .map(|x| f16::from_f32(x).to_bits())
+        .iter()
+        .map(|x| f16::from_f32(*x).to_bits())
         .collect::<Vec<_>>();
-    Ok(Matrix::Dense(gpu.upload(&words)?, k, n))
+    Ok(Matrix::Dense(gpu.upload(&words)?, k, n, values))
 }
 
 fn load_matrix(gpu: &Gpu, archive: &Archive, name: &str) -> Result<Matrix> {
@@ -216,8 +216,8 @@ impl Weights {
             .context("invalid token embedding shape")? as usize;
         let embedding = load_matrix(gpu, archive, "token_embd.weight")?;
         let output = load_matrix(gpu, archive, "output.weight")?;
-        let output_wide_read = load_vector(gpu, archive, "output_wide_read.weight")?;
-        let output_norm = load_vector(gpu, archive, "output_norm.weight")?;
+        let output_wide_read = load_vector(archive, "output_wide_read.weight")?;
+        let output_norm = load_vector(archive, "output_norm.weight")?;
         let mut blocks = Vec::with_capacity(config.block_count);
         for (index, mixer, routed_ffn) in
             parse_pattern(&config.hybrid_layer_pattern, config.block_count)?
@@ -258,7 +258,7 @@ impl Weights {
                     continue;
                 }
                 if tensor.dimensions.len() == 1 {
-                    vectors.insert(suffix.to_owned(), load_vector(gpu, archive, name)?);
+                    vectors.insert(suffix.to_owned(), load_vector(archive, name)?);
                 } else {
                     matrices.insert(suffix.to_owned(), load_matrix(gpu, archive, name)?);
                 }
@@ -282,7 +282,7 @@ impl Weights {
         {
             let suffix = name.strip_prefix("mtp.").unwrap().to_owned();
             if tensor.dimensions.len() == 1 {
-                mtp_vectors.insert(suffix, load_vector(gpu, archive, name)?);
+                mtp_vectors.insert(suffix, load_vector(archive, name)?);
             } else {
                 mtp.insert(suffix, load_matrix(gpu, archive, name)?);
             }
@@ -486,7 +486,7 @@ impl Runner {
             .flat_map(|b| b.matrices.values())
             .chain(weights.mtp.values())
             .filter_map(|m| match m {
-                Matrix::Dense(_, k, n) => Some(k * n),
+                Matrix::Dense(_, k, n, _) => Some(k * n),
                 Matrix::Packed(_) => None,
             })
             .max()
@@ -593,8 +593,8 @@ impl Runner {
         self.gpu.download(&out)
     }
 
-    fn vector(&self, v: &CudaSlice<f32>) -> Result<Vec<f32>> {
-        self.gpu.download(v)
+    fn vector<'a>(&self, v: &'a [f32]) -> Result<&'a [f32]> {
+        Ok(v)
     }
 
     fn embedding(&self, token: u32) -> Result<Vec<f32>> {
