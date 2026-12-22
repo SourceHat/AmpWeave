@@ -47,6 +47,7 @@ pub struct RequestState {
     pub moe_main_out: CudaSlice<f32>,
     pub gdp: Vec<Option<GdpState>>,
     pub graphs: Vec<Option<CudaGraph>>,
+    pub expert_graphs: Vec<Vec<Option<CudaGraph>>>,
     pub position: usize,
     pub cache_mode: CacheMode,
 }
@@ -170,6 +171,9 @@ impl RequestState {
             moe_main_out,
             gdp,
             graphs: (0..weights.blocks.len()).map(|_| None).collect(),
+            expert_graphs: (0..weights.blocks.len())
+                .map(|_| (0..config.expert_count).map(|_| None).collect())
+                .collect(),
             position: 0,
             cache_mode,
         })

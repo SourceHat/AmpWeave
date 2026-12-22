@@ -1181,6 +1181,31 @@ impl Runner {
         self.device_write(device, b, DeviceValue::Projection, None, false)
     }
 
+    fn device_expert(
+        &self,
+        device: &mut RequestState,
+        up: &Matrix,
+        down: &Matrix,
+        expert_hidden: usize,
+    ) -> Result<()> {
+        let config = &self.weights.config;
+        self.device_project(device, up, DeviceInput::MoeLatent, config.expert_latent_dim)?;
+        self.gpu.copy_view(
+            &device.projection.slice(..expert_hidden),
+            &mut device.moe_hidden.slice_mut(..expert_hidden),
+        )?;
+        self.gpu.mistral5_sqrelu(
+            &mut device.moe_hidden,
+            expert_hidden,
+            config.squared_relu_tanh_clamp_scale,
+        )?;
+        self.device_project(device, down, DeviceInput::MoeHidden, expert_hidden)?;
+        self.gpu.copy_view(
+            &device.projection.slice(..config.expert_latent_dim),
+            &mut device.moe_y,
+        )
+    }
+
     fn device_moe(&self, device: &mut RequestState, b: &BlockWeights) -> Result<()> {
         let config = &self.weights.config;
         let up_bank = b.expert_up.as_ref().context("missing Mistral expert up bank")?;
@@ -1207,11 +1232,18 @@ impl Runner {
         self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_latent)?;
         self.gpu.clear(&mut device.moe_acc)?;
         for (slot, &expert) in ids.iter().enumerate() {
-            self.device_project(device, &up_bank[expert], DeviceInput::MoeLatent, config.expert_latent_dim)?;
-        self.gpu.copy_view(&device.projection.slice(..expert_hidden), &mut device.moe_hidden.slice_mut(..expert_hidden))?;
-            self.gpu.mistral5_sqrelu(&mut device.moe_hidden, expert_hidden, config.squared_relu_tanh_clamp_scale)?;
-            self.device_project(device, &down_bank[expert], DeviceInput::MoeHidden, expert_hidden)?;
-            self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_y)?;
+            if device.expert_graphs[b.index][expert].is_none() {
+                if let Some(graph) = self.gpu.capture(|| {
+                    self.device_expert(device, &up_bank[expert], &down_bank[expert], expert_hidden)
+                })? {
+                    device.expert_graphs[b.index][expert] = Some(graph);
+                } else {
+                    self.device_expert(device, &up_bank[expert], &down_bank[expert], expert_hidden)?;
+                }
+            }
+            if let Some(graph) = &device.expert_graphs[b.index][expert] {
+                graph.launch()?;
+            }
             self.gpu.mistral5_axpy(&mut device.moe_acc, &device.moe_y, config.expert_weight_scale * weights[slot] / total, config.expert_latent_dim)?;
         }
         let up_norm = self.device_vector(b, "moe_up_norm.weight")?;
