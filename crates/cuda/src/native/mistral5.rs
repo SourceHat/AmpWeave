@@ -764,13 +764,13 @@ impl Runner {
         let q_raw = self.project(b.matrix("gdp_q.weight")?, x)?;
         let k_raw = self.project(b.matrix("gdp_k.weight")?, x)?;
         let v_raw = self.project(b.matrix("gdp_v.weight")?, x)?;
-        let q = conv_silu(
+        let mut q = conv_silu(
             &mut state.gdp_q_hist[b.index],
             &q_raw,
             &b.matrix("gdp_q_conv.weight")?.dense_f32(&self.gpu)?,
             self.weights.config.gdp_conv_kernel,
         );
-        let k = conv_silu(
+        let mut k = conv_silu(
             &mut state.gdp_k_hist[b.index],
             &k_raw,
             &b.matrix("gdp_k_conv.weight")?.dense_f32(&self.gpu)?,
@@ -782,6 +782,21 @@ impl Runner {
             &b.matrix("gdp_v_conv.weight")?.dense_f32(&self.gpu)?,
             self.weights.config.gdp_conv_kernel,
         );
+        let q_scale = (qd as f32).sqrt().recip();
+        for head in 0..qh {
+            let qh_slice = &mut q[head * qd..(head + 1) * qd];
+            let norm = qh_slice.iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-6);
+            for z in qh_slice {
+                *z *= q_scale / norm;
+            }
+            for u in 0..nh {
+                let kh = &mut k[(head * nh + u) * qd..(head * nh + u + 1) * qd];
+                let norm = kh.iter().map(|z| z * z).sum::<f32>().sqrt().max(1e-6);
+                for z in kh {
+                    *z /= norm;
+                }
+            }
+        }
         let decay = self.project(b.matrix("gdp_decay.weight")?, x)?;
         let beta = self.project(b.matrix("gdp_beta.weight")?, x)?;
         let gate = self.project(b.matrix("gdp_gate.weight")?, x)?;
