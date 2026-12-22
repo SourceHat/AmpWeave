@@ -135,6 +135,7 @@ enum ChatStyle {
     Deepseek41,
     Deepseek41_1214,
     Hy4,
+    Mistral5,
 }
 
 pub struct ChatTokenizer {
@@ -228,6 +229,10 @@ impl ChatTokenizer {
         Self::load_inner(dir, ChatStyle::Hy4, None)
     }
 
+    pub fn load_mistral5(dir: &Path) -> Result<Self> {
+        Self::load_inner(dir, ChatStyle::Mistral5, None)
+    }
+
     pub fn load_inkling_gguf(dir: &Path, archive: &crate::gguf::Archive) -> Result<Self> {
         Self::load_inner(dir, ChatStyle::Inkling, Some(archive))
     }
@@ -269,6 +274,7 @@ impl ChatTokenizer {
                 | ChatStyle::Deepseek41
                 | ChatStyle::Deepseek41_1214
                 | ChatStyle::Hy4
+                | ChatStyle::Mistral5
         )
     }
 
@@ -323,6 +329,11 @@ impl ChatTokenizer {
         } else {
             Some(match fs::read_to_string(dir.join("chat_template.jinja")) {
                 Ok(text) => text,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound && style == ChatStyle::Mistral5 =>
+                {
+                    MISTRAL5_TEMPLATE.to_owned()
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => config["chat_template"]
                     .as_str()
                     .context("missing chat template")?
@@ -600,6 +611,13 @@ impl ChatTokenizer {
         TextDecoder::new(&self.tokenizer, self.byte_pieces.as_ref())
     }
 }
+
+const MISTRAL5_TEMPLATE: &str = r#"{%- for message in messages -%}
+{%- if message.role == 'system' -%}[SYSTEM_PROMPT]{{ message.content | default('') }}[/SYSTEM_PROMPT]
+{%- elif message.role == 'user' -%}[INST]{{ message.content | default('') }}[/INST]
+{%- elif message.role == 'assistant' -%}{% if message.reasoning_content %}[THINK]{{ message.reasoning_content }}[/THINK]{% endif %}{{ message.content | default('') }}
+{%- elif message.role == 'tool' -%}[TOOL_RESULTS]{{ message.content | default('') }}[/TOOL_RESULTS]
+{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}[INST]{%- endif -%}"#;
 
 fn structured_arguments(messages: &mut [Value]) {
     for m in messages {

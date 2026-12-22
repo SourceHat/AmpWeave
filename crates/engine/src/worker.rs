@@ -484,6 +484,22 @@ impl Forward for ampweave_cuda::native::glm5::runner::Runner {
     }
 }
 
+#[cfg(feature = "native")]
+impl Forward for ampweave_cuda::native::mistral5::Runner {
+    fn forward(&mut self, batch: &Batch) -> Result<Vec<(RequestId, Vec<f32>)>> {
+        self.forward(batch)
+    }
+
+    fn schedule(
+        &mut self,
+        live: &[RequestId],
+        restore: &[(RequestId, SnapshotKey)],
+        retained: &[SnapshotKey],
+    ) -> Result<()> {
+        self.schedule(live, restore, retained)
+    }
+}
+
 pub enum Command {
     Submit(Box<Submission>),
     OutputReady,

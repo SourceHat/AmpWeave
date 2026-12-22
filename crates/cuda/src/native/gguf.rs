@@ -152,6 +152,14 @@ impl Q8TensorLinear {
 }
 
 impl PackedLinear {
+    pub fn input_size(&self) -> usize {
+        self.k
+    }
+
+    pub fn output_size(&self) -> usize {
+        self.n
+    }
+
     pub fn q8_tensor_scratch_bytes(rows: usize, max_width: usize) -> Result<usize> {
         ensure!((1..=4096).contains(&rows), "invalid Q8 tensor batch");
         let row_bytes = unsafe { ampweave_gguf_score_workspace(1, max_width.try_into()?) };
@@ -363,6 +371,15 @@ impl PackedLinear {
             },
             "GGUF packed embeddings",
         )
+    }
+
+    pub fn gather_rows(
+        &self,
+        gpu: &Gpu,
+        ids: &CudaSlice<i32>,
+        out: &mut CudaSlice<u16>,
+    ) -> Result<()> {
+        self.gather(gpu, ids, out)
     }
 
     pub(super) fn score(

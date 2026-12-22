@@ -1,5 +1,19 @@
 # AmpWeave: public Rust inference engine
 
+## Mistral 5 native status (2026-12-22)
+
+The Mistral 5 branch now has a generic native GGUF loader and runner in
+`crates/cuda/src/native/mistral5.rs`, a Mistral chat style in
+`crates/core/src/chat.rs`, and `serve-mistral5` in the engine CLI. The loader
+keeps MXFP4, Q2_K and Q8_0 tensors packed and validates the full hybrid tensor
+contract before allocation. The runner owns per-request GDP/attention state and
+implements the hybrid residual, GDP, no-position-encoding attention, dense
+squared-ReLU FFN and latent expert route. It is an initial native reference
+path, not yet a qualified production profile: DSA top-k, FP8/FP16 cache storage,
+vision, MTP, tokenizer-ID parity and benchmark evidence remain release gates.
+Meshify profiles stay unchanged until those gates pass. No public source file
+contains GPU UUIDs, Meshify ports or DwarfStar integration.
+
 > Historical draft. The [approved plan](APPROVED_PLAN.md) governs the work.
 > See [current status](STATUS.md) for implementation evidence and the
 > [handoff](HANDOFF.md) for where to resume.
@@ -90,3 +104,30 @@ For the product pilot, package a non-root container with the CUDA userspace it n
 
 - Internal campaign: `/srv/meshify-work/projects/meshify-serving-perf/RESULTS.md`, `THEORY.md`, and the test receipts and rollback references in `best-config.json`.
 - Upstream references: [vLLM](https://github.com/vllm-project/vllm/tree/v0.34.0), [SGLang](https://github.com/sgl-project/sglang/tree/v0.5.23), [TabbyAPI](https://github.com/theroyallab/tabbyAPI/tree/47281587fafbd69e50aaf77c7626f390811126b6), [ExLlamaV3](https://github.com/turboderp-org/exllamav3/tree/v1.6.7), [FlashInfer hardware support](https://github.com/flashinfer-ai/flashinfer/tree/v0.7.5.post1), and [cudarc](https://crates.io/crates/cudarc/0.19.10).
+
+## 2026-12-18 shared-engine cache and reasoning update
+
+- `crates/engine/src/protocol.rs` accepts LiteLLM/OpenAI extension fields and
+  maps `prompt_cache_key` to the hashed cache namespace. Compatibility tests
+  cover `user`, `prompt_cache_key`, `parallel_tool_calls`, `top_k`,
+  `frequency_penalty`, `metadata`, and `litellm_params`.
+- `crates/core/src/chat.rs` preserves prior reasoning in rendered GLM history.
+  `crates/core/src/scheduler.rs` retains an exact prefix and edited-tail anchor
+  for recurrent contexts above 16,384 tokens, while shorter contexts keep two
+  exact snapshots. An initial HTTP regression exposed loss of the 1,024-token
+  hit in the short-context case; the context-sensitive policy fixed it.
+- CPU tests pass: 172 passed, 17 ignored, 0 failed. The locked native release
+  build passes. Installed runtime SHA-256:
+  `133fcd6c0563ef81841544cc6ec99d679bf4208b13c918cc5100b1b81491a6f2`.
+- GLM is ready on the same managed three-GPU UUID placement and port 8125.
+  Before the restart, aggregate service counters showed 681,728 cached prompt
+  tokens over seven completed requests, zero failed requests, three peer
+  edges, and zero host transport bytes. A guarded two-call synthetic request
+  through the engine returned HTTP 200 with LiteLLM compatibility fields; the
+  warm repeat reused 2,816/2,829 prompt tokens. The latest post-restart
+  aggregate sample has 239,616 cached and 130,210 computed prompt tokens,
+  three completed requests, one failed request, and one active request;
+  attribution is unknown. Three P2P edges have zero host fallback. The actual
+  LiteLLM gateway route remains untested. See
+  `.work/runs/20261218-engine-prefix-reasoning/receipt.json` and
+  `ledger.jsonl` for hashes, counters, launch state, and test evidence.

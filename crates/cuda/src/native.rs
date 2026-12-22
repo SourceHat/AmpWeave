@@ -35,6 +35,7 @@ pub mod ltx_time;
 pub mod mimo;
 pub mod mimo_attention;
 pub mod minimax_h3;
+pub mod mistral5;
 mod page_runs;
 mod prompt_lookup;
 pub mod qwen3vl;

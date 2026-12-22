@@ -1,0 +1,832 @@
+//! Native Mistral 5 weight loading and execution building blocks.
+//!
+//! This module intentionally contains only AmpWeave code.  The GGUF contract
+//! is described by `ampweave_core::gguf::mistral5`; model-specific deployment
+//! policy belongs to callers, not this public engine.
+
+use super::{Gpu, gguf::PackedLinear};
+use ampweave_core::{
+    gguf::{Archive, WeightType, mistral5::Config},
+    scheduler::{Batch, RequestId, SnapshotKey},
+};
+use anyhow::{Context, Result, ensure};
+use cudarc::driver::CudaSlice;
+use half::{bf16, f16};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+
+/// A projection in the native Mistral graph.  Quantized matrices stay packed
+/// on device; small dense matrices (norms, routers and control gates) are
+/// converted to FP16/FP32 once while loading.
+pub enum Matrix {
+    Packed(PackedLinear),
+    Dense(CudaSlice<u16>, usize, usize),
+}
+
+impl Matrix {
+    pub fn input(&self) -> usize {
+        match self {
+            Self::Packed(w) => w.input_size(),
+            Self::Dense(_, k, _) => *k,
+        }
+    }
+
+    pub fn output(&self) -> usize {
+        match self {
+            Self::Packed(w) => w.output_size(),
+            Self::Dense(_, _, n) => *n,
+        }
+    }
+
+    /// Project FP16 rows into FP32.  The packed path uses the MXFP4/Q2_K/Q8_0
+    /// CUDA primitive and the dense path uses AmpWeave's cuBLAS wrapper.
+    pub fn apply(
+        &self,
+        gpu: &Gpu,
+        input: &CudaSlice<u16>,
+        output: &mut CudaSlice<f32>,
+        rows: usize,
+        dense_scratch: &mut CudaSlice<u16>,
+    ) -> Result<()> {
+        ensure!(rows > 0 && rows <= input.len() / self.input());
+        ensure!(output.len() >= rows * self.output());
+        match self {
+            Self::Packed(weight) => weight.apply(gpu, input, output, rows, dense_scratch),
+            Self::Dense(weight, k, n) => {
+                ensure!(*k == self.input() && *n == self.output());
+                gpu.gemm(input, weight, output, (rows, *k, *n), true, true)
+            }
+        }
+    }
+}
+
+/// One Mistral hybrid block.  Optional fields are selected by the validated
+/// hybrid pattern (`M` GDP, `*` attention, `-` dense FFN, `ME` routed FFN).
+pub struct BlockWeights {
+    pub index: usize,
+    pub mixer: char,
+    pub routed_ffn: bool,
+    pub matrices: BTreeMap<String, Matrix>,
+    pub vectors: BTreeMap<String, CudaSlice<f32>>,
+    pub expert_up: Option<Vec<Matrix>>,
+    pub expert_down: Option<Vec<Matrix>>,
+}
+
+impl BlockWeights {
+    pub fn matrix(&self, suffix: &str) -> Result<&Matrix> {
+        self.matrices
+            .get(suffix)
+            .with_context(|| format!("missing Mistral block {} matrix {suffix}", self.index))
+    }
+
+    pub fn vector(&self, suffix: &str) -> Result<&CudaSlice<f32>> {
+        self.vectors
+            .get(suffix)
+            .with_context(|| format!("missing Mistral block {} vector {suffix}", self.index))
+    }
+}
+
+/// All model weights needed by the native text path.  The loader validates the
+/// public tensor contract before allocating any device memory.
+pub struct Weights {
+    pub config: Config,
+    pub vocab_size: usize,
+    pub embedding: Matrix,
+    pub output: Matrix,
+    pub output_wide_read: CudaSlice<f32>,
+    pub output_norm: CudaSlice<f32>,
+    pub blocks: Vec<BlockWeights>,
+    pub mtp: BTreeMap<String, Matrix>,
+    pub mtp_vectors: BTreeMap<String, CudaSlice<f32>>,
+    pub digest: String,
+}
+
+fn float_values(archive: &Archive, name: &str, ty: WeightType, bytes: usize) -> Result<Vec<f32>> {
+    let mut raw = vec![0u8; bytes];
+    archive.read_range(name, 0, &mut raw)?;
+    match ty {
+        WeightType::F32 => Ok(raw
+            .chunks_exact(4)
+            .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+            .collect()),
+        WeightType::F16 => Ok(raw
+            .chunks_exact(2)
+            .map(|x| f16::from_bits(u16::from_le_bytes(x.try_into().unwrap())).to_f32())
+            .collect()),
+        WeightType::Bf16 => Ok(raw
+            .chunks_exact(2)
+            .map(|x| bf16::from_bits(u16::from_le_bytes(x.try_into().unwrap())).to_f32())
+            .collect()),
+        _ => anyhow::bail!("{name} is not a dense floating tensor"),
+    }
+}
+
+fn load_vector(gpu: &Gpu, archive: &Archive, name: &str) -> Result<CudaSlice<f32>> {
+    let t = archive.tensors().get(name).context("missing vector")?;
+    ensure!(t.dimensions.len() == 1, "expected vector tensor {name}");
+    let values = float_values(archive, name, t.ty, t.bytes.try_into()?)?;
+    ensure!(
+        values.len() == t.dimensions[0] as usize,
+        "vector span mismatch: {name}"
+    );
+    gpu.upload(&values)
+}
+
+fn load_dense(gpu: &Gpu, archive: &Archive, name: &str) -> Result<Matrix> {
+    let t = archive
+        .tensors()
+        .get(name)
+        .context("missing dense matrix")?;
+    ensure!(t.dimensions.len() >= 2, "expected matrix tensor {name}");
+    let k = t.dimensions[0] as usize;
+    let n = t.dimensions[1..]
+        .iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b as usize))
+        .context("matrix shape overflow")?;
+    let values = float_values(archive, name, t.ty, t.bytes.try_into()?)?;
+    ensure!(values.len() == k * n, "matrix span mismatch: {name}");
+    let words = values
+        .into_iter()
+        .map(|x| f16::from_f32(x).to_bits())
+        .collect::<Vec<_>>();
+    Ok(Matrix::Dense(gpu.upload(&words)?, k, n))
+}
+
+fn load_matrix(gpu: &Gpu, archive: &Archive, name: &str) -> Result<Matrix> {
+    let t = archive.tensors().get(name).context("missing matrix")?;
+    ensure!(t.dimensions.len() >= 2, "expected matrix tensor {name}");
+    let k = t.dimensions[0] as usize;
+    let n = t.dimensions[1..]
+        .iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b as usize))
+        .context("matrix shape overflow")?;
+    if t.ty.projection_type().is_some() {
+        let mut packed = vec![0u8; t.bytes.try_into()?];
+        archive.read_range(name, 0, &mut packed)?;
+        return Ok(Matrix::Packed(PackedLinear::upload(
+            gpu, t.ty, k, n, &packed,
+        )?));
+    }
+    load_dense(gpu, archive, name)
+}
+
+fn parse_pattern(pattern: &str, count: usize) -> Result<Vec<(usize, char, bool)>> {
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 0;
+    while pos < chars.len() {
+        let mixer = chars[pos];
+        ensure!(
+            matches!(mixer, 'M' | '*' | '-'),
+            "invalid Mistral layer marker"
+        );
+        let routed = mixer != '-' && chars.get(pos + 1) == Some(&'E');
+        out.push((out.len(), mixer, routed));
+        pos += usize::from(routed) + 1;
+    }
+    ensure!(out.len() == count, "Mistral pattern block count mismatch");
+    Ok(out)
+}
+
+impl Weights {
+    pub fn load(gpu: &Gpu, archive: &Archive) -> Result<Arc<Self>> {
+        let config = archive.mistral5_config()?;
+        archive.mistral5_tensor_inventory(&config)?;
+        let vocab_size = archive
+            .tensors()
+            .get("token_embd.weight")
+            .context("missing token embedding")?
+            .dimensions
+            .get(1)
+            .copied()
+            .context("invalid token embedding shape")? as usize;
+        let embedding = load_matrix(gpu, archive, "token_embd.weight")?;
+        let output = load_matrix(gpu, archive, "output.weight")?;
+        let output_wide_read = load_vector(gpu, archive, "output_wide_read.weight")?;
+        let output_norm = load_vector(gpu, archive, "output_norm.weight")?;
+        let mut blocks = Vec::with_capacity(config.block_count);
+        for (index, mixer, routed_ffn) in
+            parse_pattern(&config.hybrid_layer_pattern, config.block_count)?
+        {
+            let mut matrices = BTreeMap::new();
+            let mut vectors = BTreeMap::new();
+            let mut expert_up = None;
+            let mut expert_down = None;
+            let prefix = format!("blk.{index}.");
+            for (name, tensor) in archive
+                .tensors()
+                .iter()
+                .filter(|(n, _)| n.starts_with(&prefix))
+            {
+                let suffix = name.strip_prefix(&prefix).unwrap();
+                if suffix == "ffn_up_exps.weight" || suffix == "ffn_down_exps.weight" {
+                    ensure!(
+                        tensor.dimensions.len() == 3,
+                        "expert bank must be rank three"
+                    );
+                    let k = tensor.dimensions[0] as usize;
+                    let n = tensor.dimensions[1] as usize;
+                    let experts = tensor.dimensions[2] as usize;
+                    let per_bytes = tensor.bytes / experts as u64;
+                    let mut bank = Vec::with_capacity(experts);
+                    for e in 0..experts {
+                        let mut packed = vec![0u8; per_bytes as usize];
+                        archive.read_range(name, per_bytes * e as u64, &mut packed)?;
+                        bank.push(Matrix::Packed(PackedLinear::upload(
+                            gpu, tensor.ty, k, n, &packed,
+                        )?));
+                    }
+                    if suffix == "ffn_up_exps.weight" {
+                        expert_up = Some(bank);
+                    } else {
+                        expert_down = Some(bank);
+                    }
+                    continue;
+                }
+                if tensor.dimensions.len() == 1 {
+                    vectors.insert(suffix.to_owned(), load_vector(gpu, archive, name)?);
+                } else {
+                    matrices.insert(suffix.to_owned(), load_matrix(gpu, archive, name)?);
+                }
+            }
+            blocks.push(BlockWeights {
+                index,
+                mixer,
+                routed_ffn,
+                matrices,
+                vectors,
+                expert_up,
+                expert_down,
+            });
+        }
+        let mut mtp = BTreeMap::new();
+        let mut mtp_vectors = BTreeMap::new();
+        for (name, tensor) in archive
+            .tensors()
+            .iter()
+            .filter(|(n, _)| n.starts_with("mtp."))
+        {
+            let suffix = name.strip_prefix("mtp.").unwrap().to_owned();
+            if tensor.dimensions.len() == 1 {
+                mtp_vectors.insert(suffix, load_vector(gpu, archive, name)?);
+            } else {
+                mtp.insert(suffix, load_matrix(gpu, archive, name)?);
+            }
+        }
+        gpu.synchronize()?;
+        Ok(Arc::new(Self {
+            config,
+            vocab_size,
+            embedding,
+            output,
+            output_wide_read,
+            output_norm,
+            blocks,
+            mtp,
+            mtp_vectors,
+            digest: archive.digest()?,
+        }))
+    }
+}
+
+/// Per-request recurrent and attention state.  State is kept separate from
+/// weights so the scheduler can admit multiple independent conversations.
+struct State {
+    position: usize,
+    residual: Vec<f32>,
+    kv_k: Vec<Vec<f32>>,
+    kv_v: Vec<Vec<f32>>,
+    idx_k: Vec<Vec<f32>>,
+    gdp: Vec<Vec<f32>>,
+}
+
+/// Native Mistral forwarder.  Projection work is dispatched through the
+/// packed GGUF CUDA primitives; the control path keeps the model's hybrid
+/// recurrent state explicit, which also makes prefix snapshots deterministic.
+pub struct Runner {
+    pub gpu: Gpu,
+    pub weights: Arc<Weights>,
+    pub context: usize,
+    pub slots: usize,
+    states: BTreeMap<RequestId, State>,
+    saved: BTreeMap<SnapshotKey, State>,
+    scratch: RefCell<CudaSlice<u16>>,
+}
+
+fn sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        x.exp() / (1.0 + x.exp())
+    }
+}
+
+fn rms(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let mean = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
+    let inv = (mean as f32 + eps).sqrt().recip();
+    x.iter().zip(w).map(|(v, g)| v * inv * g).collect()
+}
+
+fn layer_norm(x: &[f32], w: &[f32], bias: &[f32], eps: f32) -> Vec<f32> {
+    let mean = x.iter().map(|v| *v as f64).sum::<f64>() / x.len() as f64;
+    let var = x
+        .iter()
+        .map(|v| {
+            let d = *v as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / x.len() as f64;
+    let inv = (var as f32 + eps).sqrt().recip();
+    x.iter()
+        .zip(w)
+        .zip(bias)
+        .map(|((v, g), b)| ((*v - mean as f32) * inv) * g + b)
+        .collect()
+}
+
+fn sqrelu(x: &mut [f32], clamp: f32) {
+    for v in x {
+        let z = if clamp > 0.0 {
+            clamp * (*v / clamp).tanh()
+        } else {
+            *v
+        };
+        *v = if z > 0.0 { z * z } else { 0.0 };
+    }
+}
+
+impl Runner {
+    pub fn load(gpu: Gpu, archive: &Archive, context: usize, slots: usize) -> Result<Self> {
+        let weights = Weights::load(&gpu, archive)?;
+        ensure!(context > 0 && context <= weights.config.context_length && slots > 0);
+        let max_dense = weights
+            .blocks
+            .iter()
+            .flat_map(|b| b.matrices.values())
+            .chain(weights.mtp.values())
+            .filter_map(|m| match m {
+                Matrix::Dense(_, k, n) => Some(k * n),
+                Matrix::Packed(_) => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let scratch = gpu.zeros(max_dense.max(1))?;
+        Ok(Self {
+            gpu,
+            weights,
+            context,
+            slots,
+            states: BTreeMap::new(),
+            saved: BTreeMap::new(),
+            scratch: RefCell::new(scratch),
+        })
+    }
+
+    fn new_state(&self) -> State {
+        let e = self.weights.config.hidden_size;
+        let kv = self.weights.config.num_key_value_heads * self.weights.config.head_dim;
+        let mut kv_k = Vec::with_capacity(self.weights.blocks.len());
+        let mut kv_v = Vec::with_capacity(self.weights.blocks.len());
+        let mut idx_k = Vec::with_capacity(self.weights.blocks.len());
+        let mut gdp = Vec::with_capacity(self.weights.blocks.len());
+        for b in &self.weights.blocks {
+            if b.mixer == '*' {
+                kv_k.push(Vec::with_capacity(self.context * kv));
+                kv_v.push(Vec::with_capacity(self.context * kv));
+            } else {
+                kv_k.push(Vec::new());
+                kv_v.push(Vec::new());
+            }
+            idx_k.push(if b.mixer == '*' {
+                Vec::with_capacity(self.context * self.weights.config.dsa_head_dim)
+            } else {
+                Vec::new()
+            });
+            if b.mixer == 'M' {
+                gdp.push(vec![
+                    0.0;
+                    self.weights.config.gdp_v_heads
+                        * self.weights.config.gdp_qk_head_dim
+                        * self.weights.config.gdp_v_head_dim
+                ]);
+            } else {
+                gdp.push(Vec::new());
+            }
+        }
+        State {
+            position: 0,
+            residual: vec![0.0; e * self.weights.config.wide_residual_count],
+            kv_k,
+            kv_v,
+            idx_k,
+            gdp,
+        }
+    }
+
+    fn project(&self, m: &Matrix, x: &[f32]) -> Result<Vec<f32>> {
+        let words = x
+            .iter()
+            .map(|v| f16::from_f32(*v).to_bits())
+            .collect::<Vec<_>>();
+        let input = self.gpu.upload(&words)?;
+        let mut out = self.gpu.zeros(m.output())?;
+        m.apply(
+            &self.gpu,
+            &input,
+            &mut out,
+            1,
+            &mut self.scratch.borrow_mut(),
+        )?;
+        self.gpu.download(&out)
+    }
+
+    fn vector(&self, v: &CudaSlice<f32>) -> Result<Vec<f32>> {
+        self.gpu.download(v)
+    }
+
+    fn embedding(&self, token: u32) -> Result<Vec<f32>> {
+        let Matrix::Packed(weight) = &self.weights.embedding else {
+            anyhow::bail!("Mistral embedding must be packed")
+        };
+        let ids = self.gpu.upload(&[token as i32])?;
+        let mut out = self.gpu.zeros(self.weights.config.hidden_size)?;
+        weight.gather_rows(&self.gpu, &ids, &mut out)?;
+        Ok(self
+            .gpu
+            .download(&out)?
+            .into_iter()
+            .map(|x| f16::from_bits(x).to_f32())
+            .collect())
+    }
+
+    fn block_forward(&self, state: &mut State, b: &BlockWeights, _x: &[f32]) -> Result<Vec<f32>> {
+        let e = self.weights.config.hidden_size;
+        let wr = self.weights.config.wide_residual_count;
+        let read = self.vector(b.vector(if b.mixer == '*' || b.mixer == 'M' {
+            "attn_read.weight"
+        } else {
+            "ffn_read.weight"
+        })?)?;
+        let norm_name = if b.mixer == '*' || b.mixer == 'M' {
+            "attn_norm.weight"
+        } else {
+            "ffn_norm.weight"
+        };
+        let mut read_x = vec![0.0; e];
+        for k in 0..wr {
+            let w = sigmoid(*read.get(k).unwrap_or(&0.0));
+            for d in 0..e {
+                read_x[d] += w * state.residual[k * e + d];
+            }
+        }
+        let norm = self.vector(b.vector(norm_name)?)?;
+        let nx = rms(&read_x, &norm, self.weights.config.rms_norm_eps);
+        let mut u = if b.mixer == '*' {
+            self.attention(state, b, &nx)?
+        } else if b.mixer == 'M' {
+            self.gdp(state, b, &nx)?
+        } else {
+            self.dense_ffn(b, &nx)?
+        };
+        if b.routed_ffn {
+            let mut sx = vec![0.0; e];
+            let r = self.vector(b.vector("moe_sc_read.weight")?)?;
+            for k in 0..wr {
+                let w = sigmoid(*r.get(k).unwrap_or(&0.0));
+                for d in 0..e {
+                    sx[d] += w * state.residual[k * e + d];
+                }
+            }
+            let sn = rms(
+                &sx,
+                &self.vector(b.vector("moe_sc_norm.weight")?)?,
+                self.weights.config.rms_norm_eps,
+            );
+            u = self.moe(b, &sn, &nx)?;
+        }
+        let write = self.vector(b.vector(if b.routed_ffn || b.mixer == '-' {
+            "ffn_write.weight"
+        } else {
+            "attn_write.weight"
+        })?)?;
+        let retain = self.vector(b.vector(if b.routed_ffn || b.mixer == '-' {
+            "ffn_retain.weight"
+        } else {
+            "attn_retain.weight"
+        })?)?;
+        for k in 0..wr {
+            let gamma = 1.0 - sigmoid(-retain[k]);
+            let scale = 2.0 * sigmoid(write[k]);
+            for d in 0..e {
+                state.residual[k * e + d] = gamma * state.residual[k * e + d] + scale * u[d];
+            }
+        }
+        Ok(u)
+    }
+
+    fn dense_ffn(&self, b: &BlockWeights, x: &[f32]) -> Result<Vec<f32>> {
+        let mut h = self.project(b.matrix("ffn_up.weight")?, x)?;
+        sqrelu(&mut h, self.weights.config.squared_relu_tanh_clamp_scale);
+        self.project(b.matrix("ffn_down.weight")?, &h)
+    }
+
+    fn attention(&self, state: &mut State, b: &BlockWeights, x: &[f32]) -> Result<Vec<f32>> {
+        let h = self.weights.config.num_attention_heads;
+        let kvh = self.weights.config.num_key_value_heads;
+        let hd = self.weights.config.head_dim;
+        let q = self.project(b.matrix("attn_q.weight")?, x)?;
+        let k = self.project(b.matrix("attn_k.weight")?, x)?;
+        let v = self.project(b.matrix("attn_v.weight")?, x)?;
+        state.kv_k[b.index].extend_from_slice(&k);
+        state.kv_v[b.index].extend_from_slice(&v);
+        if self.weights.config.dsa_head_count > 0 {
+            let raw = self.project(b.matrix("idx_wk.weight")?, x)?;
+            let key = layer_norm(
+                &raw,
+                &self.vector(b.vector("idx_k_norm.weight")?)?,
+                &self.vector(b.vector("idx_k_norm.bias")?)?,
+                1e-6,
+            );
+            state.idx_k[b.index].extend_from_slice(&key);
+        }
+        let len = state.position + 1;
+        let mut selected = (0..len).collect::<Vec<_>>();
+        if self.weights.config.dsa_head_count > 0 && len > self.weights.config.dsa_top_k {
+            let qn = layer_norm(
+                x,
+                &self.vector(b.vector("idx_q_norm.weight")?)?,
+                &self.vector(b.vector("idx_q_norm.bias")?)?,
+                1e-6,
+            );
+            let qi = self.project(b.matrix("idx_wq_b.weight")?, &qn)?;
+            let wi = self.project(b.matrix("idx_weights.weight")?, x)?;
+            let ih = self.weights.config.dsa_head_count;
+            let id = self.weights.config.dsa_head_dim;
+            let scale = (ih * id) as f32;
+            let mut scores = Vec::with_capacity(len);
+            for p in 0..len {
+                let kk = &state.idx_k[b.index][p * id..(p + 1) * id];
+                let mut score = 0.0;
+                for head in 0..ih {
+                    let qh = &qi[head * id..(head + 1) * id];
+                    let dot = qh.iter().zip(kk).map(|(a, z)| a * z).sum::<f32>();
+                    if dot > 0.0 {
+                        score += wi[head] * dot;
+                    }
+                }
+                scores.push(score / scale.sqrt());
+            }
+            selected.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+            selected.truncate(self.weights.config.dsa_top_k);
+            selected.sort_unstable();
+        }
+        let rep = h / kvh;
+        let scale = (hd as f32).sqrt().recip();
+        let mut out = vec![0.0; h * hd];
+        for head in 0..h {
+            let kh = head / rep;
+            let qh = &q[head * hd..(head + 1) * hd];
+            let mut scores = Vec::with_capacity(selected.len());
+            let mut mx = f32::NEG_INFINITY;
+            for &p in &selected {
+                let kk = &state.kv_k[b.index][p * kvh * hd + kh * hd..p * kvh * hd + (kh + 1) * hd];
+                let s = qh.iter().zip(kk).map(|(a, c)| a * c).sum::<f32>() * scale;
+                mx = mx.max(s);
+                scores.push(s);
+            }
+            let z = scores
+                .iter_mut()
+                .map(|s| {
+                    *s = (*s - mx).exp();
+                    *s
+                })
+                .sum::<f32>();
+            for (i, s) in scores.into_iter().enumerate() {
+                let p = selected[i];
+                let vv = &state.kv_v[b.index][p * kvh * hd + kh * hd..p * kvh * hd + (kh + 1) * hd];
+                for d in 0..hd {
+                    out[head * hd + d] += s / z * vv[d];
+                }
+            }
+        }
+        self.project(b.matrix("attn_output.weight")?, &out)
+    }
+
+    fn gdp(&self, state: &mut State, b: &BlockWeights, x: &[f32]) -> Result<Vec<f32>> {
+        let qh = self.weights.config.gdp_qk_heads;
+        let vh = self.weights.config.gdp_v_heads;
+        let qd = self.weights.config.gdp_qk_head_dim;
+        let vd = self.weights.config.gdp_v_head_dim;
+        let nh = self.weights.config.gdp_num_householder;
+        let q = self.project(b.matrix("gdp_q.weight")?, x)?;
+        let k = self.project(b.matrix("gdp_k.weight")?, x)?;
+        let v = self.project(b.matrix("gdp_v.weight")?, x)?;
+        let decay = self.project(b.matrix("gdp_decay.weight")?, x)?;
+        let beta = self.project(b.matrix("gdp_beta.weight")?, x)?;
+        let gate = self.project(b.matrix("gdp_gate.weight")?, x)?;
+        let mut out = vec![0.0; vh * vd];
+        let group = vh / qh;
+        for h in 0..vh {
+            let mut s = state.gdp[b.index][h * qd * vd..(h + 1) * qd * vd].to_vec();
+            let d = (-decay[h].abs()).exp();
+            for z in &mut s {
+                *z *= d;
+            }
+            let qhead = h / group;
+            for u in 0..nh {
+                let ku = &k[(qhead * nh + u) * qd..(qhead * nh + u + 1) * qd];
+                let vu = &v[(h * nh + u) * vd..(h * nh + u + 1) * vd];
+                let bw = sigmoid(beta[h * nh + u]);
+                for j in 0..vd {
+                    let pred = (0..qd).map(|i| s[i * vd + j] * ku[i]).sum::<f32>();
+                    let diff = (vu[j] - pred) * bw;
+                    for i in 0..qd {
+                        s[i * vd + j] += ku[i] * diff;
+                    }
+                }
+            }
+            let qv = &q[qhead * qd..(qhead + 1) * qd];
+            for j in 0..vd {
+                out[h * vd + j] = (0..qd).map(|i| s[i * vd + j] * qv[i]).sum();
+            }
+            state.gdp[b.index][h * qd * vd..(h + 1) * qd * vd].copy_from_slice(&s);
+        }
+        let mut gated = out
+            .iter()
+            .zip(gate.iter())
+            .map(|(a, g)| a * sigmoid(*g) * (1.0 + *g))
+            .collect::<Vec<_>>();
+        let on = self.vector(b.vector("gdp_o_norm.weight")?)?;
+        for h in 0..qh {
+            let start = h * (gated.len() / qh);
+            let end = start + gated.len() / qh;
+            let n = rms(
+                &gated[start..end],
+                &on[start..end],
+                self.weights.config.rms_norm_eps,
+            );
+            gated[start..end].copy_from_slice(&n);
+        }
+        self.project(b.matrix("gdp_out.weight")?, &gated)
+    }
+
+    fn moe(&self, b: &BlockWeights, router_x: &[f32], x: &[f32]) -> Result<Vec<f32>> {
+        let logits = self.project(b.matrix("ffn_gate_inp.weight")?, router_x)?;
+        let bias = self.vector(b.vector("ffn_exp_probs_b")?)?;
+        let mut ids = (0..logits.len()).collect::<Vec<_>>();
+        ids.sort_by(|&a, &b| (logits[b] + bias[b]).total_cmp(&(logits[a] + bias[a])));
+        ids.truncate(self.weights.config.expert_used_count);
+        let latent = self.project(b.matrix("moe_down_proj.weight")?, router_x)?;
+        let mut acc = vec![0.0; self.weights.config.expert_latent_dim];
+        let ws = ids
+            .iter()
+            .map(|&i| (logits[i] + bias[i]).exp())
+            .collect::<Vec<_>>();
+        let z = ws.iter().sum::<f32>();
+        for (slot, &id) in ids.iter().enumerate() {
+            let mut h = self.project(
+                &b.expert_up
+                    .as_ref()
+                    .context("missing Mistral expert up bank")?[id],
+                &latent,
+            )?;
+            sqrelu(&mut h, self.weights.config.squared_relu_tanh_clamp_scale);
+            let y = self.project(
+                &b.expert_down
+                    .as_ref()
+                    .context("missing Mistral expert down bank")?[id],
+                &h,
+            )?;
+            let w = self.weights.config.expert_weight_scale * ws[slot] / z;
+            for d in 0..acc.len() {
+                acc[d] += w * y[d];
+            }
+        }
+        let an = self.vector(b.vector("moe_up_norm.weight")?)?;
+        let rn = rms(&acc, &an, self.weights.config.rms_norm_eps);
+        let mut out = self.project(b.matrix("moe_up_proj.weight")?, &rn)?;
+        let mut sh = self.project(b.matrix("ffn_up_shexp.weight")?, x)?;
+        sqrelu(&mut sh, self.weights.config.squared_relu_tanh_clamp_scale);
+        let shared = self.project(b.matrix("ffn_down_shexp.weight")?, &sh)?;
+        for (a, s) in out.iter_mut().zip(shared) {
+            *a += s;
+        }
+        Ok(out)
+    }
+
+    fn token(&self, state: &mut State, token: u32) -> Result<Vec<f32>> {
+        let emb = self.embedding(token)?;
+        if state.position == 0 {
+            for r in state
+                .residual
+                .chunks_exact_mut(self.weights.config.hidden_size)
+            {
+                r.copy_from_slice(&emb);
+            }
+        }
+        for b in &self.weights.blocks {
+            let _ = self.block_forward(state, b, &emb)?;
+        }
+        let e = self.weights.config.hidden_size;
+        let read = self.vector(&self.weights.output_wide_read)?;
+        let mut h = vec![0.0; e];
+        for k in 0..self.weights.config.wide_residual_count {
+            let w = sigmoid(*read.get(k).unwrap_or(&0.0));
+            for d in 0..e {
+                h[d] += w * state.residual[k * e + d];
+            }
+        }
+        let norm = rms(
+            &h,
+            &self.vector(&self.weights.output_norm)?,
+            self.weights.config.rms_norm_eps,
+        );
+        state.position += 1;
+        self.project(&self.weights.output, &norm)
+    }
+
+    pub fn schedule(
+        &mut self,
+        live: &[RequestId],
+        restore: &[(RequestId, SnapshotKey)],
+        retained: &[SnapshotKey],
+    ) -> Result<()> {
+        self.states.retain(|id, _| live.contains(id));
+        for &id in live {
+            let fresh = self.new_state();
+            self.states.entry(id).or_insert(fresh);
+        }
+        for &(id, key) in restore {
+            let saved = self
+                .saved
+                .get(&key)
+                .context("missing Mistral prefix state")?;
+            self.states.insert(id, saved.clone());
+        }
+        self.saved.retain(|k, _| retained.contains(k));
+        Ok(())
+    }
+
+    pub fn snapshot(&mut self, key: SnapshotKey) -> Result<()> {
+        let state = self
+            .states
+            .get(&key.request)
+            .context("missing Mistral request")?;
+        self.saved.insert(key, state.clone());
+        Ok(())
+    }
+
+    pub fn forward(&mut self, batch: &Batch) -> Result<Vec<(RequestId, Vec<f32>)>> {
+        let mut out = Vec::new();
+        for item in &batch.items {
+            let mut state = self
+                .states
+                .remove(&item.id)
+                .unwrap_or_else(|| self.new_state());
+            let mut logits = Vec::new();
+            for &token in &item.tokens {
+                logits = self.token(&mut state, token)?;
+            }
+            self.states.insert(item.id, state);
+            if item.logits {
+                out.push((item.id, logits));
+            }
+            if let Some(key) = item.snapshot_key() {
+                self.snapshot(key)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Clone for State {
+    fn clone(&self) -> Self {
+        Self {
+            position: self.position,
+            residual: self.residual.clone(),
+            kv_k: self.kv_k.clone(),
+            kv_v: self.kv_v.clone(),
+            idx_k: self.idx_k.clone(),
+            gdp: self.gdp.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_pattern;
+
+    #[test]
+    fn parses_hybrid_markers_and_e_suffix() {
+        assert_eq!(
+            parse_pattern("M-M*E-", 5).unwrap(),
+            vec![
+                (0, 'M', false),
+                (1, '-', false),
+                (2, 'M', false),
+                (3, '*', true),
+                (4, '-', false)
+            ]
+        );
+    }
+}

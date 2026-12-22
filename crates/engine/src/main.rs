@@ -4,7 +4,10 @@ use ampweave_core::model::{Snapshot, SnapshotSeal};
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, path::PathBuf};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+};
 
 mod serve_profile;
 use serve_profile::ServeOptions;
@@ -23,6 +26,8 @@ mod serve_image;
 mod serve_mimo;
 #[cfg(feature = "native")]
 mod serve_minimax_h3_image;
+#[cfg(feature = "native")]
+mod serve_mistral5;
 #[cfg(feature = "native")]
 mod serve_qwen_image;
 #[cfg(feature = "native")]
@@ -288,6 +293,9 @@ enum Command {
     /// Serve original DeepSeek V4.1 EXL3 text with Engram and optional DSpark.
     #[cfg(feature = "native")]
     ServeDeepseek(serve_deepseek::Args),
+    /// Serve a Mistral 5 GGUF with AmpWeave's native hybrid runner.
+    #[cfg(feature = "native")]
+    ServeMistral5(serve_mistral5::Args),
     #[cfg(feature = "native")]
     /// Serve an original HY4 Flash target with AmpWeave.
     ServeHy4(serve_hy4::Args),
@@ -958,6 +966,8 @@ async fn main() -> Result<()> {
         Command::ServeFlashNext(args) => return serve_flash_next::serve(args).await,
         #[cfg(feature = "native")]
         Command::ServeDeepseek(args) => return serve_deepseek::serve(args).await,
+        #[cfg(feature = "native")]
+        Command::ServeMistral5(args) => return serve_mistral5::serve(args).await,
         #[cfg(feature = "native")]
         Command::ServeHy4(args) => return serve_hy4::serve(args).await,
         #[cfg(feature = "native")]
