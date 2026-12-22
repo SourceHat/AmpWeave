@@ -1224,6 +1224,53 @@ impl Runner {
         )
     }
 
+    fn device_moe_tail(
+        &self,
+        device: &mut RequestState,
+        b: &BlockWeights,
+        expert_hidden: usize,
+        shared_hidden: usize,
+    ) -> Result<()> {
+        let config = &self.weights.config;
+        let up_ptrs = b.expert_up_ptrs.as_ref().context("missing fused Mistral expert up pointers")?;
+        let down_ptrs = b.expert_down_ptrs.as_ref().context("missing fused Mistral expert down pointers")?;
+        self.gpu.mistral5_mxfp4_expert_up(
+            &mut device.moe_hidden,
+            &device.moe_latent,
+            up_ptrs,
+            &device.expert_ids,
+            config.expert_used_count,
+            config.expert_latent_dim,
+            expert_hidden,
+            config.squared_relu_tanh_clamp_scale,
+        )?;
+        self.gpu.mistral5_q2k_expert_down(
+            &mut device.moe_acc,
+            &device.moe_hidden,
+            down_ptrs,
+            &device.expert_ids,
+            &device.expert_weights,
+            config.expert_used_count,
+            expert_hidden,
+            config.expert_latent_dim,
+        )?;
+        let up_norm = self.device_vector(b, "moe_up_norm.weight")?;
+        self.gpu.mistral5_rms_f32(&mut device.normalized, &device.moe_acc, up_norm, config.expert_latent_dim, config.rms_norm_eps)?;
+        self.device_project(device, b.matrix("moe_up_proj.weight")?, DeviceInput::Normalized, config.expert_latent_dim)?;
+        self.gpu.copy_view(&device.projection.slice(..config.hidden_size), &mut device.moe_main_out)?;
+        let shared_read = self.device_vector(b, "ffn_read.weight")?;
+        let shared_norm = self.device_vector(b, "ffn_norm.weight")?;
+        self.gpu.mistral5_wide_read_rms(&mut device.normalized, &device.residual, shared_read, shared_norm, config.hidden_size, config.wide_residual_count, config.rms_norm_eps)?;
+        self.device_project(device, b.matrix("ffn_up_shexp.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+        self.gpu.copy_view(&device.projection.slice(..shared_hidden), &mut device.moe_shared_hidden)?;
+        self.gpu.mistral5_sqrelu(&mut device.moe_shared_hidden, shared_hidden, config.squared_relu_tanh_clamp_scale)?;
+        self.device_project(device, b.matrix("ffn_down_shexp.weight")?, DeviceInput::MoeSharedHidden, shared_hidden)?;
+        self.gpu.copy_view(&device.projection.slice(..config.hidden_size), &mut device.moe_shared_out)?;
+        self.gpu.copy_view(&device.moe_main_out, &mut device.projection)?;
+        self.gpu.mistral5_axpy(&mut device.projection, &device.moe_shared_out, 1.0, config.hidden_size)?;
+        self.device_write(device, b, DeviceValue::Projection, None, true)
+    }
+
     fn device_moe(&self, device: &mut RequestState, b: &BlockWeights) -> Result<()> {
         let config = &self.weights.config;
         let up_bank = b.expert_up.as_ref().context("missing Mistral expert up bank")?;
@@ -1255,61 +1302,21 @@ impl Runner {
 
         self.device_project(device, b.matrix("moe_down_proj.weight")?, DeviceInput::Normalized, config.hidden_size)?;
         self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_latent)?;
-        if let (Some(up_ptrs), Some(down_ptrs)) = (&b.expert_up_ptrs, &b.expert_down_ptrs) {
-            self.gpu.mistral5_mxfp4_expert_up(
-                &mut device.moe_hidden,
-                &device.moe_latent,
-                up_ptrs,
-                &device.expert_ids,
-                config.expert_used_count,
-                config.expert_latent_dim,
-                expert_hidden,
-                config.squared_relu_tanh_clamp_scale,
-            )?;
-            self.gpu.mistral5_q2k_expert_down(
-                &mut device.moe_acc,
-                &device.moe_hidden,
-                down_ptrs,
-                &device.expert_ids,
-                &device.expert_weights,
-                config.expert_used_count,
-                expert_hidden,
-                config.expert_latent_dim,
-            )?;
-        } else {
-            self.gpu.clear(&mut device.moe_acc)?;
-            for (slot, &expert) in ids.iter().enumerate() {
-            if device.expert_graphs[b.index][expert].is_none() {
-                if let Some(graph) = self.gpu.capture(|| {
-                    self.device_expert(device, &up_bank[expert], &down_bank[expert], expert_hidden)
-                })? {
-                    device.expert_graphs[b.index][expert] = Some(graph);
+        if b.expert_up_ptrs.is_some() && b.expert_down_ptrs.is_some() {
+            if device.graphs[b.index].is_none() {
+                if let Some(graph) = self.gpu.capture(|| self.device_moe_tail(device, b, expert_hidden, shared_hidden))? {
+                    device.graphs[b.index] = Some(graph);
                 } else {
-                    self.device_expert(device, &up_bank[expert], &down_bank[expert], expert_hidden)?;
+                    self.device_moe_tail(device, b, expert_hidden, shared_hidden)?;
                 }
             }
-            if let Some(graph) = &device.expert_graphs[b.index][expert] {
+            if let Some(graph) = &device.graphs[b.index] {
                 graph.launch()?;
             }
-                self.gpu.mistral5_axpy(&mut device.moe_acc, &device.moe_y, scaled_weights[slot], config.expert_latent_dim)?;
-            }
+        } else {
+            anyhow::bail!("Mistral fused expert pointer tables are unavailable");
         }
-        let up_norm = self.device_vector(b, "moe_up_norm.weight")?;
-        self.gpu.mistral5_rms_f32(&mut device.normalized, &device.moe_acc, up_norm, config.expert_latent_dim, config.rms_norm_eps)?;
-        self.device_project(device, b.matrix("moe_up_proj.weight")?, DeviceInput::Normalized, config.expert_latent_dim)?;
-        self.gpu.copy_view(&device.projection.slice(..config.hidden_size), &mut device.moe_main_out)?;
-
-        let shared_read = self.device_vector(b, "ffn_read.weight")?;
-        let shared_norm = self.device_vector(b, "ffn_norm.weight")?;
-        self.gpu.mistral5_wide_read_rms(&mut device.normalized, &device.residual, shared_read, shared_norm, config.hidden_size, config.wide_residual_count, config.rms_norm_eps)?;
-        self.device_project(device, b.matrix("ffn_up_shexp.weight")?, DeviceInput::Normalized, config.hidden_size)?;
-        self.gpu.copy_view(&device.projection.slice(..shared_hidden), &mut device.moe_shared_hidden)?;
-        self.gpu.mistral5_sqrelu(&mut device.moe_shared_hidden, shared_hidden, config.squared_relu_tanh_clamp_scale)?;
-        self.device_project(device, b.matrix("ffn_down_shexp.weight")?, DeviceInput::MoeSharedHidden, shared_hidden)?;
-        self.gpu.copy_view(&device.projection.slice(..config.hidden_size), &mut device.moe_shared_out)?;
-        self.gpu.copy_view(&device.moe_main_out, &mut device.projection)?;
-        self.gpu.mistral5_axpy(&mut device.projection, &device.moe_shared_out, 1.0, config.hidden_size)?;
-        self.device_write(device, b, DeviceValue::Projection, None, true)
+        Ok(())
     }
 
     fn attention_device(
