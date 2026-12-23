@@ -4,13 +4,16 @@ The installed shared runtime is `/srv/meshify-work/ampweave-runtime/ampweave`, S
 
 GPU8 hardware repair is complete: one TPC (two SMs) was disabled on UUID `GPU-412ba3c1-2ab6-fe93-7613-ed8882148df1`. Qwen 8181 is restored on that UUID and is ready on the 48 GiB two-slot tier with the canonical sampler defaults. The readiness receipt is in `../evidence/pex-throughput-20261221/gpu8-repaired-8181-readiness-20261221.json`. The endpoint had live external traffic (68 requests, 23 completed, 2 active, 6 queued, 37 failed at the latest readback); no Xid, CUDA, or OOM error was observed. The live-safe tool/reasoning canary passed under concurrent traffic; do not add GPU-specific UUID logic to AmpWeave.
 
-Mistral 5 Nano still has two Meshify compatibility profiles,
-`mistral5-nano-fp8-kv-fp16-dsa` and `mistral5-nano-fp16-kv`; they have not been
-switched over. The public `mistral5-mxfp4-parser` work now includes a native
-AmpWeave GGUF loader, packed MXFP4/Q2_K/Q8_0 projection path, hybrid residual,
-GDP, attention, latent-MoE and dense-FFN forwarder, request state snapshots,
-Mistral chat style, and the `serve-mistral5` command. It has no GPU UUIDs,
-Meshify paths, or fixed concurrency policy and has no DwarfStar dependency.
+Mistral 5 Nano has four Meshify native/experimental profiles for FP16, FP8 and
+NemoSand variants, all using the installed runtime
+`ampweave-mistral5-native-d87deff` (SHA-256
+`c660536e5f0047f758c7580b09ca1f1a21a371b15ae17ec824e321be5b4d9365`) from
+AmpWeave commit `d87deff`. The public `mistral5-mxfp4-parser` work includes a
+native AmpWeave GGUF loader, packed MXFP4/Q2_K/Q8_0 projection path, hybrid
+residual, GDP, attention, latent-MoE and dense-FFN forwarder, request state
+snapshots, Mistral chat style, and the `serve-mistral5` command. It has no GPU
+UUIDs, Meshify paths, or fixed concurrency policy and has no DwarfStar
+dependency.
 Tekken tokenizer IDs now match the DwarfStar reference for the checked prompts;
 Q2_K dispatch, Mistral residual/GDP/MoE equations, Mistral settings markers and
 native KV page budgets are fixed. The native path still needs vision/MTP,

@@ -21,15 +21,15 @@ direct greedy parity, vision and MTP checks, and the 16K/65K/490K plus five- or
 three-request concurrency probes. Until those checks are run on an admitted
 card, the profiles must not claim native qualification.
 
-The current public candidate is commit `c6fd5b6` on
-`mistral5-native-ampweave`. It keeps static control vectors and dense GDP
-convolution weights in host-side immutable caches, avoiding repeated CUDA
-downloads during the CPU reference walk. This is a correctness-preserving
-control-path optimization, not a throughput qualification: the GPU0 candidate
-smoke measured `2.225 tok/s` median over six eight-token requests, while the
-installed DwarfStar FP16 reference measured `47.71 tok/s` on its streaming
-probe. The native path remains experimental until its device-resident
-execution, direct greedy parity, vision and MTP gates are complete.
+The current public candidate is commit `d87deff` on
+`mistral5-native-ampweave`. Routed decode now keeps router top-k selection and
+expert weights on the GPU, and the expert kernels use device-side route
+parallelism. The MXFP4 expert-up kernel also covers the complete expert hidden
+vector. These changes preserve the experimental status: the matched warm
+screen measured `28.31 tok/s` median against a `28.51 tok/s` native control,
+while the installed DwarfStar FP16 reference measured `47.71 tok/s` on its
+streaming probe. The native path remains unqualified until direct greedy
+parity, vision/MTP, and the throughput target pass.
 
 ## NemoSand experiment
 
