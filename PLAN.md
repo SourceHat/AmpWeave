@@ -2,6 +2,29 @@
 
 ## Mistral 5 native status (2026-12-22)
 
+### 22:40 GPU routing experiment
+
+The routed decode path no longer downloads router logits or uploads selected
+routes. A device `router_topk` kernel applies the per-block probability bias,
+stable top-k selection, sigmoid normalization and configured route scale into
+the request buffers. The Q2_K expert-down kernel was changed from one warp per
+row with serial route traversal to four route-parallel warps computing adjacent
+rows. This is pending build, parity, and an A/B decode measurement; no speed
+claim is made yet.
+
+### 23:00-01:02 A/B results
+
+The exact warm six-sample control screen (524K context, f16 KV, 96 output
+tokens, three warm samples after startup) measured `28.51 tok/s` median. The
+GPU-router plus route-parallel Q2_K build measured `28.31 tok/s`; the missing
+MXFP4 expert-up rows were corrected separately for parity but did not change
+the screen. The FP32 packed-projection shortcut measured `27.70 tok/s` and was
+reverted. Main MXFP4 and Q2_K paired-row GEMV candidates measured `27.89` and
+`28.02 tok/s` respectively and were reverted. The retained changes are the
+device router/top-k path, route-parallel expert-down kernel, and the MXFP4
+expert-up row-coverage correction. The current native path remains below the
+recorded DwarfStar `47.71 tok/s` target; no performance-win claim is made.
+
 The native Mistral path now uses Tekken vocabulary-ID-ranked byte-level BPE,
 including the GPT-2 byte decoder, BOS/[INST] framing and model-settings markers.
 The packed CUDA dispatcher includes Q2_K in addition to MXFP4 and Q8_0. The

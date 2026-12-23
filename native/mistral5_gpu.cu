@@ -143,26 +143,45 @@ __device__ float q2k_value(const uint8_t* b, int j) {
 __global__ void mxfp4_expert_up(float* out, const float* latent, const uint64_t* ids,
                                 const int32_t* experts,
                                 int top, int latent_dim, int intermediate, float clamp) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    // Four warps cover eight rows by keeping the latent activation in a
+    // register while decoding two adjacent MXFP4 rows.  The old launch used
+    // the same eight-row grid but emitted only four rows per block.
+    const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    const int row1 = row0 + 1;
     const int route = blockIdx.y;
     const int lane = threadIdx.x & 31;
-    if (row >= intermediate) return;
+    if (row0 >= intermediate) return;
     const uint8_t* base = reinterpret_cast<const uint8_t*>(ids[experts[route]]);
-    float sum = 0.0f;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
     const int blocks = latent_dim / 32;
     for (int block = lane; block < blocks * 32; block += 32) {
         const int j = block;
-        const uint8_t* b = base + (size_t(row) * blocks + j / 32) * 17;
-        const uint8_t packed = b[1 + (j % 32 < 16 ? j % 32 : j % 32 - 16)];
-        const int code = j % 32 < 16 ? packed & 15 : packed >> 4;
-        const uint8_t e = b[0];
-        const float scale = e == 0 ? 0x1p-127f : __int_as_float(int(e) << 23);
-        sum = fmaf(scale * mxfp4_code(code), latent[j], sum);
+        const float x = latent[j];
+        const uint8_t* b0 = base + (size_t(row0) * blocks + j / 32) * 17;
+        const uint8_t packed0 = b0[1 + (j % 32 < 16 ? j % 32 : j % 32 - 16)];
+        const int code0 = j % 32 < 16 ? packed0 & 15 : packed0 >> 4;
+        const float scale0 = b0[0] == 0 ? 0x1p-127f : __int_as_float(int(b0[0]) << 23);
+        sum0 = fmaf(scale0 * mxfp4_code(code0), x, sum0);
+        if (row1 < intermediate) {
+            const uint8_t* b1 = base + (size_t(row1) * blocks + j / 32) * 17;
+            const uint8_t packed1 = b1[1 + (j % 32 < 16 ? j % 32 : j % 32 - 16)];
+            const int code1 = j % 32 < 16 ? packed1 & 15 : packed1 >> 4;
+            const float scale1 = b1[0] == 0 ? 0x1p-127f : __int_as_float(int(b1[0]) << 23);
+            sum1 = fmaf(scale1 * mxfp4_code(code1), x, sum1);
+        }
     }
-    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+    for (int d = 16; d; d >>= 1) {
+        sum0 += __shfl_down_sync(0xffffffffu, sum0, d);
+        sum1 += __shfl_down_sync(0xffffffffu, sum1, d);
+    }
     if (lane == 0) {
-        sum = clamp > 0 ? clamp * tanhf(sum / clamp) : sum;
-        out[route * intermediate + row] = sum > 0 ? sum * sum : 0;
+        sum0 = clamp > 0 ? clamp * tanhf(sum0 / clamp) : sum0;
+        out[route * intermediate + row0] = sum0 > 0 ? sum0 * sum0 : 0;
+        if (row1 < intermediate) {
+            sum1 = clamp > 0 ? clamp * tanhf(sum1 / clamp) : sum1;
+            out[route * intermediate + row1] = sum1 > 0 ? sum1 * sum1 : 0;
+        }
     }
 }
 
@@ -187,6 +206,83 @@ __global__ void q2k_expert_down(float* out, const float* hidden, const uint64_t*
         if (lane == 0) sum = fmaf(weights[route], part, sum);
     }
     if (lane == 0) out[token * latent_dim + row] = sum;
+}
+
+// Route-parallel Q2_K down projection.  The previous kernel assigned one warp
+// per output row and walked all selected experts serially.  Four warps now
+// process routes in parallel while each warp computes two adjacent rows; this
+// keeps the route reduction on device and exposes the top-k work to the SMs.
+__global__ void q2k_expert_down_parallel(float* out, const float* hidden,
+                                         const uint64_t* ids, const int32_t* experts,
+                                         const float* weights, int top, int intermediate,
+                                         int latent_dim) {
+    const int row0 = blockIdx.x * 2;
+    const int row1 = row0 + 1;
+    const int token = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (row0 >= latent_dim) return;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    const int blocks = intermediate / 256;
+    for (int slot = warp; slot < top; slot += 4) {
+        const int route = token * top + slot;
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(ids[experts[route]]);
+        float part0 = 0.0f;
+        float part1 = 0.0f;
+        for (int j = lane; j < intermediate; j += 32) {
+            const float x = hidden[route * intermediate + j];
+            const uint8_t* b0 = base + (size_t(row0) * blocks + j / 256) * 84;
+            part0 = fmaf(q2k_value(b0, j % 256), x, part0);
+            if (row1 < latent_dim) {
+                const uint8_t* b1 = base + (size_t(row1) * blocks + j / 256) * 84;
+                part1 = fmaf(q2k_value(b1, j % 256), x, part1);
+            }
+        }
+        for (int d = 16; d; d >>= 1) {
+            part0 += __shfl_down_sync(0xffffffffu, part0, d);
+            part1 += __shfl_down_sync(0xffffffffu, part1, d);
+        }
+        if (lane == 0) {
+            sum0 = fmaf(weights[route], part0, sum0);
+            sum1 = fmaf(weights[route], part1, sum1);
+        }
+    }
+    __shared__ float partial0[4];
+    __shared__ float partial1[4];
+    if (lane == 0) {
+        partial0[warp] = sum0;
+        partial1[warp] = sum1;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        out[token * latent_dim + row0] = (partial0[0] + partial0[1]) + (partial0[2] + partial0[3]);
+        if (row1 < latent_dim)
+            out[token * latent_dim + row1] = (partial1[0] + partial1[1]) + (partial1[2] + partial1[3]);
+    }
+}
+
+__global__ void router_topk(const float* logits, const float* bias, int32_t* ids,
+                            float* weights, int experts, int top, float scale) {
+    if (blockIdx.x || threadIdx.x) return;
+    float best_score[32];
+    int best_id[32];
+    for (int k = 0; k < top; ++k) { best_score[k] = -CUDART_INF_F; best_id[k] = -1; }
+    for (int e = 0; e < experts; ++e) {
+        const float score = 1.0f / (1.0f + expf(-logits[e])) + bias[e];
+        int at = top;
+        for (int k = 0; k < top; ++k) if (score > best_score[k]) { at = k; break; }
+        if (at == top) continue;
+        for (int k = top - 1; k > at; --k) { best_score[k] = best_score[k - 1]; best_id[k] = best_id[k - 1]; }
+        best_score[at] = score; best_id[at] = e;
+    }
+    float total = 0.0f;
+    for (int k = 0; k < top; ++k) total += 1.0f / (1.0f + expf(-logits[best_id[k]]));
+    total = fmaxf(total, 1e-8f);
+    for (int k = 0; k < top; ++k) {
+        ids[k] = best_id[k];
+        weights[k] = scale * (1.0f / (1.0f + expf(-logits[best_id[k]]))) / total;
+    }
 }
 
 __global__ void attention_append_f16(__half* cache_k, __half* cache_v,
@@ -384,8 +480,16 @@ extern "C" int ampweave_mistral5_q2k_expert_down(cudaStream_t stream, float* out
     int top, int intermediate, int latent_dim) {
     if (!stream || !out || !hidden || !ids || !experts || !weights || top < 1 || intermediate < 256 || latent_dim < 1)
         return cudaErrorInvalidValue;
-    q2k_expert_down<<<dim3((latent_dim + 3) / 4, 1), 128, 0, stream>>>(
+    q2k_expert_down_parallel<<<dim3((latent_dim + 1) / 2, 1), 128, 0, stream>>>(
         out, hidden, ids, experts, weights, top, intermediate, latent_dim);
+    return cudaPeekAtLastError();
+}
+
+extern "C" int ampweave_mistral5_router_topk(cudaStream_t stream, const float* logits,
+    const float* bias, int32_t* ids, float* weights, int experts, int top, float scale) {
+    if (!stream || !logits || !bias || !ids || !weights || experts < 1 || top < 1 || top > 32)
+        return cudaErrorInvalidValue;
+    router_topk<<<1, 1, 0, stream>>>(logits, bias, ids, weights, experts, top, scale);
     return cudaPeekAtLastError();
 }
 

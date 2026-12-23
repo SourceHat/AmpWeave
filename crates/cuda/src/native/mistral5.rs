@@ -1276,34 +1276,44 @@ impl Runner {
         let expert_hidden = up_bank[0].output();
         let shared_hidden = b.matrix("ffn_up_shexp.weight")?.output();
 
-        self.device_project(device, b.matrix("ffn_gate_inp.weight")?, DeviceInput::Normalized, config.hidden_size)?;
-        self.gpu.copy_view(&device.projection.slice(..config.expert_count), &mut device.moe_router)?;
-        let logits = self.gpu.download(&device.moe_router)?;
-        let bias = b.vector("ffn_exp_probs_b")?;
-        let mut ids = (0..config.expert_count).collect::<Vec<_>>();
-        ids.sort_by(|&a, &b| {
-            let sb = sigmoid(logits[b]) + bias[b];
-            let sa = sigmoid(logits[a]) + bias[a];
-            sb.total_cmp(&sa).then(a.cmp(&b))
-        });
-        ids.truncate(config.expert_used_count);
-        let weights = ids.iter().map(|&i| sigmoid(logits[i])).collect::<Vec<_>>();
-        let total = weights.iter().sum::<f32>().max(1e-8);
-        let ids_i32 = ids.iter().map(|&i| i as i32).collect::<Vec<_>>();
-        let scaled_weights = weights
-            .iter()
-            .map(|w| config.expert_weight_scale * *w / total)
-            .collect::<Vec<_>>();
-        self.gpu.upload_view(&ids_i32, &mut device.expert_ids.slice_mut(..ids_i32.len()))?;
-        self.gpu.upload_view(&scaled_weights, &mut device.expert_weights.slice_mut(..scaled_weights.len()))?;
-
-        self.device_project(device, b.matrix("moe_down_proj.weight")?, DeviceInput::Normalized, config.hidden_size)?;
-        self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_latent)?;
         if b.expert_up_ptrs.is_some() && b.expert_down_ptrs.is_some() {
             if device.graphs[b.index].is_none() {
-                if let Some(graph) = self.gpu.capture(|| self.device_moe_tail(device, b, expert_hidden, shared_hidden))? {
+                if let Some(graph) = self.gpu.capture(|| {
+                    self.device_project(device, b.matrix("ffn_gate_inp.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+                    self.gpu.copy_view(&device.projection.slice(..config.expert_count), &mut device.moe_router)?;
+                    // Keep routing on the device. The old path downloaded all
+                    // router logits, sorted them on the host, then uploaded
+                    // selected routes on every decode token.
+                    let bias = self.device_vector(b, "ffn_exp_probs_b")?;
+                    self.gpu.mistral5_router_topk(
+                        &device.moe_router,
+                        bias,
+                        &mut device.expert_ids,
+                        &mut device.expert_weights,
+                        config.expert_count,
+                        config.expert_used_count,
+                        config.expert_weight_scale,
+                    )?;
+                    self.device_project(device, b.matrix("moe_down_proj.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+                    self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_latent)?;
+                    self.device_moe_tail(device, b, expert_hidden, shared_hidden)
+                })? {
                     device.graphs[b.index] = Some(graph);
                 } else {
+                    self.device_project(device, b.matrix("ffn_gate_inp.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+                    self.gpu.copy_view(&device.projection.slice(..config.expert_count), &mut device.moe_router)?;
+                    let bias = self.device_vector(b, "ffn_exp_probs_b")?;
+                    self.gpu.mistral5_router_topk(
+                        &device.moe_router,
+                        bias,
+                        &mut device.expert_ids,
+                        &mut device.expert_weights,
+                        config.expert_count,
+                        config.expert_used_count,
+                        config.expert_weight_scale,
+                    )?;
+                    self.device_project(device, b.matrix("moe_down_proj.weight")?, DeviceInput::Normalized, config.hidden_size)?;
+                    self.gpu.copy_view(&device.projection.slice(..config.expert_latent_dim), &mut device.moe_latent)?;
                     self.device_moe_tail(device, b, expert_hidden, shared_hidden)?;
                 }
             }

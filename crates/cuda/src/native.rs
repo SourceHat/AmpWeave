@@ -123,6 +123,10 @@ unsafe extern "C" {
         stream: Ptr, out: Ptr, hidden: Const, ids: Const, experts: Const,
         weights: Const, top: i32, intermediate: i32, latent_dim: i32,
     ) -> i32;
+    fn ampweave_mistral5_router_topk(
+        stream: Ptr, logits: Const, bias: Const, ids: Ptr, weights: Ptr,
+        experts: i32, top: i32, scale: f32,
+    ) -> i32;
     fn ampweave_mistral5_attention_append_f16(
         stream: Ptr, cache_k: Ptr, cache_v: Ptr, k: Const, v: Const, pos: i32, width: i32,
     ) -> i32;
@@ -841,6 +845,26 @@ impl Gpu {
                 self.read(weights), top.try_into()?, intermediate.try_into()?, latent_dim.try_into()?,
             )
         }, "Mistral fused Q2_K expert down")
+    }
+
+    pub(crate) fn mistral5_router_topk(
+        &self,
+        logits: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        ids: &mut CudaSlice<i32>,
+        weights: &mut CudaSlice<f32>,
+        experts: usize,
+        top: usize,
+        scale: f32,
+    ) -> Result<()> {
+        ensure!(experts > 0 && logits.len() >= experts && bias.len() >= experts);
+        ensure!(top > 0 && top <= 32 && ids.len() >= top && weights.len() >= top);
+        status(unsafe {
+            ampweave_mistral5_router_topk(
+                self.raw(), self.read(logits), self.read(bias), self.write(ids),
+                self.write(weights), experts.try_into()?, top.try_into()?, scale,
+            )
+        }, "Mistral device router top-k")
     }
 
     pub(crate) fn mistral5_attention_append_f16(
