@@ -57,6 +57,7 @@ formats are listed by `ampweave <command> --help`.
 | Models | Command |
 | --- | --- |
 | Qwen4 MoE EXL3 | `serve-qwen4` |
+| Cyber-Frost Qwen-compatible EXL3 K6/K8 | `serve-qwen4` (same Qwen4 layout; model-specific checkpoint) |
 | Supported AWQ, EXL3, and AmpWeave text packs | `serve` with a snapshot lock; see [AmpWeave v1](ampweave-v1.md) and the [Qwen hybrid guide](qwen-hybrid.md) |
 | Inkling GGUF with its tokenizer | `serve-gguf` |
 | Flash Next EXL3 | `serve-flash-next` |
@@ -65,6 +66,21 @@ formats are listed by `ampweave <command> --help`.
 | Wan video | `serve-wan` |
 
 For additional commands, run `ampweave --help`.
+
+### NVFP4 model variants
+
+Cyber-Frost is an abliterated Qwen-compatible model family. Its EXL3 K6/K8
+packs use the native `serve-qwen4` path above and remain interchangeable with
+Qwen4 at the API layer when the model-specific checkpoint and tokenizer are
+selected.
+
+The published Cyber-Frost NVFP4 safetensors checkpoint is a separate vLLM
+profile. It is documented as a supported deployment variant, but it is not an
+AmpWeave backend and AmpWeave does not ship vLLM, Python, or model weights.
+Operators who select that variant must use the pinned external launcher and
+its own profile-level qualification. The NVFP4 K/V cache patch in the
+`qwen4-nvfp4-kv-20261214` development branch is not part of this release until
+it is rebased and passes the current Qwen tests.
 
 Flash Next's two GPU SM80 layout can use `--resident-recurrent-qkv` with a
 fixed KV pool and fixed-order matmul. It keeps about 1.76 GiB of reconstructed
