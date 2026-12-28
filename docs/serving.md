@@ -58,6 +58,7 @@ formats are listed by `ampweave <command> --help`.
 | --- | --- |
 | Qwen4 MoE EXL3 | `serve-qwen4` |
 | Cyber-Frost Qwen-compatible EXL3 K6/K8 | `serve-qwen4` (same Qwen4 layout; model-specific checkpoint) |
+| Mistral 5 Nano GGUF | `serve-mistral5` |
 | Supported AWQ, EXL3, and AmpWeave text packs | `serve` with a snapshot lock; see [AmpWeave v1](ampweave-v1.md) and the [Qwen hybrid guide](qwen-hybrid.md) |
 | Inkling GGUF with its tokenizer | `serve-gguf` |
 | Flash Next EXL3 | `serve-flash-next` |

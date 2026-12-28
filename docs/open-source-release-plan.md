@@ -1,22 +1,23 @@
 # Open Source Release Plan
 
-This is the execution record for the AmpWeave public release candidate.
-Publication remains the final separately reviewed action.
+This is the execution record for the AmpWeave public source release.
+Publication remains a separate operator action after archive review.
 
 ## Execution status
 
 - Steps 1-3 are implemented: the support matrix/API contract is documented,
   shared JSON streaming/schema tests pass, `/v1/models` now reports capability
   flags, and unsupported image/video parts return explicit 400 errors.
-- Step 4 is complete on `production-open-source-20261228`: the finished
-  Mistral commit `cb07e7e` is integrated as `a8bca1e`.
+- Step 4 is complete on `main`: the Mistral native path and shared API work are
+  integrated in the release commit.
 - Step 5 passes: `cargo check --workspace --all-targets --locked --offline`,
   `cargo test --workspace --locked --offline`, and the native CUDA release
   build. The suite includes 60 engine, 115 core, 2 FITQ, and all other
   workspace tests; 10 CPU benchmark tests remain intentionally ignored.
 - Step 6 is staged: Apache-2.0 metadata, native notices, a reproducible
-  release archive, SBOM, and container context are being generated. Model
-  weights and local Meshify profiles remain outside the public source tree.
+  release archive, SBOM, and container context are generated from `main`.
+  Model weights, local Meshify profiles, credentials, and GPU identifiers stay
+  outside the public source tree.
 
 ## 1. Freeze the support matrix and API contract
 

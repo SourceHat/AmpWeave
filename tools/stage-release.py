@@ -93,7 +93,7 @@ def native_build_info(binary):
 def release_files(args):
     packages = list(rust_packages(args.cargo_metadata, args.source, args.target_dir))
     files = {
-        "README.md": README.encode(),
+        "README.md": args.source / "README.md",
         "LICENSE": args.source / "LICENSE",
         "NOTICE": args.source / "NOTICE",
         "THIRD_PARTY.md": args.source / "THIRD_PARTY.md",

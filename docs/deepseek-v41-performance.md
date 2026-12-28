@@ -28,7 +28,7 @@ replace the `GPU-*` values with the three admitted peer UUIDs:
 ```sh
 UUIDS="GPU-first,GPU-second,GPU-third"
 MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1214-EXL3-2.5bpw"
-ENGRAM_DIR="/var/cache/ampweave/engram/deepseek-v41-1214-r1"
+ENGRAM_DIR="/var/cache/meshify/engram/deepseek-v41-1214-r1"
 
 CUDA_VISIBLE_DEVICES="$UUIDS" \
 LD_LIBRARY_PATH=/usr/local/cuda-13.1/lib64 \
