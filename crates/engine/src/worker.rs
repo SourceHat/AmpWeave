@@ -1946,6 +1946,7 @@ mod tests {
                     tool_dialect: crate::protocol::ToolDialect::Json,
                     hy4: None,
                     qwen_effort: None,
+                    output_format: crate::protocol::OutputFormat::Text,
                 }),
                 stop: StopFilter::default(),
                 choice: 0,

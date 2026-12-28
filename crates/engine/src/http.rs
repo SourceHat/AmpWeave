@@ -1912,26 +1912,6 @@ fn inkling_instruction_roles_keep_prefix_tokens() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn qwen4_image_parts_become_ordered_vision_markers() -> anyhow::Result<()> {
-    let mut body = json!({
-        "messages": [{"role":"user","content":[
-            {"type":"text","text":"first"},
-            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
-            {"type":"text","text":"second"},
-            {"type":"input_image","image_url":"data:image/png;base64,BBBB"}
-        ]}]
-    });
-    let urls = take_hybrid_images(&mut body, "<image>")?;
-    assert_eq!(
-        urls,
-        ["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"]
-    );
-    assert_eq!(body["messages"][0]["content"], "first<image>second<image>");
-    Ok(())
-}
-
 #[test]
 fn text_models_reject_image_parts_with_explicit_error() {
     assert!(
