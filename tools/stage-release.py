@@ -104,6 +104,7 @@ def release_files(args):
         "docs/inkling-measurements.md": args.source / "docs/inkling-measurements.md",
         "docs/serving.md": args.source / "docs/serving.md",
         "docs/model-support-matrix.md": args.source / "docs/model-support-matrix.md",
+        "docs/open-source-release-plan.md": args.source / "docs/open-source-release-plan.md",
         "notices/native-revisions.txt": args.native_deps / "revisions.txt",
     }
     for name in BINARIES:
