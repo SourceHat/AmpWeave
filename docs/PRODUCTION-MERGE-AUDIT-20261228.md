@@ -51,6 +51,26 @@ They are not merged into production automatically. The `perf/1214-*`,
 `perf/qwen4-replay-20261221`, and `text-unified-closeout` histories are already
 ancestors of the candidate base.
 
+### Qwen and Cyber-Frost model variants
+
+Qwen4 NVFP4 and Cyber-Frost are model/runtime variants, not separate engine
+families. Cyber-Frost is the abliterated Qwen-compatible checkpoint and can use
+the same Qwen4 serving path when served from its EXL3 K6/K8 packs. The managed
+Cyber-Frost K6/K8 profiles point at AmpWeave and share the Qwen4 replica pool;
+their weights and profile metadata stay model-specific.
+
+The currently active replicas are Qwen4 EXL3 K8 on the AmpWeave runtime. The
+Cyber-Frost NVFP4 profile points at the released `/srv` checkpoint and a vLLM
+launcher, but is manual (`production_routing: false`, `start_at_boot: false`)
+and was not running during this audit. It must not be described as the active
+Qwen deployment.
+
+The `qwen4-nvfp4-kv-20261214` branch contains an opt-in NVFP4 K/V cache patch,
+but it is based on an older tree and does not apply cleanly to this candidate.
+It remains an isolated implementation reference until the patch is rebased,
+reviewed, and covered by the current Qwen tests; no NVFP4 cache behavior is
+claimed by this production branch yet.
+
 ## Merge gates
 
 1. Snapshot and classify each dirty diff without changing its owner worktree.
