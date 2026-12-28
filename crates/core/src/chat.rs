@@ -957,7 +957,7 @@ impl serde_json::ser::Formatter for PythonJson {
 #[cfg(test)]
 mod reasoning_history_tests {
     use super::{ChatTokenizer, Message};
-    use std::path::Path;
+    use std::path::PathBuf;
 
     #[test]
     fn mistral_formats_system_tools_and_continuation_in_tekken_order() -> anyhow::Result<()> {
@@ -989,11 +989,14 @@ mod reasoning_history_tests {
 
     #[test]
     fn glm_keeps_prior_reasoning_in_the_rendered_history() -> anyhow::Result<()> {
-        let model_dir = Path::new("/srv/meshify/models/glm-5.3-flash");
+        let Some(model_dir) = std::env::var_os("AMPWEAVE_GLM5_TEST_MODEL").map(PathBuf::from)
+        else {
+            return Ok(());
+        };
         if !model_dir.is_dir() {
             return Ok(());
         }
-        let tokenizer = ChatTokenizer::load_glm5(model_dir)?;
+        let tokenizer = ChatTokenizer::load_glm5(&model_dir)?;
         let messages = [
             Message {
                 role: "assistant".into(),

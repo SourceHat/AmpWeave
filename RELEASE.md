@@ -32,9 +32,8 @@ cargo build --release --locked -p ampweave --features native
 
 The CPU suite includes JSON object/schema streaming, multimodal capability
 errors, FITQ fixtures, scheduler lifecycle tests, and Mistral geometry tests.
-The Mistral native qualification report is retained separately at
-`/srv/meshify-work/projects/mistral5-nano-qualification-20261221/native-20261228/RESULTS.md`;
-its model weights and receipts are not part of this source release.
+The Mistral native qualification report is maintained as separate release
+evidence; its model weights and receipts are not part of this source release.
 
 ## Supported variants
 
@@ -44,8 +43,8 @@ separate pinned vLLM deployment profile and is not bundled into this engine.
 
 ## Distribution
 
-The final archive and OCI image are staged under `/srv/meshify-work/releases/`;
-their hashes are recorded in the adjacent release manifest.
+The final archive and OCI image are staged by the release operator; their
+hashes are recorded in the release manifest alongside the artifacts.
 Publish only the archive, source tree, and container digest after the remote
 repository review. Keep model checkpoints and external runtime images in
 their own repositories under their upstream licenses.
