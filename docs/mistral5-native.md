@@ -80,3 +80,24 @@ before block 1. `--nemosand-mode shuffled-hash` is the control for the default
 `inspect-nemo-sand --meta PATH --token-map PATH --engram PATH --slot 0`
 to inspect row IDs without running inference. The adapter does not enable
 vision. Its performance and quality must be evaluated separately.
+
+## Qualification snapshot
+
+The native Nano qualification at a matched 200 W limit measured the following
+results against the DwarfStar reference. These are evidence for the pinned
+artifact and host recipe, not a universal hardware claim.
+
+| Metric | AmpWeave FP16 | DwarfStar FP16 | AmpWeave FP8 | DwarfStar FP8 |
+| --- | ---: | ---: | ---: | ---: |
+| Streaming tok/s | **57.08** | 47.71 | **57.57** | 45.40 |
+| TTFT | **110 ms** | 148 ms | **109 ms** | 149 ms |
+| 16K prefill | **1,116** | 896 | **1,035** | 719 |
+| 65K prefill | **1,116** | 838 | **1,024** | 674 |
+| 490K prefill | **1,006** | 755 | **923** | 587 |
+| Concurrent requests | **3/3** | — | **5/5** | 5/5 |
+
+Both cache modes passed 494,509-token retrieval, tools, prefix reuse and
+cancellation recovery. FP16 matched the saved greedy reference exactly. FP8
+produced different reasoning text while preserving the correct final answer;
+repetitive synthetic prompts remain a known limitation. NemoSand quality
+improvement is not established by this snapshot.
