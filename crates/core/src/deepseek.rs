@@ -63,7 +63,13 @@ pub struct EngramProjection {
     pub hidden: usize,
     pub streams: usize,
     pub eps: f32,
-    pub wkv: LinearSpec,
+    pub wkv: ProjectionShape,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ProjectionShape {
+    pub input: usize,
+    pub output: usize,
 }
 
 impl EngramProjection {
@@ -98,7 +104,20 @@ impl EngramProjection {
                 "invalid DeepSeek Engram norm weight"
             );
         }
-        let wkv = LinearSpec::inspect(weights, &format!("{prefix}.wkv"), input, output)?;
+        if let Some(m) = weights.fitq() {
+            let projection = m.get(&format!("{prefix}.wkv.weight"))?;
+            ensure!(
+                projection.matrix()? == (output, input)
+                    && matches!(
+                        projection.kind,
+                        crate::fitq::Kind::Plain8 | crate::fitq::Kind::Packed
+                    ),
+                "invalid FITQ Engram projection"
+            );
+        } else {
+            LinearSpec::inspect(weights, &format!("{prefix}.wkv"), input, output)?;
+        }
+        let wkv = ProjectionShape { input, output };
         Ok(Self {
             layer,
             hidden: c.hidden_size,
@@ -141,8 +160,14 @@ pub struct TableGeometry {
 
 pub struct EngramTable {
     pub geometry: TableGeometry,
+    packed: Option<(crate::fitq::Code, f32)>,
     codes: (File, u64),
-    scales: (File, u64),
+    scales: TableScales,
+}
+
+enum TableScales {
+    File(File, u64),
+    Memory(Box<[u8]>),
 }
 
 pub struct EngramQuery<'a> {
@@ -152,6 +177,66 @@ pub struct EngramQuery<'a> {
 }
 
 impl EngramTable {
+    /// A separate directory explicitly selects the original FP8 tables.
+    /// The hash geometry and projections always come from the target model.
+    pub fn for_checkpoint(
+        model_dir: &Path,
+        table_dir: &Path,
+        weights: &WeightArchive,
+    ) -> Result<Vec<Self>> {
+        if weights.fitq().is_some() && model_dir.canonicalize()? == table_dir.canonicalize()? {
+            Self::open_fitq(model_dir, weights)
+        } else {
+            Self::open(model_dir, table_dir)
+        }
+    }
+
+    pub fn open_fitq(model_dir: &Path, weights: &WeightArchive) -> Result<Vec<Self>> {
+        let manifest = weights.fitq().context("missing FITQ manifest")?;
+        let c = Model::open(model_dir)?.text_config;
+        let width = c.engram_head_dim;
+        ensure!(width == 256, "unsupported FITQ Engram width");
+        // One scalar per row: 1.43 GiB combined on 1214, avoiding a second
+        // random disk read for each lookup. Never preload the packed rows.
+        let mut remaining = 2_u64 << 30;
+        c.engram_layer_ids
+            .iter()
+            .zip(&c.engram_num_embeddings)
+            .map(|(&layer, &rows)| {
+                let r = manifest.get(&format!("layers.{layer}.engram.embed.weight"))?;
+                ensure!(
+                    r.kind == crate::fitq::Kind::PackedRow
+                        && r.shape == [rows, width]
+                        && r.code == Some(crate::fitq::Code::Fq6),
+                    "invalid FITQ Engram table"
+                );
+                let codes = &r.parts["streams"];
+                let scales = &r.parts["scale"];
+                let bytes = weights.tensor(scales)?.byte_len();
+                let source = if bytes <= remaining {
+                    remaining -= bytes;
+                    TableScales::Memory(weights.read(scales)?.into_boxed_slice())
+                } else {
+                    let (file, offset) = weights.open_tensor_file(scales)?;
+                    TableScales::File(file, offset)
+                };
+                Ok(Self {
+                    geometry: TableGeometry {
+                        layer,
+                        rows,
+                        width,
+                        scale_group: width,
+                        bytes: weights.tensor(codes)?.byte_len()
+                            + weights.tensor(scales)?.byte_len(),
+                    },
+                    codes: weights.open_tensor_file(codes)?,
+                    scales: source,
+                    packed: Some((r.code.unwrap(), r.unit.unwrap())),
+                })
+            })
+            .collect()
+    }
+
     pub fn open(model_dir: &Path, table_dir: &Path) -> Result<Vec<Self>> {
         let model = Model::open(model_dir)?;
         let c = &model.text_config;
@@ -189,6 +274,7 @@ impl EngramTable {
             let (codes, code_bytes) = open(&w, Dtype::F8E4M3, &[rows, width])?;
             let (scales, scale_bytes) = open(&s, Dtype::F8E8M0, &[rows, width / GROUP])?;
             out.push(Self {
+                packed: None,
                 geometry: TableGeometry {
                     layer,
                     rows,
@@ -197,7 +283,7 @@ impl EngramTable {
                     bytes: code_bytes + scale_bytes,
                 },
                 codes,
-                scales,
+                scales: TableScales::File(scales.0, scales.1),
             });
         }
         Ok(out)

@@ -70,6 +70,32 @@ fn markov_weights(archive: &WeightArchive, last: &str) -> Result<[String; 2]> {
 }
 
 impl DraftLayout {
+    /// Only the draft layers come from the donor. Captures, token IDs, and
+    /// hidden states are interpreted by the target, so their layouts must match.
+    pub fn open_external(target: &Path, donor: &Path) -> Result<WeightArchive> {
+        let config = |root: &Path| -> Result<serde_json::Value> {
+            Ok(serde_json::from_reader(File::open(
+                root.join("config.json"),
+            )?)?)
+        };
+        let a = config(target)?;
+        let b = config(donor)?;
+        ensure!(
+            a["quantization_config"]["quant_method"] == "fitq"
+                && b["quantization_config"]["quant_method"] == "exl3"
+                && a["model_type"] == "deepseek_v41"
+                && a["model_type"] == b["model_type"]
+                && a["text_config"] == b["text_config"]
+                && ["bos_token_id", "eos_token_id", "pad_token_id"]
+                    .iter()
+                    .all(|k| a[*k] == b[*k])
+                && crate::sha256_file(&target.join("tokenizer.json"))?
+                    == crate::sha256_file(&donor.join("tokenizer.json"))?,
+            "external DSpark requires matching EXL3 text geometry and tokenizer for a FITQ target"
+        );
+        WeightArchive::open(donor)
+    }
+
     pub fn inspect(dir: &Path, archive: &WeightArchive) -> Result<Self> {
         Self::inspect_with_attention(dir, archive, &AttentionLayout::open(dir)?)
     }
@@ -109,12 +135,20 @@ impl DraftLayout {
             "unsupported DeepSeek DSpark geometry"
         );
         let h = attention.hidden;
-        LinearSpec::inspect(
-            archive,
-            "mtp.0.main_proj",
-            c.dspark_target_layer_ids.len() * h,
-            h,
-        )?;
+        if archive.fitq().is_some() {
+            archive.require(
+                "mtp.0.main_proj.weight",
+                Dtype::Bf16,
+                &[h, c.dspark_target_layer_ids.len() * h],
+            )?;
+        } else {
+            LinearSpec::inspect(
+                archive,
+                "mtp.0.main_proj",
+                c.dspark_target_layer_ids.len() * h,
+                h,
+            )?;
+        }
         archive.require("mtp.0.main_norm.weight", Dtype::Bf16, &[h])?;
         let last = format!("mtp.{}", layers - 1);
         archive.require(&format!("{last}.norm.weight"), Dtype::Bf16, &[h])?;

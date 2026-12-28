@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use half::{bf16, f16};
 use image::{ImageFormat, ImageReader, RgbImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::File, io::Cursor, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, fs::File, io::Cursor, path::Path};
 
 const PREFIX: &str = "model.visual";
 
@@ -369,6 +369,8 @@ pub struct Layout {
     pub processor: Processor,
     pub special_ids: [u32; 3],
     pub projections: BTreeMap<String, LinearSpec>,
+    /// Dense visual projections are kept separate from EXL3 text weights.
+    pub dense: BTreeSet<String>,
     pub weight_bytes: u64,
 }
 
@@ -387,10 +389,15 @@ impl Layout {
         weights: &WeightArchive,
     ) -> Result<Self> {
         ensure!(
-            text.model_type == "qwen4_exp_text",
+            matches!(text.model_type.as_str(), "qwen4_exp_text" | "qwen4_moe_text"),
             "expected Flash Next text configuration"
         );
-        Self::inspect_weights(dir, text, weights, "qwen4_exp")
+        let model_type = if text.model_type == "qwen4_exp_text" {
+            "qwen4_exp"
+        } else {
+            "qwen4_moe_vision"
+        };
+        Self::inspect_weights(dir, text, weights, model_type)
     }
 
     fn inspect_weights(
@@ -416,7 +423,7 @@ impl Layout {
             "invalid vision token IDs"
         );
         let path = dir.join("preprocessor_config.json");
-        let processor = if model_type == "qwen4_exp" {
+        let processor = if matches!(model_type, "qwen4_exp" | "qwen4_moe_vision") {
             Processor::read_fast(&path)?
         } else {
             serde_json::from_reader(File::open(path)?)?
@@ -427,46 +434,64 @@ impl Layout {
             cfg.spatial_merge_size,
         ])?;
         let mut projections = BTreeMap::new();
+        let mut dense = BTreeSet::new();
         let h = cfg.hidden_size;
-        let inner = cfg.padded_intermediate();
+        let inner = if model_type == "qwen4_moe_vision" {
+            cfg.intermediate_size
+        } else {
+            cfg.padded_intermediate()
+        };
         let m = cfg.merged_width();
         let norm = |prefix: &str| -> Result<()> {
             for suffix in ["weight", "bias"] {
-                weights.require(&format!("{prefix}.{suffix}"), Dtype::F16, &[h])?;
+                let name = format!("{prefix}.{suffix}");
+                let dtype = weights.tensor(&name)?.dtype;
+                ensure!(matches!(dtype, Dtype::F16 | Dtype::Bf16), "invalid visual norm dtype");
+                ensure!(weights.tensor(&name)?.shape == [h], "invalid visual norm shape");
             }
             Ok(())
         };
         let mut add = |name: String, input, output| -> Result<()> {
-            let spec = LinearSpec::inspect(weights, &name, input, output)?;
-            weights.require(&format!("{name}.bias"), Dtype::F16, &[output])?;
-            projections.insert(name, spec);
+            if weights.tensors.contains_key(&format!("{name}.trellis")) {
+                let spec = LinearSpec::inspect(weights, &name, input, output)?;
+                projections.insert(name, spec);
+                return Ok(());
+            }
+            let weight = weights.tensor(&format!("{name}.weight"))?;
+            let bias = weights.tensor(&format!("{name}.bias"))?;
+            ensure!(matches!(weight.dtype, Dtype::F16 | Dtype::Bf16));
+            ensure!(matches!(bias.dtype, Dtype::F16 | Dtype::Bf16));
+            ensure!(
+                weight.shape == [output, input] && bias.shape == [output],
+                "invalid dense visual projection geometry: {name} expected [{output}, {input}] [{output}], got {:?} {:?}",
+                weight.shape,
+                bias.shape
+            );
+            dense.insert(name);
             Ok(())
         };
-        weights.require(
-            &format!("{PREFIX}.patch_embed.proj.weight"),
-            Dtype::F16,
-            &[
-                h,
-                cfg.in_channels,
-                cfg.temporal_patch_size,
-                cfg.patch_size,
-                cfg.patch_size,
-            ],
-        )?;
-        weights.require(&format!("{PREFIX}.patch_embed.proj.bias"), Dtype::F16, &[h])?;
-        weights.require(
-            &format!("{PREFIX}.pos_embed.weight"),
-            Dtype::Bf16,
-            &[cfg.num_position_embeddings, h],
-        )?;
+        let patch = weights.tensor(&format!("{PREFIX}.patch_embed.proj.weight"))?;
+        let patch_bias = weights.tensor(&format!("{PREFIX}.patch_embed.proj.bias"))?;
+        ensure!(matches!(patch.dtype, Dtype::F16 | Dtype::Bf16));
+        ensure!(matches!(patch_bias.dtype, Dtype::F16 | Dtype::Bf16));
+        ensure!(patch.shape == [h, cfg.in_channels, cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size]);
+        ensure!(patch_bias.shape == [h]);
+        let position = weights.tensor(&format!("{PREFIX}.pos_embed.weight"))?;
+        ensure!(matches!(position.dtype, Dtype::F16 | Dtype::Bf16));
+        ensure!(position.shape == [cfg.num_position_embeddings, h]);
         for i in 0..cfg.depth {
             let b = format!("{PREFIX}.blocks.{i}");
             for name in ["norm1", "norm2"] {
                 norm(&format!("{b}.{name}"))?;
             }
-            for part in ["q_proj", "k_proj", "v_proj", "proj"] {
-                add(format!("{b}.attn.{part}"), h, h)?;
+            if weights.tensors.contains_key(&format!("{b}.attn.qkv.weight")) {
+                add(format!("{b}.attn.qkv"), h, h * 3)?;
+            } else {
+                for part in ["q_proj", "k_proj", "v_proj"] {
+                    add(format!("{b}.attn.{part}"), h, h)?;
+                }
             }
+            add(format!("{b}.attn.proj"), h, h)?;
             add(format!("{b}.mlp.linear_fc1"), h, inner)?;
             add(format!("{b}.mlp.linear_fc2"), inner, h)?;
         }
@@ -488,6 +513,7 @@ impl Layout {
             processor,
             special_ids: ids,
             projections,
+            dense,
             weight_bytes,
         })
     }

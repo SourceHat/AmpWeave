@@ -78,6 +78,40 @@ fn load_dense(
     name: &str,
     s: Shape,
 ) -> Result<(CudaSlice<u16>, bool)> {
+    if let Some(m) = weights.fitq() {
+        let r = m.get(name)?;
+        ensure!(
+            r.kind == ampweave_core::fitq::Kind::Int8Row && r.shape == [s.vocabulary, s.hidden],
+            "invalid FITQ embedding"
+        );
+        let scales = weights.read_u16(&r.parts["scale"])?;
+        let mut data = unsafe { gpu.overwritten::<u16>(s.vocabulary * s.hidden)? };
+        for start in (0..s.vocabulary).step_by(1024) {
+            let end = (start + 1024).min(s.vocabulary);
+            let bytes = weights.read_slice(
+                &r.parts["u8"],
+                (start * s.hidden) as u64,
+                (end - start) * s.hidden,
+            )?;
+            let mut values = Vec::with_capacity(bytes.len());
+            for (row, &scale) in bytes.chunks_exact(s.hidden).zip(&scales[start..end]) {
+                let scale = half::f16::from_bits(scale).to_f32();
+                ensure!(
+                    scale.is_finite() && scale != 0.,
+                    "invalid FITQ embedding scale"
+                );
+                values.extend(
+                    row.iter()
+                        .map(|&v| half::bf16::from_f32((v as f32 - 128.) * scale).to_bits()),
+                );
+            }
+            gpu.upload_view(
+                &values,
+                &mut data.slice_mut(start * s.hidden..end * s.hidden),
+            )?;
+        }
+        return Ok((data, true));
+    }
     let t = weights.tensor(name)?;
     ensure!(
         matches!(t.dtype, Dtype::Bf16 | Dtype::F16) && t.shape == [s.vocabulary, s.hidden],

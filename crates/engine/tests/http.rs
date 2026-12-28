@@ -266,6 +266,19 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
         client.post(&endpoint).json(&body).send().await?.status(),
         401
     );
+    let mut image_request = body.clone();
+    image_request["messages"][0]["content"] = json!([
+        {"type":"text", "text":"describe"},
+        {"type":"image_url", "image_url":{"url":"data:image/png;base64,AAAA"}}
+    ]);
+    let image_error = make(&image_request).send().await?;
+    assert_eq!(image_error.status(), 400);
+    assert!(
+        image_error
+            .text()
+            .await?
+            .contains("does not support image input")
+    );
     let result = make(&body)
         .send()
         .await?
@@ -563,6 +576,18 @@ async fn responses_use_shared_admission_and_metrics() -> Result<()> {
         }
     })
     .await??;
+    let mut image_body = body.clone();
+    image_body["input"] = json!([{"type":"message", "role":"user", "content":[
+        {"type":"input_image", "image_url":"data:image/png;base64,AAAA"}
+    ]}]);
+    let image_error = send(&image_body).send().await?;
+    assert_eq!(image_error.status(), 400);
+    assert!(
+        image_error
+            .text()
+            .await?
+            .contains("does not support image input")
+    );
     let invalid = send(&json!({
         "model":"fixture", "input":"hello", "previous_response_id":"resp_fixture"
     }))

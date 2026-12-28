@@ -262,7 +262,7 @@ fn append_calls(out: &mut Prompt, calls: &[super::ToolCall]) -> Result<()> {
         ensure!(super::valid_name(name), "invalid DeepSeek function name");
         out.push('\n');
         out.with_controls(INVOKE_OPEN, &[DSML]);
-        write!(out, "{name}\">\n")?;
+        writeln!(out, "{name}\">")?;
         let arguments: Value = serde_json::from_str(&call.function.arguments)?;
         let arguments = arguments
             .as_object()

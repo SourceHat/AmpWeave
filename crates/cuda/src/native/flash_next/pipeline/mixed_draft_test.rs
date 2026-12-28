@@ -266,10 +266,9 @@ fn probe() -> Result<Value> {
                         proposed: m,
                     },
                 ) => ensure!(a == b && n == m),
-                (
-                    GenerationRow::Single(ScoreRow::Logits(a)),
-                    GenerationRow::Sampled(b),
-                ) => ensure!(pick(a)? == *b, "changed sampled peer pick"),
+                (GenerationRow::Single(ScoreRow::Logits(a)), GenerationRow::Sampled(b)) => {
+                    ensure!(pick(a)? == *b, "changed sampled peer pick")
+                }
                 _ => anyhow::bail!("mixed compact changed a generation row"),
             }
         }

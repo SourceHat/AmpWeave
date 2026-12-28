@@ -22,6 +22,46 @@ struct StreamOptions {
     include_usage: Option<bool>,
 }
 
+/// The format requested for generated text.  The worker still generates normal
+/// tokens; the HTTP layer validates/normalizes the completed text at the wire
+/// boundary so this also works for streamed responses.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OutputFormat {
+    Text,
+    JsonObject,
+    JsonSchema(Value),
+}
+
+impl Default for OutputFormat {
+    fn default() -> Self {
+        Self::Text
+    }
+}
+
+fn output_format(value: Option<Value>) -> Result<OutputFormat> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(OutputFormat::Text);
+    };
+    let object = value
+        .as_object()
+        .context("response_format must be an object")?;
+    match object.get("type").and_then(Value::as_str) {
+        Some("text") => Ok(OutputFormat::Text),
+        Some("json_object") => Ok(OutputFormat::JsonObject),
+        Some("json_schema") => {
+            let schema = object
+                .get("json_schema")
+                .and_then(|v| v.get("schema"))
+                .filter(|v| v.is_object())
+                .cloned()
+                .context("json_schema response_format requires json_schema.schema")?;
+            Ok(OutputFormat::JsonSchema(schema))
+        }
+        Some(other) => bail!("unsupported response_format type: {other}"),
+        None => bail!("response_format.type is required"),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
@@ -43,6 +83,7 @@ pub struct ChatRequest {
     stop: Option<Stop>,
     stream: Option<bool>,
     stream_options: Option<StreamOptions>,
+    response_format: Option<Value>,
     #[serde(flatten)]
     _compatibility: BTreeMap<String, Value>,
 }
@@ -65,6 +106,7 @@ pub struct CompletionRequest {
     stop: Option<Stop>,
     stream: Option<bool>,
     stream_options: Option<StreamOptions>,
+    response_format: Option<Value>,
     #[serde(flatten)]
     _compatibility: BTreeMap<String, Value>,
 }
@@ -87,6 +129,7 @@ pub struct Options {
     pub(crate) tool_dialect: ToolDialect,
     pub(crate) qwen_effort: Option<String>,
     pub(crate) hy4: Option<Hy4Options>,
+    pub(crate) output_format: OutputFormat,
 }
 
 pub(crate) struct Hy4Options {
@@ -100,6 +143,7 @@ pub(crate) enum ToolDialect {
     Json,
     Qwen,
     Qwen4,
+    Mistral5,
     Glm,
     Deepseek41,
     Hy4,
@@ -110,12 +154,15 @@ impl ToolDialect {
         match self {
             Self::Deepseek41 => ampweave_core::chat::deepseek41::CALLS_OPEN,
             Self::Hy4 => ampweave_core::chat::hy4::CALLS_OPEN,
+            Self::Mistral5 => "[TOOL_CALLS]",
             _ => TOOL_OPEN,
         }
     }
 
     fn thought_end(self) -> &'static str {
-        if self == Self::Hy4 {
+        if self == Self::Mistral5 {
+            "[/THINK]"
+        } else if self == Self::Hy4 {
             ampweave_core::chat::hy4::THINK_CLOSE
         } else {
             "</think>"
@@ -138,6 +185,7 @@ impl Options {
         usage: Option<StreamOptions>,
         tools: Vec<Value>,
         cache_salt: Option<String>,
+        output_format: OutputFormat,
     ) -> Result<Self> {
         let temperature = temperature.unwrap_or(0.);
         let top_p = top_p.unwrap_or(1.);
@@ -171,6 +219,7 @@ impl Options {
             tool_dialect: ToolDialect::Json,
             qwen_effort: None,
             hy4: None,
+            output_format,
         })
     }
 }
@@ -213,7 +262,9 @@ impl ChatRequest {
             self.stream_options,
             tools,
             self.cache_salt.or(self.prompt_cache_key),
+            OutputFormat::Text,
         )?;
+        options.output_format = output_format(self.response_format)?;
         options.parallel_tool_calls = self.parallel_tool_calls.unwrap_or(true);
         options.prefer_tool = !options.tools.is_empty()
             && (choice.and_then(Value::as_str) == Some("required") || offered.is_some());
@@ -224,9 +275,7 @@ impl ChatRequest {
 impl CompletionRequest {
     pub fn checked(self) -> Result<(String, Options)> {
         ensure!(!self.prompt.is_empty(), "prompt is empty");
-        Ok((
-            self.prompt,
-            Options::new(
+        let mut options = Options::new(
                 self.max_completion_tokens
                     .or(self.max_tokens)
                     .or(self.max_output_tokens)
@@ -242,8 +291,10 @@ impl CompletionRequest {
                 self.stream_options,
                 vec![],
                 self.cache_salt.or(self.prompt_cache_key),
-            )?,
-        ))
+                OutputFormat::Text,
+            )?;
+        options.output_format = output_format(self.response_format)?;
+        Ok((self.prompt, options))
     }
 }
 
@@ -297,6 +348,7 @@ mod compatibility_tests {
 pub(crate) struct QwenThinking {
     pending: String,
     end: &'static str,
+    optional_open: bool,
 }
 
 impl Default for QwenThinking {
@@ -310,11 +362,27 @@ impl QwenThinking {
         Self {
             pending: String::new(),
             end: dialect.thought_end(),
+            optional_open: false,
         }
+    }
+
+    pub(crate) fn detect_mistral() -> Self {
+        Self { optional_open: true, ..Self::new(ToolDialect::Mistral5) }
     }
 
     pub(crate) fn push(&mut self, piece: &str) -> (String, Option<String>) {
         self.pending.push_str(piece);
+        if self.optional_open {
+            const OPEN: &str = "[THINK]";
+            if self.pending.len() < OPEN.len() && OPEN.starts_with(&self.pending) {
+                return (String::new(), None);
+            }
+            self.optional_open = false;
+            if !self.pending.starts_with(OPEN) {
+                return (String::new(), Some(std::mem::take(&mut self.pending)));
+            }
+            self.pending.drain(..OPEN.len());
+        }
         if let Some(at) = self.pending.find(self.end) {
             let visible = self.pending.split_off(at + self.end.len());
             self.pending.truncate(at);
@@ -420,6 +488,23 @@ pub(crate) fn parse_tools_dialect(
     }
     if dialect == ToolDialect::Hy4 {
         return hy4_tools(text, tools, request_id);
+    }
+    if dialect == ToolDialect::Mistral5 {
+        let open = dialect.opening();
+        let Some((visible, mut rest)) = text.split_once(open) else {
+            return Ok((text.to_owned(), Vec::new()));
+        };
+        let mut calls = Vec::new();
+        loop {
+            let (name, raw) = rest.split_once("[ARGS]").context("missing Mistral tool arguments")?;
+            let mut json = serde_json::Deserializer::from_str(raw).into_iter::<Value>();
+            let args = json.next().context("empty Mistral tool arguments")??;
+            calls.push(checked_tool_call(name.trim().to_owned(), args, tools, request_id, calls.len())?);
+            let tail = raw[json.byte_offset()..].trim();
+            if tail.is_empty() { break; }
+            rest = tail.strip_prefix(open).context("unexpected text after Mistral call")?;
+        }
+        return Ok((visible.trim_end().to_owned(), calls));
     }
     let Some((visible, mut rest)) = text.split_once(TOOL_OPEN) else {
         return Ok((text.to_owned(), vec![]));
@@ -702,6 +787,38 @@ fn hy4_argument(schema: &Value, key: &str, raw: &str) -> Result<Value> {
         }
     }
     Ok(Value::String(raw.to_owned()))
+}
+
+#[test]
+fn mistral_stream_handles_split_tags_and_markers_in_json() -> Result<()> {
+    let tools = [serde_json::json!({"type":"function","function":{"name":"probe","parameters":{"type":"object"}}})];
+    let dialect = ToolDialect::Mistral5;
+    let text = r#"[THINK]notes[/THINK]visible[TOOL_CALLS]probe[ARGS]{"s":"[TOOL_CALLS]"}[TOOL_CALLS]probe[ARGS]{}"#;
+    for split in 0..=text.len() {
+        let mut thinking = Some(QwenThinking::detect_mistral());
+        let mut stream = ToolStream::new(dialect);
+        let mut thought = String::new();
+        let mut visible = String::new();
+        for piece in [&text[..split], &text[split..]] {
+            if let Some(state) = thinking.as_mut() {
+                let (hidden, tail) = state.push(piece);
+                thought.push_str(&hidden);
+                if let Some(tail) = tail {
+                    thinking = None;
+                    visible.push_str(&stream.push(&tail));
+                }
+            } else {
+                visible.push_str(&stream.push(piece));
+            }
+        }
+        let (tail, calls) = stream.finish(&tools, 71, dialect)?;
+        assert_eq!(thought, "notes");
+        assert_eq!(visible + &tail, "visible");
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0].id, calls[1].id);
+        assert_eq!(calls[0].function.arguments, r#"{"s":"[TOOL_CALLS]"}"#);
+    }
+    Ok(())
 }
 
 #[test]

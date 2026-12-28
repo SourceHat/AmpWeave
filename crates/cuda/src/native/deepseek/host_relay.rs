@@ -27,7 +27,9 @@ impl HostRelay {
             .transpose()?;
         self.0.copy_rows(
             (streams, &mut hidden, layout.stream_width()),
-            previous.zip(mix.as_mut()).map(|(a, b)| (a, b, layout.streams())),
+            previous
+                .zip(mix.as_mut())
+                .map(|(a, b)| (a, b, layout.streams())),
             rows,
         )?;
         ResidualBatch::new(layout, rows, hidden, mix)

@@ -268,6 +268,18 @@ enum Command {
     InspectDeepseek {
         #[arg(long)]
         model_dir: PathBuf,
+        /// Include the DSpark drafter in FITQ placement.
+        #[arg(long)]
+        dspark: bool,
+        /// Account for an external EXL3 drafter in place of embedded MTP.
+        #[arg(long, requires = "dspark")]
+        dspark_model_dir: Option<PathBuf>,
+        /// Estimate FITQ placement from the manifest before all shards arrive.
+        #[arg(long, conflicts_with = "verify_fitq")]
+        manifest_only: bool,
+        /// Verify all FITQ shard bytes as well as metadata.
+        #[arg(long)]
+        verify_fitq: bool,
         #[arg(long)]
         kv_tokens: usize,
         #[arg(long)]
@@ -315,7 +327,7 @@ enum Command {
     #[cfg(feature = "native")]
     #[command(visible_alias = "serve-qwen4")]
     ServeFlashNext(serve_flash_next::Args),
-    /// Serve original DeepSeek V4.1 EXL3 text with Engram and optional DSpark.
+    /// Serve DeepSeek V4.1 EXL3 or FITQ v2 text with Engram and optional DSpark.
     #[cfg(feature = "native")]
     ServeDeepseek(serve_deepseek::Args),
     /// Serve a Mistral 5 GGUF with AmpWeave's native hybrid runner.
@@ -731,11 +743,18 @@ async fn main() -> Result<()> {
         Command::InspectMistral5 { file } => {
             let archive = ampweave_core::gguf::Archive::open(&file)?;
             let config = archive.mistral5_config()?;
+            let mtp_tensors = archive
+                .tensors()
+                .keys()
+                .filter(|name| name.starts_with("mtp."))
+                .cloned()
+                .collect::<Vec<_>>();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "config": config,
                     "tensor_inventory": archive.mistral5_tensor_inventory(&config)?,
+                    "mtp_tensors": mtp_tensors,
                     "report": archive.report()?,
                 }))?
             );
@@ -906,6 +925,10 @@ async fn main() -> Result<()> {
         }
         Command::InspectDeepseek {
             model_dir,
+            dspark,
+            dspark_model_dir,
+            manifest_only,
+            verify_fitq,
             kv_tokens,
             max_context,
             state_slots,
@@ -915,11 +938,10 @@ async fn main() -> Result<()> {
         } => {
             use ampweave_core::{
                 ampweave::PAGE,
-                deepseek::{AttentionLayout, CachePool, WindowShape},
+                deepseek::{AttentionLayout, CachePool, DraftLayout, WindowShape},
                 glm5::placement::Budget,
                 model::WeightArchive,
             };
-            let pack = WeightArchive::open(&model_dir)?;
             let attention = AttentionLayout::open(&model_dir)?;
             let pool = CachePool::new(kv_tokens, PAGE)?;
             let window = WindowShape::new(attention.window, state_slots, batch_rows, max_context)?;
@@ -938,12 +960,90 @@ async fn main() -> Result<()> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let plan = attention.place(&pack, pool, window, PAGE, &budgets)?;
+            let fitq = model_dir.join("fitq_manifest.json").try_exists()?;
+            ensure!(
+                fitq || !(manifest_only || verify_fitq || dspark),
+                "these inspection options require FITQ"
+            );
+            let external_bytes = dspark_model_dir
+                .as_deref()
+                .map(|dir| -> Result<u64> {
+                    let donor = DraftLayout::open_external(&model_dir, dir)?;
+                    Ok(
+                        DraftLayout::inspect_with_attention(&model_dir, &donor, &attention)?
+                            .weight_bytes,
+                    )
+                })
+                .transpose()?;
+            let (plan, host_bytes) = if fitq {
+                let config: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(model_dir.join("config.json"))?)?;
+                let capture = if dspark {
+                    Some(
+                        config["text_config"]["dspark_target_layer_ids"][0]
+                            .as_u64()
+                            .and_then(|n| n.checked_sub(1))
+                            .ok_or_else(|| anyhow::anyhow!("missing draft capture"))?
+                            as usize,
+                    )
+                } else {
+                    None
+                };
+                let meta;
+                let archive;
+                let m = if manifest_only {
+                    meta = ampweave_core::fitq::Manifest::read(&model_dir)?;
+                    &meta
+                } else {
+                    archive = ampweave_core::fitq::Manifest::open(&model_dir)?;
+                    attention.validate_weights(&archive)?;
+                    let manifest = archive.fitq().unwrap();
+                    if verify_fitq {
+                        manifest.verify_shards(&archive)?;
+                    }
+                    if dspark && external_bytes.is_none() {
+                        ampweave_core::deepseek::DraftLayout::inspect(&model_dir, &archive)?;
+                    }
+                    manifest
+                };
+                let bytes = m
+                    .meta
+                    .shards
+                    .iter()
+                    .filter(|s| s.group.as_deref() == Some("tables"))
+                    .map(|s| s.bytes)
+                    .sum::<u64>();
+                (
+                    attention.place_fitq_with_draft(
+                        m,
+                        pool,
+                        window,
+                        PAGE,
+                        &budgets,
+                        capture,
+                        external_bytes,
+                    )?,
+                    Some(bytes),
+                )
+            } else {
+                (
+                    attention.place(
+                        &WeightArchive::open(&model_dir)?,
+                        pool,
+                        window,
+                        PAGE,
+                        &budgets,
+                    )?,
+                    None,
+                )
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "context": max_context, "kv_tokens": kv_tokens, "state_slots": state_slots,
                     "batch_rows": batch_rows, "workspace_mib_per_rank": workspace_mib, "ranks": plan,
+                    "fitq_host_table_bytes":host_bytes,"manifest_only":manifest_only,"verified_fitq_shards":verify_fitq,
+                    "external_draft_bytes":external_bytes,
                 }))?
             );
         }

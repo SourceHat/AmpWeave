@@ -74,14 +74,15 @@ impl Pipeline {
             let mut source = Source::First(&self.input, s.tokens, reads);
             for (r, rank) in earlier.iter_mut().enumerate() {
                 let (mut lane, owner) = rank.prefill_rank();
-                let (stream, sm, shared) = (
+                let (stream, ordinal, sm, shared) = (
                     Arc::clone(&owner.stream),
+                    owner.device_ordinal,
                     owner.sm_count,
                     owner.shared_mem_per_block,
                 );
                 let (tx, rx) = mpsc::sync_channel(0);
                 children.push(scope.spawn(move || -> Result<()> {
-                    let mut worker = Gpu::on_stream(stream, sm, shared)?;
+                    let mut worker = Gpu::on_stream(stream, ordinal, sm, shared)?;
                     worker.full_precision_reduction(true)?;
                     worker.set_stable_fp16_matmul(true);
                     worker.deepseek_projection_tiles = true;

@@ -393,6 +393,7 @@ impl ChatTokenizer {
                 ))
             },
         );
+        env.add_filter("tojson", python_json);
         env.add_template_owned("chat", MISTRAL5_TEMPLATE.to_owned())?;
         let raw = serde_json::to_vec(&(words.clone(), archive.strings("tokenizer.ggml.merges")?))?;
         Ok(Self {
@@ -444,6 +445,10 @@ impl ChatTokenizer {
 
     pub fn is_deepseek41_1214(&self) -> bool {
         self.style == ChatStyle::Deepseek41_1214
+    }
+
+    pub fn is_mistral5(&self) -> bool {
+        self.style == ChatStyle::Mistral5
     }
 
     pub fn is_hy4(&self) -> bool {
@@ -676,6 +681,7 @@ impl ChatTokenizer {
         }
         let template = self.env.get_template("chat")?;
         if self.style == ChatStyle::Mistral5 {
+            structured_arguments(&mut messages);
             return Ok(template.render(context! {
                 messages => messages,
                 tools => tools,
@@ -762,6 +768,15 @@ impl ChatTokenizer {
             .to_vec())
     }
 
+    /// Only ordinary text belongs to a cross-tokenizer suffix. Tekken reserves
+    /// its low IDs for control symbols even if they are absent from AddedTokens.
+    pub fn is_control_token(&self, id: u32) -> bool {
+        if let Some(tekken) = &self.tekken {
+            return id < tekken.special_count;
+        }
+        self.tokenizer.get_added_tokens_decoder().get(&id).is_some_and(|t| t.special)
+    }
+
     pub fn decode_text(&self, ids: &[u32]) -> Result<String> {
         self.tokenizer
             .decode(ids, false)
@@ -817,12 +832,25 @@ impl ChatTokenizer {
     }
 }
 
-const MISTRAL5_TEMPLATE: &str = r#"<s>{%- if reasoning_effort != 'none' -%}[MODEL_SETTINGS]{"reasoning_effort": "{{ reasoning_effort }}"}[/MODEL_SETTINGS]{%- endif -%}{%- for message in messages -%}
-{%- if message.role == 'system' -%}[SYSTEM_PROMPT]{{ message.content | default('') }}[/SYSTEM_PROMPT]
-{%- elif message.role == 'user' -%}[INST]{{ message.content | default('') }}[/INST]
-{%- elif message.role == 'assistant' -%}{% if message.reasoning_content %}[THINK]{{ message.reasoning_content }}[/THINK]{% endif %}{{ message.content | default('') }}
-{%- elif message.role == 'tool' -%}[TOOL_RESULTS]{{ message.content | default('') }}[/TOOL_RESULTS]
-{%- endif -%}{%- endfor -%}"#;
+const MISTRAL5_TEMPLATE: &str = r#"<s>
+{%- for message in messages if message.role in ('system', 'developer') -%}
+{%- if loop.first %}[SYSTEM_PROMPT]{% else %}{{ "\n\n" }}{% endif -%}
+{{- message.content -}}
+{%- if loop.last %}[/SYSTEM_PROMPT]{% endif -%}
+{%- endfor -%}
+{%- if tools %}[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]{% endif -%}
+{%- if reasoning_effort != 'none' %}[MODEL_SETTINGS]{"reasoning_effort": "{{ reasoning_effort }}"}[/MODEL_SETTINGS]{% endif -%}
+{%- for message in messages -%}
+{%- if message.role == 'user' %}[INST]{{ message.content }}[/INST]
+{%- elif message.role == 'assistant' -%}
+{%- if message.reasoning_content %}[THINK]{{ message.reasoning_content }}[/THINK]{% endif -%}
+{{- message.content -}}
+{%- for call in message.tool_calls %}[TOOL_CALLS]{{ call.function.name }}[ARGS]{{ call.function.arguments | tojson }}{% endfor -%}
+</s>
+{%- elif message.role == 'tool' %}[TOOL_RESULTS]{{ message.content }}[/TOOL_RESULTS]
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt and reasoning_effort != 'none' %}[THINK]{% endif -%}"#;
 
 fn structured_arguments(messages: &mut [Value]) {
     for m in messages {
@@ -927,6 +955,31 @@ impl serde_json::ser::Formatter for PythonJson {
 mod reasoning_history_tests {
     use super::{ChatTokenizer, Message};
     use std::path::Path;
+
+    #[test]
+    fn mistral_formats_system_tools_and_continuation_in_tekken_order() -> anyhow::Result<()> {
+        let mut env = minijinja::Environment::new();
+        env.add_filter("tojson", super::python_json);
+        let template = env.template_from_str(super::MISTRAL5_TEMPLATE)?;
+        let text = template.render(minijinja::context! {
+            messages => serde_json::json!([
+                {"role":"system","content":"sys"},
+                {"role":"user","content":"check"},
+                {"role":"assistant","reasoning_content":"plan","content":"",
+                 "tool_calls":[{"function":{"name":"lookup","arguments":{"id":3}}}]},
+                {"role":"tool","content":"found"}
+            ]),
+            tools => serde_json::json!([{"type":"function","function":{"name":"lookup"}}]),
+            reasoning_effort => "low", add_generation_prompt => true,
+        })?;
+        assert!(text.starts_with("<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"));
+        assert!(text.ends_with(concat!(
+            r#"[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]"#,
+            r#"[INST]check[/INST][THINK]plan[/THINK][TOOL_CALLS]lookup[ARGS]{"id": 3}"#,
+            "</s>[TOOL_RESULTS]found[/TOOL_RESULTS][THINK]"
+        )), "{text}");
+        Ok(())
+    }
 
     #[test]
     fn glm_keeps_prior_reasoning_in_the_rendered_history() -> anyhow::Result<()> {

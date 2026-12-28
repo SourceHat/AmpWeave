@@ -156,6 +156,10 @@ pub(in crate::native) struct StagedBlock<'a> {
 }
 
 impl StagedBlock<'_> {
+    pub(in crate::native) fn input(&self) -> &[u8] {
+        self.input
+    }
+
     pub(in crate::native) fn copy<T: DeviceRepr>(
         &mut self,
         offset: usize,

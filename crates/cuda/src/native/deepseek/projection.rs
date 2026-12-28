@@ -226,6 +226,12 @@ impl PackedWorkspace {
         {
             return Ok(false);
         }
+        if self
+            .projection
+            .fitq_groups(gpu, groups.matrices(), attended, joined, rows)?
+        {
+            return Ok(true);
+        }
         let dense = match groups {
             OutputGroups::Resident(dense) => dense,
             OutputGroups::Matrices(_) => {
@@ -399,12 +405,27 @@ impl PackedIndexLayer {
         let heads = layout.index_heads;
         let dim = heads * HEAD;
         let reducer = format!("{prefix}.weights_proj.weight");
-        a.require(&reducer, Dtype::F16, &[heads, layout.hidden])?;
+        let bf16_reducer = a.fitq().is_some();
+        a.require(
+            &reducer,
+            if bf16_reducer {
+                Dtype::Bf16
+            } else {
+                Dtype::F16
+            },
+            &[heads, layout.hidden],
+        )?;
         // The incumbent's unquantized projection runs with the model's BF16 dtype.
         let reduction = a
             .read_u16(&reducer)?
             .into_iter()
-            .map(|x| bf16::from_f32(f16::from_bits(x).to_f32()).to_bits())
+            .map(|x| {
+                if bf16_reducer {
+                    x
+                } else {
+                    bf16::from_f32(f16::from_bits(x).to_f32()).to_bits()
+                }
+            })
             .collect::<Vec<_>>();
         let key = if l.writes_kv() {
             let gamma = format!("{prefix}.k_norm.weight");

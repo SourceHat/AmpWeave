@@ -50,7 +50,10 @@ pub(super) struct HostRelay {
 }
 
 impl HostRelay {
-    pub(super) fn available(source: &Arc<CudaStream>, dest: &Arc<CudaStream>) -> Result<Option<Self>> {
+    pub(super) fn available(
+        source: &Arc<CudaStream>,
+        dest: &Arc<CudaStream>,
+    ) -> Result<Option<Self>> {
         let make = || -> Result<Self> {
             let slot = || -> Result<_> {
                 let mut storage = unsafe {
@@ -94,7 +97,10 @@ impl HostRelay {
     }
 
     pub(super) fn copy_prefix<T: DeviceRepr>(
-        &mut self, source: &CudaSlice<T>, dest: &mut CudaSlice<T>, words: usize,
+        &mut self,
+        source: &CudaSlice<T>,
+        dest: &mut CudaSlice<T>,
+        words: usize,
     ) -> Result<()> {
         self.copy_rows::<T, u8>((source, dest, 1), None, words)
     }
@@ -127,10 +133,16 @@ impl HostRelay {
     }
 
     fn plane<T: DeviceRepr>(
-        &self, source: &CudaSlice<T>, dest: &mut CudaSlice<T>, width: usize, rows: usize,
+        &self,
+        source: &CudaSlice<T>,
+        dest: &mut CudaSlice<T>,
+        width: usize,
+        rows: usize,
     ) -> Result<Plane> {
         ensure!(
-            width.checked_mul(rows).is_some_and(|n| n <= source.len().min(dest.len()))
+            width
+                .checked_mul(rows)
+                .is_some_and(|n| n <= source.len().min(dest.len()))
                 && width <= CHUNK / size_of::<T>().max(1)
                 && Arc::ptr_eq(source.stream(), &self.source)
                 && Arc::ptr_eq(dest.stream(), &self.dest),
@@ -141,10 +153,7 @@ impl HostRelay {
 
     fn transfer_planes(&mut self, planes: &[Plane], rows: usize, split: bool) -> Result<()> {
         let stride = planes.iter().map(|p| p.row_bytes).sum::<usize>();
-        ensure!(
-            (1..=CHUNK).contains(&stride),
-            "invalid host relay row size"
-        );
+        ensure!((1..=CHUNK).contains(&stride), "invalid host relay row size");
         let mut max_rows = CHUNK / stride;
         if split {
             // Start the upload sooner without creating tiny DMA commands.

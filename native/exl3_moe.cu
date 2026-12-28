@@ -157,7 +157,8 @@ bool valid(Shape p) {
 bool supported(Bank b) {
     return b.packed && b.input_scale && b.output_scale
         && ((b.words == 64 && b.codebook >= 0 && b.codebook <= 2)
-            || ((b.words == 32 || b.words == 48 || b.words == 80 || b.words == 96 || b.words == 128)
+            || ((b.words == 32 || b.words == 48 || b.words == 80 || b.words == 96
+                    || b.words == 112 || b.words == 128)
                 && b.codebook == 2));
 }
 
@@ -527,6 +528,7 @@ void launch_projection(cudaStream_t stream, Scratch s, Bank b, float* out, int r
         if (width % (2*N) == 0) launch_tile<bits, cb, 2*N>(stream, s, b, out, rows, in, width); \
         else launch_tile<bits, cb, N>(stream, s, b, out, rows, in, width)
     if (b.words == 128) launch_tile<8, 2, N>(stream, s, b, out, rows, in, width);
+    else if (b.words == 112) { PROJECT(7, 2); }
     else if (b.words == 96) { PROJECT(6, 2); }
     else if (b.words == 80) { PROJECT(5, 2); }
     else if (b.words == 48) { PROJECT(3, 2); }

@@ -30,6 +30,12 @@ TabbyAPI is an external comparator at
 `47281587fafbd69e50aaf77c7626f390811126b6`. Its application source is not
 part of the Rust workspace or linked to the engine.
 
+The FITQ 2.0 implementation follows [FITQ by Morrowmake](https://github.com/Morrowmake/fitq/tree/d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8)
+(Copyright 2026 Morrowmake). The format specification and synthetic test
+vectors are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The single and sharded fixtures are included with reduced expected hashes.
+The upstream Apache-2.0 reader is an independent comparator only.
+
 The DeepSeek V4.1 Engram reader implements the checkpoint's n-gram
 addressing rules and is tested against vLLM's Apache-2.0 reference.
 Its seed expansion and PCG64 output are compatible with NumPy's

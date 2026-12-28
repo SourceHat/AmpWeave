@@ -132,6 +132,7 @@ pub(crate) fn partition_where(
             let Some((peak, _, _)) = costs[i][start] else {
                 continue;
             };
+            #[allow(clippy::needless_range_loop)]
             for end in start + 1..=last {
                 let range = start..end;
                 if !allowed(&range) {

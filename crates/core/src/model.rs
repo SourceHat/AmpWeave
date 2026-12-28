@@ -1,5 +1,6 @@
 use crate::sha256_file;
 use anyhow::{Context, Result, bail, ensure};
+use half::{bf16, f16};
 use serde::{Deserialize, Serialize, de};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -123,6 +124,10 @@ pub enum Dtype {
     I8,
     #[serde(rename = "U8")]
     U8,
+    #[serde(rename = "U32")]
+    U32,
+    #[serde(rename = "BOOL")]
+    Bool,
     #[serde(rename = "I64")]
     I64,
     #[serde(rename = "I16")]
@@ -134,9 +139,9 @@ pub enum Dtype {
 impl Dtype {
     pub fn bytes(self) -> u64 {
         match self {
-            Self::I8 | Self::U8 | Self::F8E4M3 | Self::F8E8M0 => 1,
+            Self::Bool | Self::I8 | Self::U8 | Self::F8E4M3 | Self::F8E8M0 => 1,
             Self::Bf16 | Self::F16 | Self::I16 => 2,
-            Self::F32 | Self::I32 => 4,
+            Self::F32 | Self::I32 | Self::U32 => 4,
             Self::I64 => 8,
         }
     }
@@ -519,6 +524,7 @@ impl Read for ShardReader {
 /// Header metadata and bounded, read-only access to safetensors shards.
 pub struct WeightArchive {
     shards: ShardFiles,
+    pub(crate) fitq: Option<Box<crate::fitq::Manifest>>,
     pub tensors: BTreeMap<String, Tensor>,
     pub files: BTreeSet<String>,
 }
@@ -532,6 +538,14 @@ pub struct WeightRunSpan<'a> {
 }
 
 impl WeightArchive {
+    pub fn fitq(&self) -> Option<&crate::fitq::Manifest> {
+        self.fitq.as_deref()
+    }
+
+    pub(crate) fn open_fitq(dir: &Path) -> Result<Self> {
+        Self::open_sources(dir, None, WeightFiles::Fitq, false)
+    }
+
     pub fn with_load_cancel(mut self, cancel: LoadCancel) -> Self {
         self.shards.load_cancel = Some(cancel);
         self
@@ -593,6 +607,7 @@ impl WeightArchive {
         } = read_weight_headers(&dir, true, draft_prefix, weights, linked)?;
         Ok(Self {
             shards,
+            fitq: None,
             tensors,
             files,
         })
@@ -615,6 +630,21 @@ impl WeightArchive {
             *word = u16::from_le(*word);
         }
         Ok(words)
+    }
+
+    /// Read a dense visual tensor as FP16, converting BF16 checkpoints on the
+    /// host. Quantized model tensors never use this path.
+    pub fn read_f16(&self, name: &str) -> Result<Vec<u16>> {
+        let dtype = self.tensor(name)?.dtype;
+        let words = self.read_u16(name)?;
+        Ok(match dtype {
+            Dtype::F16 => words,
+            Dtype::Bf16 => words
+                .into_iter()
+                .map(|word| f16::from_f32(bf16::from_bits(word).to_f32()).to_bits())
+                .collect(),
+            _ => bail!("expected F16 or BF16 tensor: {name}"),
+        })
     }
 
     pub fn read_slice(&self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -819,6 +849,7 @@ impl WeightArchive {
 }
 
 enum WeightFiles<'a> {
+    Fitq,
     Named(&'a str),
     Shard(&'a str),
 }
@@ -853,9 +884,15 @@ fn read_weight_headers(
     linked: bool,
 ) -> Result<LoadedHeaders> {
     let mut files = BTreeSet::new();
+    let fitq = matches!(weights, WeightFiles::Fitq);
     let (shards, index) = match weights {
         WeightFiles::Shard(name) => (BTreeSet::from([name.into()]), None),
-        WeightFiles::Named(stem) => {
+        WeightFiles::Named(_) | WeightFiles::Fitq => {
+            let stem = if let WeightFiles::Named(name) = weights {
+                name
+            } else {
+                "model"
+            };
             let index_name = format!("{stem}.safetensors.index.json");
             match fs::symlink_metadata(dir.join(&index_name)) {
                 Ok(_) => {
@@ -893,6 +930,12 @@ fn read_weight_headers(
         let metadata = f.metadata()?;
         let file_bytes = metadata.len();
         let (base, TensorHeaders(members)) = safetensors_header(&mut f, file_bytes)?;
+        if fitq {
+            ensure!(
+                base % 256 == 0 && file_bytes % 16384 == 0,
+                "unaligned FITQ shard {shard}"
+            );
+        }
         let mut spans = Vec::with_capacity(members.len());
         for (name, t) in members {
             ensure!(
@@ -910,6 +953,30 @@ fn read_weight_headers(
                 "invalid data offsets for {name}"
             );
             spans.push((begin, end));
+            if fitq
+                && (name == "__fitq_shard_pad"
+                    || name
+                        .strip_prefix("__fitq_pad_")
+                        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+            {
+                ensure!(
+                    t.dtype == Dtype::U8 && t.shape.len() == 1 && bytes <= 16384,
+                    "invalid FITQ padding"
+                );
+                let mut pad = vec![0; bytes as usize];
+                f.read_exact_at(&mut pad, base + begin)?;
+                ensure!(pad.iter().all(|&b| b == 0), "nonzero FITQ padding");
+                continue;
+            }
+            if fitq
+                && (bytes >= 256
+                    || name.ends_with(".streams")
+                    || name.ends_with(".q")
+                    || name.ends_with(".s_row")
+                    || name.ends_with(".scales"))
+            {
+                ensure!(begin % 256 == 0, "unaligned FITQ part {name}");
+            }
             if let Some(index) = &index
                 && index.get(&name) != Some(&shard)
             {

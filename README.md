@@ -88,6 +88,8 @@ Both Responses and Chat Completions support JSON and streaming. The
 ## Documentation
 
 - [Serving guide](docs/serving.md): model commands, API behavior, memory settings, and containers.
+- [DeepSeek V4.1 performance recipe](docs/deepseek-v41-performance.md): the three-slot FP8 KV and peer-prefill configuration.
+- [Open-source release plan](docs/open-source-release-plan.md): support matrix, release gates, and the held publication step.
 - [Benchmark example](docs/inkling-measurements.md): matched prefill and decode on NVIDIA CMP 170HX.
 - [AmpWeave v1](docs/ampweave-v1.md): checkpoint format, converter, and verification tools.
 - [Text sampling](docs/text-sampling.md): reproducibility, kernel selection, and measurements.

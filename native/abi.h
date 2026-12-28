@@ -101,7 +101,6 @@ int ampweave_mistral5_rms_f32(cudaStream_t, float* out, const float* x,
                   const float* weight, int width, float eps);
 int ampweave_mistral5_sqrelu(cudaStream_t, float* values, int count, float clamp);
 int ampweave_mistral5_f32_to_f16(cudaStream_t, const float* input, unsigned short* output, int count);
-int ampweave_mistral5_f16_to_f32(cudaStream_t, const unsigned short* input, float* output, int count);
 int ampweave_mistral5_silu_mul(cudaStream_t, float* values, const float* gate, int count);
 int ampweave_mistral5_axpy(cudaStream_t, float* output, const float* input, float scale, int count);
 int ampweave_mistral5_mxfp4_expert_up(cudaStream_t, float* out, const float* latent,
@@ -111,11 +110,17 @@ int ampweave_mistral5_q2k_expert_down(cudaStream_t, float* out, const float* hid
     int top, int intermediate, int latent_dim);
 int ampweave_mistral5_router_topk(cudaStream_t, const float* logits, const float* bias,
     int32_t* ids, float* weights, int experts, int top, float scale);
-int ampweave_mistral5_attention_append_f16(cudaStream_t, unsigned short* cache_k,
-    unsigned short* cache_v, const float* k, const float* v, int pos, int width);
-int ampweave_mistral5_attention_f16(cudaStream_t, float* out, const float* q,
-    const unsigned short* cache_k, const unsigned short* cache_v,
-    int length, int heads, int kv_heads, int head_dim);
+int ampweave_mistral5_kv_store(cudaStream_t, uint8_t* cache_k, uint8_t* cache_v,
+    const float* k, const float* v, int pos, int width, int bytes);
+int ampweave_mistral5_mqa(cudaStream_t, float* out, const float* q, const uint8_t* cache_k,
+    const uint8_t* cache_v, const int32_t* selected, int count, int heads, int kv_heads, int dim, int bytes);
+int ampweave_mistral5_layer_norm_f32(cudaStream_t, float* out, const float* x,
+    const float* weight, const float* bias, int width, float eps);
+int ampweave_mistral5_dsa_append(cudaStream_t, uint8_t* cache, const float* key, int pos, int width, int bytes);
+int ampweave_mistral5_dsa_scores(cudaStream_t, float* scores, const float* qi,
+    const float* wi, const uint8_t* cache, int length, int heads, int dim, int bytes);
+int ampweave_mistral5_dsa_topk(cudaStream_t, int32_t* selected, float* scores,
+    int length, int top_k);
 int ampweave_mistral5_grouped_rms(cudaStream_t, float* values, const float* weight,
     int groups, int width, float eps);
 int ampweave_mistral5_conv1d_silu(cudaStream_t, float* out, float* history,
@@ -124,4 +129,7 @@ int ampweave_mistral5_gdp_scan(cudaStream_t, float* out, float* state, const flo
                   const float* k, const float* v, const float* decay, const float* beta,
                   const float* a_log, const float* dt_bias, int q_heads, int v_heads,
                   int q_dim, int v_dim, int householder, float decay_lower_bound);
+int ampweave_gguf_q8_project_many(cudaStream_t, const uint8_t* w0, const uint8_t* w1,
+    const uint8_t* w2, float* o0, float* o1, float* o2, const void* input,
+    int k, int n0, int n1, int n2);
 }

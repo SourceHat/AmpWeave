@@ -28,6 +28,7 @@ target_sources(ampweave_qwen_hybrid PRIVATE minimax_h3.cu minimax_h3_vae.cu
     minimax_h3_audio.cu minimax_h3_encode.cu)
 target_sources(ampweave_qwen_hybrid PRIVATE deepseek_index.cu)
 target_sources(ampweave_qwen_hybrid PRIVATE deepseek_attention.cu)
+target_sources(ampweave_qwen_hybrid PRIVATE fitq.cu)
 target_sources(ampweave_qwen_hybrid PRIVATE hy4_attention.cu hy4_index.cu hy4_engram.cu hy4_draft.cu)
 set(AMPWEAVE_INKLING_CUDA_ARCHS "80-real;86-real;120-real" CACHE STRING
     "CUDA code images for the Inkling backend")

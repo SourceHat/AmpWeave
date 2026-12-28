@@ -114,9 +114,8 @@ impl SystemOne {
         let control = words
             .iter()
             .zip(types)
-            .filter_map(|(t, ty)| {
-                matches!(i32::from_le_bytes(ty), 3 | 4).then(|| AddedToken::from(t.clone(), true))
-            })
+            .filter(|(_, ty)| matches!(i32::from_le_bytes(*ty), 3 | 4))
+            .map(|(t, _)| AddedToken::from(t.clone(), true))
             .collect::<Vec<_>>();
         tokenizer.add_special_tokens(&control);
         let source = archive

@@ -116,7 +116,11 @@ impl ImageInput {
                                 let x = bc * size + sc * patch + col;
                                 let pix = (y < height && x < width)
                                     .then(|| img.get_pixel(x as u32, y as u32).0);
-                                let background = if (x / 8 + y / 8) % 2 == 0 { 204 } else { 153 };
+                                let background = if (x / 8 + y / 8).is_multiple_of(2) {
+                                    204
+                                } else {
+                                    153
+                                };
                                 patches.extend((0..3).map(|ch| {
                                     let pixel = pix.map_or(-1, |p| {
                                         let alpha = i32::from(p[3]);

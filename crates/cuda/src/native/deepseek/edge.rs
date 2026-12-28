@@ -16,7 +16,11 @@ pub struct Input {
 }
 
 fn vocabulary(weights: &WeightArchive, layout: ResidualLayout) -> Result<usize> {
-    let shape = &weights.tensor("embed.weight")?.shape;
+    let shape = if let Some(m) = weights.fitq() {
+        &m.get("embed.weight")?.shape
+    } else {
+        &weights.tensor("embed.weight")?.shape
+    };
     ensure!(
         shape.len() == 2 && shape[0] > 0 && shape[1] == layout.hidden(),
         "invalid DeepSeek embedding dimensions"
@@ -61,6 +65,7 @@ pub struct Output {
 }
 
 enum VocabularyHead {
+    Fitq(crate::native::fitq::Linear),
     Packed(PackedLinear),
     Bf16(CudaSlice<u16>),
 }
@@ -73,7 +78,15 @@ impl Output {
             !weights.tensors.contains_key("head.bias"),
             "unsupported DeepSeek vocabulary bias"
         );
-        let head = if weights.tensors.contains_key("head.weight") {
+        let head = if weights.fitq().is_some() {
+            VocabularyHead::Fitq(crate::native::fitq::Linear::load(
+                gpu,
+                weights,
+                "head.weight",
+                hidden,
+                vocab,
+            )?)
+        } else if weights.tensors.contains_key("head.weight") {
             ensure!(
                 !weights.tensors.contains_key("head.trellis"),
                 "ambiguous DeepSeek vocabulary projection"
@@ -172,6 +185,12 @@ impl Output {
         );
         let mut logits = unsafe { gpu.overwritten(rows * self.vocab)? };
         match &self.head {
+            VocabularyHead::Fitq(head) => {
+                let mut half = unsafe { gpu.overwritten(count)? };
+                cast(gpu, input, &mut half, count, Cast::Bf16ToHalf)?;
+                let mut tmp = unsafe { gpu.overwritten(head.workspace(rows))? };
+                head.apply(gpu, &half, &mut logits, rows, &mut tmp)?;
+            }
             VocabularyHead::Bf16(weights) => {
                 gpu.gemm(
                     input,

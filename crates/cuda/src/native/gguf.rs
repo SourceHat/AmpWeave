@@ -4,7 +4,6 @@ use super::{Const, Gpu, Ptr, status};
 use ampweave_core::gguf::{Archive, WeightType};
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaSlice, DevicePtr, DeviceRepr};
-
 unsafe extern "C" {
     fn ampweave_gguf_emulate_q8_1(stream: Ptr, input: Const, out: Ptr, count: usize) -> i32;
     fn ampweave_gguf_q8_gather_exact(
@@ -90,6 +89,17 @@ unsafe extern "C" {
         n: i32,
         quant: i32,
     ) -> i32;
+    fn ampweave_gguf_dot_f32(
+        stream: Ptr, weight: *const u8, input: Const, output: *mut f32,
+        k: i32, n: i32, quant: i32,
+    ) -> i32;
+    fn ampweave_gguf_q8_planes(
+        stream: Ptr, src: Const, dst: Ptr, k: i32, n: i32,
+    ) -> i32;
+    fn ampweave_gguf_q8_fast_gemv(
+        stream: Ptr, weight: Const, input: Const, output: Ptr, scratch: Ptr,
+        scratch_bytes: usize, k: i32, n: i32,
+    ) -> i32;
 }
 
 pub struct PackedLinear {
@@ -97,6 +107,35 @@ pub struct PackedLinear {
     n: usize,
     quant: i32,
     blocks: CudaSlice<u8>,
+}
+
+/// Decode layout distinct from raw GGUF blocks and tensor-core tiles.
+pub struct Q8Planes {
+    pub k: usize,
+    pub n: usize,
+    pub(super) codes: CudaSlice<u8>,
+}
+
+impl Q8Planes {
+    pub fn from_linear(gpu: &Gpu, w: &PackedLinear) -> Result<Self> {
+        ensure!(w.quant == 8);
+        let mut codes = gpu.zeros(w.blocks.len())?;
+        status(unsafe {
+            ampweave_gguf_q8_planes(gpu.raw(), gpu.read(&w.blocks), gpu.write(&mut codes),
+                w.k.try_into()?, w.n.try_into()?)
+        }, "Q8 decode layout")?;
+        Ok(Self { k: w.k, n: w.n, codes })
+    }
+
+    pub fn project(&self, gpu: &Gpu, input: &CudaSlice<f32>, output: &mut CudaSlice<f32>,
+        scratch: &mut CudaSlice<u8>) -> Result<()> {
+        ensure!(input.len() >= self.k && output.len() >= self.n);
+        status(unsafe {
+            ampweave_gguf_q8_fast_gemv(gpu.raw(), gpu.read(&self.codes), gpu.read(input),
+                gpu.write(output), gpu.write(scratch), scratch.len(), self.k.try_into()?,
+                self.n.try_into()?)
+        }, "Q8 planar projection")
+    }
 }
 
 /// Shape of the output tile computed per warp by the Q8_0 projection.
@@ -156,12 +195,51 @@ impl PackedLinear {
         self.blocks.device_ptr(&gpu.stream).0 as u64
     }
 
+    pub(crate) fn packed_blocks(&self) -> &CudaSlice<u8> {
+        &self.blocks
+    }
+
     pub fn input_size(&self) -> usize {
         self.k
     }
 
     pub fn output_size(&self) -> usize {
         self.n
+    }
+
+    pub fn apply_f32(&self, gpu: &Gpu, input: &impl DevicePtr<f32>, output: &mut CudaSlice<f32>) -> Result<()> {
+        ensure!(output.len() >= self.n);
+        status(unsafe { ampweave_gguf_dot_f32(
+            gpu.raw(), gpu.read(&self.blocks).cast(), gpu.read_view(input), gpu.write(output).cast(),
+            self.k.try_into()?, self.n.try_into()?, self.quant,
+        ) }, "FP32 GGUF projection")
+    }
+
+    pub(crate) fn q8_project_many(
+        gpu: &Gpu,
+        weights: &[&PackedLinear],
+        input: &CudaSlice<f32>,
+        input_f16: &mut CudaSlice<u16>,
+        outputs: &mut [&mut CudaSlice<f32>],
+    ) -> Result<bool> {
+        if weights.is_empty() || weights.len() != outputs.len() ||
+            weights.iter().any(|w| w.quant != 8 || w.k % 256 != 0) {
+            return Ok(false);
+        }
+        let k = weights[0].k;
+        if weights.iter().any(|w| w.k != k) || input.len() < k { return Ok(false); }
+        if weights.len() != 3 { return Ok(false); }
+        for (weight, output) in weights.iter().zip(outputs.iter_mut()) {
+            if output.len() < weight.n { return Ok(false); }
+        }
+        gpu.mistral5_f32_to_f16(input, input_f16, k)?;
+        let (first, rest) = outputs.split_at_mut(1);
+        let (second, third) = rest.split_at_mut(1);
+        gpu.gguf_q8_project_many(
+            [weights[0].packed_blocks(), weights[1].packed_blocks(), weights[2].packed_blocks()],
+            input_f16, first[0], second[0], third[0], k,
+        )?;
+        Ok(true)
     }
 
     pub fn q8_tensor_scratch_bytes(rows: usize, max_width: usize) -> Result<usize> {
@@ -489,4 +567,5 @@ impl PackedLinear {
         self.dequant(gpu, dense)?;
         gpu.gemm(x, dense, y, (rows, self.k, self.n), true, true)
     }
+
 }

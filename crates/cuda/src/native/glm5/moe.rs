@@ -201,7 +201,7 @@ impl Bank {
         let spec = LinearSpec::inspect(archive, &key(0), input, output)?;
         ensure!(
             spec.tile_words == 64
-                || (matches!(spec.tile_words, 32 | 48 | 80 | 96 | 128)
+                || (matches!(spec.tile_words, 32 | 48 | 80 | 96 | 112 | 128)
                     && spec.codebook == Codebook::Mul1),
             "unsupported grouped EXL3 codebook or bitrate: {prefix}.{name}"
         );
@@ -261,6 +261,7 @@ pub struct RoutedMlp {
 }
 
 enum ExpertBank {
+    Fitq(super::super::fitq::Experts),
     Packed(Box<[Bank; 3]>),
     Dense {
         gate_up: CudaSlice<u16>,
@@ -565,7 +566,43 @@ impl RoutedMlp {
                 .transpose()?,
             scale: spec.scaling,
         };
-        let [gate, up, down] = Self::banks(gpu, a, prefix, DEEPSEEK_KEYS, (e, h, i))?;
+        let experts = if a.fitq().is_none() {
+            ExpertBank::Packed(Box::new(Self::banks(
+                gpu,
+                a,
+                prefix,
+                DEEPSEEK_KEYS,
+                (e, h, i),
+            )?))
+        } else if prefix.starts_with("mtp.") {
+            // The FITQ 1214 draft uses individual, exact BF16 w1/w3/w2 matrices.
+            // Stream directly into the existing dense expert layout.
+            let mut stage = Stager::new(gpu)?;
+            let mut gate_up = unsafe { gpu.overwritten::<u16>(e * 2 * h * i)? };
+            let mut down = unsafe { gpu.overwritten::<u16>(e * h * i)? };
+            for id in 0..e {
+                for (part, key) in DEEPSEEK_KEYS.iter().enumerate() {
+                    let name = format!("{prefix}.experts.{id}.{key}.weight");
+                    let shape = if part == 2 { [h, i] } else { [i, h] };
+                    a.require(&name, Dtype::Bf16, &shape)?;
+                    let (target, start) = if part == 2 {
+                        (&mut down, id * h * i)
+                    } else {
+                        (&mut gate_up, (2 * id + part) * h * i)
+                    };
+                    let mut reader = a.open_tensor(&name)?;
+                    let mut half = HalfWords::new(&mut reader, Dtype::Bf16, false);
+                    stage.fill(
+                        &mut target.slice_mut(start..start + h * i),
+                        &mut half,
+                        |_| Ok(()),
+                    )?;
+                }
+            }
+            ExpertBank::Dense { gate_up, down }
+        } else {
+            ExpertBank::Fitq(super::super::fitq::Experts::load(gpu, a, prefix, e, h, i)?)
+        };
         let shared = FeedForward::load_named(
             gpu,
             a,
@@ -578,7 +615,7 @@ impl RoutedMlp {
             shape,
             router: gpu.upload(&router)?,
             routing,
-            experts: ExpertBank::Packed(Box::new([gate, up, down])),
+            experts,
             shared: Some(Shared {
                 ffn: shared,
                 gate: None,
@@ -709,6 +746,8 @@ impl RoutedMlp {
             weights: gpu.zeros(rows * top)?,
             experts: gpu.zeros(if matches!(&self.experts, ExpertBank::Int8 { .. }) {
                 p.workspace_bytes().max(qwen4_int8::Bank::workspace(p))
+            } else if let ExpertBank::Fitq(bank) = &self.experts {
+                p.workspace_bytes().max(bank.workspace(rows, top))
             } else {
                 p.workspace_bytes()
             })?,
@@ -728,6 +767,7 @@ impl RoutedMlp {
 
     pub fn expert_bytes(&self) -> usize {
         match &self.experts {
+            ExpertBank::Fitq(bank) => bank.bytes(),
             ExpertBank::Packed(banks) => banks.iter().map(Bank::bytes).sum(),
             ExpertBank::Dense { gate_up, down } => 2 * (gate_up.len() + down.len()),
             ExpertBank::Int8 {
@@ -990,6 +1030,25 @@ impl RoutedMlp {
             gpu.stream.memset_zeros(&mut out.slice_mut(..rows * h))?;
             ptr::null()
         };
+        if let ExpertBank::Fitq(bank) = &self.experts {
+            ensure!(
+                shared_gate.is_null(),
+                "FITQ shared routing gate not supported"
+            );
+            bank.forward(
+                gpu,
+                x,
+                &w.selected,
+                &w.weights,
+                out,
+                rows,
+                w.top,
+                p.limit,
+                &mut w.experts,
+            )?;
+            w.last_rows = rows;
+            return Ok(());
+        }
         let bytes = w.experts.len();
         status(
             unsafe {
@@ -997,6 +1056,7 @@ impl RoutedMlp {
                     (gpu.read(x), gpu.read(&w.selected), gpu.read(&w.weights));
                 let (out, scratch) = (gpu.write(out), gpu.write(&mut w.experts));
                 match &self.experts {
+                    ExpertBank::Fitq(_) => unreachable!(),
                     ExpertBank::Packed(banks) => {
                         let banks = banks.each_ref().map(|b| b.view(gpu));
                         ampweave_exl3_moe_pair_mode(

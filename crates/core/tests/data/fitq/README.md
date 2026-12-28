@@ -1,0 +1,1 @@
+Synthetic FITQ 2.0 conformance fixtures from Morrowmake/fitq at d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8, vectors_v2/{single,sharded}. EXPECTED.json reduced to tensor checksums. Copyright 2026 Morrowmake, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Source: https://github.com/Morrowmake/fitq/tree/d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8/vectors_v2

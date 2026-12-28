@@ -18,7 +18,7 @@ pub enum CacheMode {
 }
 
 impl CacheMode {
-    fn kv_bytes(self) -> u64 {
+    pub fn kv_bytes(self) -> u64 {
         match self {
             Self::F32 => 4,
             Self::F16 => 2,
@@ -26,7 +26,7 @@ impl CacheMode {
         }
     }
 
-    fn dsa_bytes(self) -> u64 {
+    pub fn dsa_bytes(self) -> u64 {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::Fp8KvFp16Dsa => 2,

@@ -40,7 +40,7 @@ pub(super) struct Args {
     api_token_env: String,
     #[arg(long)]
     allow_unauthenticated: bool,
-    #[arg(long, requires_all = ["nemosand_token_map", "nemosand_engram", "nemosand_adapter_dir"])]
+    #[arg(long, requires_all = ["nemosand_token_map", "nemosand_engram", "nemosand_adapter_dir", "nemosand_donor_tokenizer_dir"])]
     nemosand_meta: Option<PathBuf>,
     #[arg(long)]
     nemosand_token_map: Option<PathBuf>,
@@ -90,6 +90,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         Some(dir) => ChatTokenizer::load_mistral5(&dir)?,
         None => ChatTokenizer::load_mistral5_gguf(&archive)?,
     });
+    let eos = archive.unsigned("tokenizer.ggml.eos_token_id")?
+        .or_else(|| chat.id("</s>"))
+        .context("missing Mistral EOS token")?;
     let mut scheduler = Scheduler::new_paged_recurrent(
         args.kv_tokens,
         args.max_running,
@@ -145,7 +148,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             };
             let donor = sand_donor_tokenizer_dir
                 .as_ref()
-                .map(|dir| ChatTokenizer::load(dir))
+                .map(|dir| ChatTokenizer::load_deepseek41_1214(dir))
                 .transpose()?
                 .map(Arc::new);
             let model = Runner::load(
@@ -159,7 +162,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 donor,
             )?;
             metrics.report_startup(StartupStage::Warmup, None);
-            worker::run(model, &chat, &[], scheduler, rx, metrics)
+            worker::run(model, &chat, &[eos], scheduler, rx, metrics)
         },
     )
     .await

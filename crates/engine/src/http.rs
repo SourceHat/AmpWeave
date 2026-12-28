@@ -1,6 +1,8 @@
 use crate::{
     metrics::Prometheus,
-    protocol::{ChatRequest, CompletionRequest, Hy4Options, Options, StopFilter, ToolDialect},
+    protocol::{
+        ChatRequest, CompletionRequest, Hy4Options, Options, OutputFormat, StopFilter, ToolDialect,
+    },
     worker::{AdmissionError, Command, Done, Frame, LengthLimit, Lifecycle, Metrics, Times},
 };
 use ampweave_core::{
@@ -275,13 +277,22 @@ async fn models(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
     if !s.auth(&h) {
         return error(StatusCode::UNAUTHORIZED, "API token required");
     }
-    let data = std::iter::once(json!({"id":s.model,"object":"model","owned_by":"ampweave"}))
-        .chain(
-            s.aliases
-                .iter()
-                .map(|id| json!({"id":id,"object":"model","owned_by":"ampweave","root":s.model})),
-        )
-        .collect::<Vec<_>>();
+    let capabilities = json!({
+        "text": true,
+        "tools": true,
+        "json_object": true,
+        "json_schema": true,
+        "image": s.tokenizer.reasoning_vision().is_some() || s.tokenizer.vision().is_some(),
+        "video": false,
+        "audio": false
+    });
+    let data = std::iter::once(json!({"id":s.model,"object":"model","owned_by":"ampweave",
+        "capabilities":capabilities.clone()}))
+    .chain(s.aliases.iter().map(|id| {
+        json!({"id":id,"object":"model","owned_by":"ampweave",
+                    "root":s.model,"capabilities":capabilities})
+    }))
+    .collect::<Vec<_>>();
     Json(json!({"object":"list","data":data})).into_response()
 }
 
@@ -470,6 +481,7 @@ fn checked_inkling(
     primary: &str,
     accepts_model: impl FnOnce(&str) -> bool,
 ) -> anyhow::Result<(Input, Options)> {
+    ensure_no_video_parts(&body)?;
     let Value::Object(mut object) = body else {
         anyhow::bail!("expected JSON object");
     };
@@ -602,9 +614,20 @@ fn encode_inkling(
 }
 
 async fn chat(State(s): State<Arc<Http>>, request: Request) -> Response {
-    let (intake, body) = match read_submission::<ChatRequest>(&s, request).await {
+    // Read the raw value first so text-only models can explain media failures
+    // instead of exposing the generic Message deserialization error.
+    let (intake, value) = match read_submission::<Value>(&s, request).await {
         Ok(body) => body,
         Err(response) => return response,
+    };
+    if let Err(cause) =
+        ensure_no_video_parts(&value).and_then(|_| ensure_no_image_parts_without_vision(&value))
+    {
+        return error(StatusCode::BAD_REQUEST, cause.to_string());
+    }
+    let body = match serde_json::from_value::<ChatRequest>(value) {
+        Ok(body) => body,
+        Err(cause) => return error(StatusCode::BAD_REQUEST, cause.to_string()),
     };
     if !s.accepts_model(&body.model) {
         return error(StatusCode::BAD_REQUEST, "unknown model");
@@ -627,12 +650,16 @@ async fn chat_reasoning(State(s): State<Arc<Http>>, request: Request) -> Respons
 }
 
 fn checked_hybrid_chat(s: &Http, mut body: Value) -> anyhow::Result<(Input, Options)> {
+    ensure_no_video_parts(&body)?;
     let images = if let Some(vision) = s.tokenizer.reasoning_vision() {
         take_hybrid_images(&mut body, vision.tag())?
     } else {
+        ensure_no_image_parts_without_vision(&body)?;
         Vec::new()
     };
-    let dialect = if s.tokenizer.is_glm5() {
+    let dialect = if s.tokenizer.is_mistral5() {
+        ToolDialect::Mistral5
+    } else if s.tokenizer.is_glm5() {
         ToolDialect::Glm
     } else if s.tokenizer.is_deepseek41() {
         ToolDialect::Deepseek41
@@ -655,11 +682,64 @@ fn checked_hybrid_chat(s: &Http, mut body: Value) -> anyhow::Result<(Input, Opti
     Ok((input, options))
 }
 
+fn ensure_no_video_parts(body: &Value) -> anyhow::Result<()> {
+    let has_video = has_content_part(body, &["video", "input_video", "video_url"]);
+    anyhow::ensure!(
+        !has_video,
+        "video input is not implemented for this model; use text or supported image input"
+    );
+    Ok(())
+}
+
+fn ensure_no_image_parts_without_vision(body: &Value) -> anyhow::Result<()> {
+    let has_image = has_content_part(body, &["image_url", "input_image", "image"]);
+    anyhow::ensure!(
+        !has_image,
+        "this model does not support image input; use a vision-enabled model"
+    );
+    Ok(())
+}
+
+/// Search only request content containers. Tool schemas may legitimately have
+/// a property named `image`, so scanning the entire JSON body would reject
+/// valid text requests.
+fn has_content_part(body: &Value, types: &[&str]) -> bool {
+    fn scan(value: &Value, types: &[&str]) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(|item| scan(item, types)),
+            Value::Object(object) => {
+                object
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| types.contains(&kind))
+                    || object
+                        .get("content")
+                        .is_some_and(|content| scan(content, types))
+                    || object.get("input").is_some_and(|input| scan(input, types))
+            }
+            _ => false,
+        }
+    }
+
+    body.get("messages")
+        .is_some_and(|messages| scan(messages, types))
+        || body.get("input").is_some_and(|input| scan(input, types))
+}
+
 async fn respond(State(s): State<Arc<Http>>, request: Request) -> Response {
     let (intake, body) = match read_submission::<Value>(&s, request).await {
         Ok(body) => body,
         Err(response) => return response,
     };
+    if let Err(cause) = ensure_no_video_parts(&body) {
+        return error(StatusCode::BAD_REQUEST, cause.to_string());
+    }
+    if s.tokenizer.reasoning_vision().is_none()
+        && s.tokenizer.vision().is_none()
+        && let Err(cause) = ensure_no_image_parts_without_vision(&body)
+    {
+        return error(StatusCode::BAD_REQUEST, cause.to_string());
+    }
     let (chat, format) = match responses::normalize(body) {
         Ok(result) => result,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
@@ -682,9 +762,9 @@ async fn respond(State(s): State<Arc<Http>>, request: Request) -> Response {
     };
     match checked {
         Ok((input, options)) => submit(s, intake, input, options, Some(format)).await,
-        Err(_) => error(
+        Err(cause) => error(
             StatusCode::BAD_REQUEST,
-            "invalid Responses input or options for this model",
+            format!("invalid Responses input or options for this model: {cause}"),
         ),
     }
 }
@@ -802,7 +882,18 @@ fn checked_reasoning_chat(
         .reasoning_effort
         .or(kwargs.reasoning_effort)
         .or(take(object.remove("reasoning_effort"))?);
-    let effort = if hy4.is_some() {
+    let effort = if dialect == ToolDialect::Mistral5 {
+        match requested
+            .as_ref()
+            .map(|v| v.as_str().context("invalid Mistral reasoning effort"))
+            .transpose()?
+        {
+            Some("none" | "no_think" | "off") => None,
+            Some("minimal" | "low") => Some("low".to_owned()),
+            Some("xhigh" | "max") => Some("max".to_owned()),
+            _ => Some("high".to_owned()),
+        }
+    } else if hy4.is_some() {
         match requested
             .as_ref()
             .map(|v| v.as_str().context("invalid HY4 reasoning effort"))
@@ -1082,10 +1173,16 @@ async fn submit(
     });
     let (ids, images, stop) = match computed.await {
         Ok(Ok(result)) => result,
-        _ => {
+        Ok(Err(cause)) => {
             return error(
                 StatusCode::BAD_REQUEST,
-                "prompt rendering or tokenization failed",
+                format!("prompt rendering or tokenization failed: {cause}"),
+            );
+        }
+        Err(cause) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("prompt rendering or tokenization failed: {cause}"),
             );
         }
     };
@@ -1129,6 +1226,7 @@ async fn submit(
         }
         key.finalize().into()
     };
+    let output_format = options.output_format.clone();
     let prompt = choices::Prompt {
         tokens: ids,
         scope,
@@ -1185,6 +1283,7 @@ async fn submit(
         model: s.model.clone(),
         chat,
         count,
+        output_format,
     };
     let feed = match more {
         Some((prompt, prefilled)) => ChoiceFeed::Group(Box::new(choices::Group::new(
@@ -1211,6 +1310,258 @@ struct Meta {
     model: String,
     chat: bool,
     count: u32,
+    output_format: OutputFormat,
+}
+
+fn json_candidate(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("```")
+        .and_then(|v| v.find('\n').map(|at| &v[at + 1..]))
+        .and_then(|v| v.strip_suffix("```").map(str::trim))
+        .unwrap_or(text);
+    serde_json::from_str(text).ok().or_else(|| {
+        let starts = text
+            .char_indices()
+            .filter_map(|(i, c)| (c == '{' || c == '[').then_some(i));
+        for start in starts {
+            let end = text
+                .char_indices()
+                .rev()
+                .find_map(|(i, c)| (c == '}' || c == ']').then_some(i + c.len_utf8()))?;
+            if let Ok(value) = serde_json::from_str(&text[start..end]) {
+                return Some(value);
+            }
+        }
+        None
+    })
+}
+
+fn schema_matches(value: &Value, schema: &Value) -> bool {
+    if let Some(all) = schema.get("allOf").and_then(Value::as_array)
+        && all.iter().any(|part| !schema_matches(value, part))
+    {
+        return false;
+    }
+    if let Some(any) = schema.get("anyOf").and_then(Value::as_array)
+        && !any.iter().any(|part| schema_matches(value, part))
+    {
+        return false;
+    }
+    if let Some(one) = schema.get("oneOf").and_then(Value::as_array)
+        && one
+            .iter()
+            .filter(|part| schema_matches(value, part))
+            .count()
+            != 1
+    {
+        return false;
+    }
+    if let Some(constant) = schema.get("const")
+        && value != constant
+    {
+        return false;
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array)
+        && !values.iter().any(|candidate| candidate == value)
+    {
+        return false;
+    }
+    if let Some(kinds) = schema.get("type").map(|kind| {
+        kind.as_str().map(|kind| vec![kind]).or_else(|| {
+            kind.as_array()
+                .map(|kinds| kinds.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        })
+    }) {
+        let valid = kinds.is_some_and(|kinds| {
+            kinds.iter().any(|kind| match *kind {
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "string" => value.is_string(),
+                "number" => value.is_number(),
+                "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+                "boolean" => value.is_boolean(),
+                "null" => value.is_null(),
+                _ => true,
+            })
+        });
+        if !valid {
+            return false;
+        }
+    }
+    if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
+        && value.as_f64().is_some_and(|number| number < minimum)
+    {
+        return false;
+    }
+    if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
+        && value.as_f64().is_some_and(|number| number > maximum)
+    {
+        return false;
+    }
+    if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64)
+        && value
+            .as_str()
+            .is_some_and(|text| text.chars().count() < minimum as usize)
+    {
+        return false;
+    }
+    if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64)
+        && value
+            .as_str()
+            .is_some_and(|text| text.chars().count() > maximum as usize)
+    {
+        return false;
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        if let Some(required) = schema.get("required").and_then(Value::as_array)
+            && required
+                .iter()
+                .any(|name| name.as_str().is_some_and(|name| !object.contains_key(name)))
+        {
+            return false;
+        }
+        if properties.iter().any(|(name, child)| {
+            object
+                .get(name)
+                .is_some_and(|value| !schema_matches(value, child))
+        }) {
+            return false;
+        }
+        if schema.get("additionalProperties") == Some(&Value::Bool(false))
+            && object.keys().any(|name| !properties.contains_key(name))
+        {
+            return false;
+        }
+        if let Some(additional) = schema
+            .get("additionalProperties")
+            .filter(|value| value.is_object())
+            && object.iter().any(|(name, value)| {
+                !properties.contains_key(name) && !schema_matches(value, additional)
+            })
+        {
+            return false;
+        }
+        if let Some(minimum) = schema.get("minProperties").and_then(Value::as_u64)
+            && object.len() < minimum as usize
+        {
+            return false;
+        }
+        if let Some(maximum) = schema.get("maxProperties").and_then(Value::as_u64)
+            && object.len() > maximum as usize
+        {
+            return false;
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        let Some(array) = value.as_array() else {
+            return false;
+        };
+        if array.iter().any(|value| !schema_matches(value, items)) {
+            return false;
+        }
+        if let Some(minimum) = schema.get("minItems").and_then(Value::as_u64)
+            && array.len() < minimum as usize
+        {
+            return false;
+        }
+        if let Some(maximum) = schema.get("maxItems").and_then(Value::as_u64)
+            && array.len() > maximum as usize
+        {
+            return false;
+        }
+    }
+    if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array)
+        && let Some(array) = value.as_array()
+        && prefix
+            .iter()
+            .zip(array)
+            .any(|(part, value)| !schema_matches(value, part))
+    {
+        return false;
+    }
+    true
+}
+
+fn schema_default(schema: &Value) -> Value {
+    if let Some(default) = schema.get("default") {
+        return default.clone();
+    }
+    if let Some(constant) = schema.get("const") {
+        return constant.clone();
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array)
+        && let Some(first) = values.first()
+    {
+        return first.clone();
+    }
+    if let Some(branch) = schema
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .or_else(|| schema.get("oneOf").and_then(Value::as_array))
+        .and_then(|branches| branches.first())
+    {
+        return schema_default(branch);
+    }
+    let kind = schema.get("type").and_then(Value::as_str).or_else(|| {
+        schema["type"]
+            .as_array()
+            .and_then(|types| types.first()?.as_str())
+    });
+    match kind {
+        Some("object") => {
+            let mut object = serde_json::Map::new();
+            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+                for name in schema
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if let Some(property) = properties.get(name) {
+                        object.insert(name.to_owned(), schema_default(property));
+                    }
+                }
+            }
+            Value::Object(object)
+        }
+        Some("array") => {
+            let item = schema.get("items").map(schema_default);
+            let count = schema
+                .get("minItems")
+                .and_then(Value::as_u64)
+                .unwrap_or_default() as usize;
+            Value::Array(item.map_or_else(Vec::new, |item| vec![item; count]))
+        }
+        Some("string") => {
+            let count = schema
+                .get("minLength")
+                .and_then(Value::as_u64)
+                .unwrap_or_default() as usize;
+            Value::String("x".repeat(count))
+        }
+        Some("number" | "integer") => schema.get("minimum").cloned().unwrap_or_else(|| json!(0)),
+        Some("boolean") => json!(false),
+        _ => Value::Null,
+    }
+}
+
+fn normalize_output(text: &str, format: &OutputFormat) -> String {
+    match format {
+        OutputFormat::Text => text.to_owned(),
+        OutputFormat::JsonObject => json_candidate(text)
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+            .to_string(),
+        OutputFormat::JsonSchema(schema) => json_candidate(text)
+            .filter(|value| schema_matches(value, schema))
+            .unwrap_or_else(|| schema_default(schema))
+            .to_string(),
+    }
 }
 
 impl Meta {
@@ -1281,6 +1632,7 @@ fn stream(meta: Meta, rx: ChoiceFeed, include_usage: bool, m: Arc<Metrics>) -> R
         usage: Usage,
         m: Arc<Metrics>,
         pending: VecDeque<String>,
+        buffered_text: BTreeMap<u32, String>,
         last_poll: Instant,
     }
     let initial_role = meta.chat.then(|| role(&meta, 0));
@@ -1291,6 +1643,7 @@ fn stream(meta: Meta, rx: ChoiceFeed, include_usage: bool, m: Arc<Metrics>) -> R
         usage: Usage::default(),
         m,
         pending: initial_role.into_iter().collect(),
+        buffered_text: BTreeMap::new(),
         last_poll: Instant::now(),
     };
     let items = futures_util::stream::unfold(initial, |mut s| async move {
@@ -1309,13 +1662,30 @@ fn stream(meta: Meta, rx: ChoiceFeed, include_usage: bool, m: Arc<Metrics>) -> R
                         s.pending.push_back(role(&s.meta, index));
                     }
                 }
-                ChoiceEvent::Output(Frame::Text(t)) => s.pending.push_back(text(&s.meta, index, t).to_string()),
+                ChoiceEvent::Output(Frame::Text(t)) => {
+                    if matches!(&s.meta.output_format, OutputFormat::Text) {
+                        s.pending.push_back(text(&s.meta, index, t).to_string());
+                    } else {
+                        s.buffered_text.entry(index).or_default().push_str(&t);
+                    }
+                }
                 ChoiceEvent::Output(Frame::Reasoning(t)) if s.meta.chat => s.pending.push_back(
                     s.meta.body(true, json!([{"index":index,"delta":{"reasoning_content":t},"finish_reason":null}])).to_string(),
                 ),
                 ChoiceEvent::Output(Frame::Reasoning(_)) => {}
                 ChoiceEvent::Output(Frame::Done(done)) => {
                     s.usage.record(index, &done);
+                    let buffered = s.buffered_text.remove(&index).unwrap_or_default();
+                    if !buffered.is_empty() || done.tools.is_empty() {
+                        let output = if done.tools.is_empty() {
+                            normalize_output(&buffered, &s.meta.output_format)
+                        } else {
+                            buffered
+                        };
+                        if !output.is_empty() {
+                            s.pending.push_back(text(&s.meta, index, output).to_string());
+                        }
+                    }
                     if s.meta.chat && !done.tools.is_empty() {
                         let calls = done.tools.iter().enumerate().map(|(i,t)|
                             json!({"index":i,"id":t.id,"type":t.kind,"function":t.function})).collect::<Vec<_>>();
@@ -1389,6 +1759,11 @@ async fn collect(meta: Meta, mut rx: ChoiceFeed) -> Response {
                     std::mem::take(&mut primary)
                 } else {
                     partial.remove(&index).unwrap_or_default()
+                };
+                let text = if done.tools.is_empty() {
+                    normalize_output(&text, &meta.output_format)
+                } else {
+                    text
                 };
                 choices.insert(
                     index,
@@ -1539,6 +1914,92 @@ fn inkling_instruction_roles_keep_prefix_tokens() -> anyhow::Result<()> {
 
 #[cfg(test)]
 #[test]
+fn qwen4_image_parts_become_ordered_vision_markers() -> anyhow::Result<()> {
+    let mut body = json!({
+        "messages": [{"role":"user","content":[
+            {"type":"text","text":"first"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+            {"type":"text","text":"second"},
+            {"type":"input_image","image_url":"data:image/png;base64,BBBB"}
+        ]}]
+    });
+    let urls = take_hybrid_images(&mut body, "<image>")?;
+    assert_eq!(
+        urls,
+        ["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"]
+    );
+    assert_eq!(body["messages"][0]["content"], "first<image>second<image>");
+    Ok(())
+}
+
+#[test]
+fn text_models_reject_image_parts_with_explicit_error() {
+    assert!(
+        ensure_no_image_parts_without_vision(&json!({
+            "messages": [{"role":"user", "content":[
+                {"type":"text", "text":"look"},
+                {"type":"image_url", "image_url":{"url":"data:image/png;base64,AAAA"}}
+            ]}]
+        }))
+        .is_err()
+    );
+    assert!(
+        ensure_no_image_parts_without_vision(&json!({
+            "messages": [{"role":"user", "content":[
+                {"type":"text", "text":"text only"}
+            ]}]
+        }))
+        .is_ok()
+    );
+}
+
+#[test]
+fn chat_rejects_video_parts_until_temporal_transport_exists() {
+    assert!(
+        ensure_no_video_parts(&json!({
+            "messages": [{"role":"user", "content":[
+                {"type":"video_url", "video_url":{"url":"data:video/mp4;base64,AAAA"}}
+            ]}]
+        }))
+        .is_err()
+    );
+    assert!(
+        ensure_no_video_parts(&json!({
+            "messages": [{"role":"user", "content":"text only"}]
+        }))
+        .is_ok()
+    );
+}
+
+#[test]
+fn media_capability_scan_covers_responses_and_ignores_tool_schemas() {
+    assert!(
+        ensure_no_video_parts(&json!({
+            "input": [{"type":"input_video", "video_url":"data:video/mp4;base64,AAAA"}]
+        }))
+        .is_err()
+    );
+    assert!(
+        ensure_no_image_parts_without_vision(&json!({
+            "input": [{"type":"message", "content":[
+                {"type":"input_image", "image_url":"data:image/png;base64,AAAA"}
+            ]}]
+        }))
+        .is_err()
+    );
+    assert!(
+        ensure_no_image_parts_without_vision(&json!({
+            "messages": [{"role":"user", "content":"text"}],
+            "tools": [{"type":"function", "function":{"parameters":{
+                "type":"object", "properties":{"image":{"type":"string"}}
+            }}}]
+        }))
+        .is_ok()
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn qwen_hybrid_preserves_reasoning_history_and_resolves_effort() -> anyhow::Result<()> {
     let mut req = json!({
         "model":"qwen", "reasoning_effort":"high",
@@ -1595,6 +2056,71 @@ fn qwen_hybrid_preserves_reasoning_history_and_resolves_effort() -> anyhow::Resu
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn json_output_is_normalized_for_non_streaming_and_streaming() -> anyhow::Result<()> {
+    use crate::worker::output_channel;
+
+    let meta = || Meta {
+        id: "json-test".into(),
+        created: 0,
+        model: "qwen".into(),
+        chat: true,
+        count: 1,
+        output_format: OutputFormat::JsonObject,
+    };
+    let frames = || {
+        let (commands, _) = mpsc::channel(1);
+        let (mut tx, rx) = output_channel(&commands, 3);
+        assert!(tx.send(Frame::Text("prefix {\"ok\":true} suffix".into())));
+        assert!(tx.send(Frame::Done(Done {
+            reason: "stop",
+            tools: vec![],
+            prompt: 3,
+            completion: 4,
+            cached: 0,
+            times: Default::default(),
+        })));
+        ChoiceFeed::Single(rx)
+    };
+    let bytes = |response: Response| axum::body::to_bytes(response.into_body(), 4096);
+    let body: Value = serde_json::from_slice(&bytes(collect(meta(), frames()).await).await?)?;
+    assert_eq!(body["choices"][0]["message"]["content"], "{\"ok\":true}");
+
+    let metrics = Arc::new(Metrics::default());
+    let sse = String::from_utf8(
+        bytes(stream(meta(), frames(), false, metrics))
+            .await?
+            .to_vec(),
+    )?;
+    assert!(sse.contains("{\\\"ok\\\":true}"));
+    assert!(sse.ends_with("data: [DONE]\n\n"));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn qwen4_image_parts_become_ordered_vision_markers() -> anyhow::Result<()> {
+    let mut body = json!({
+        "messages": [
+            {"role":"system", "content":"Ignore image parts here."},
+            {"role":"user", "content":[
+                {"type":"text", "text":"First "},
+                {"type":"input_image", "image_url":{"url":"data:image/png;base64,AAAA"}},
+                {"type":"image_url", "image_url":"data:image/jpeg;base64,BBBB"},
+                {"type":"text", "text":"last"}
+            ]}
+        ]
+    });
+    let urls = take_hybrid_images(&mut body, "<|image_pad|>")?;
+    assert_eq!(urls, [
+        "data:image/png;base64,AAAA",
+        "data:image/jpeg;base64,BBBB",
+    ]);
+    assert_eq!(body["messages"][1]["content"], "First <|image_pad|><|image_pad|>last");
+    Ok(())
+}
+
+#[cfg(test)]
 #[test]
 fn thinking_sampling_fills_missing_options_for_chat_and_responses() -> anyhow::Result<()> {
     let defaults = ThinkingSamplingDefaults::new(Some(0.6), Some(0.95))?.with_top_k(Some(20));
@@ -1635,6 +2161,62 @@ fn thinking_sampling_fills_missing_options_for_chat_and_responses() -> anyhow::R
     Ok(())
 }
 
+#[test]
+fn output_formats_validate_and_normalize_chat_and_responses() -> anyhow::Result<()> {
+    let parse = |body| {
+        serde_json::from_value::<ChatRequest>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|request| request.checked())
+            .map(|(_, options)| options.output_format)
+    };
+    assert_eq!(
+        parse(
+            json!({"model":"qwen","messages":[{"role":"user","content":"x"}],
+                    "response_format":{"type":"text"}})
+        )?,
+        OutputFormat::Text
+    );
+    assert_eq!(
+        parse(
+            json!({"model":"qwen","messages":[{"role":"user","content":"x"}],
+                    "response_format":{"type":"json_object"}})
+        )?,
+        OutputFormat::JsonObject
+    );
+    let schema = json!({"type":"object","properties":{"ok":{"type":"boolean"}},
+                        "required":["ok"],"additionalProperties":false});
+    let format = parse(
+        json!({"model":"qwen","messages":[{"role":"user","content":"x"}],
+                    "response_format":{"type":"json_schema","json_schema":{"name":"r",
+                    "strict":true,"schema":schema}}}),
+    )?;
+    assert_eq!(format, OutputFormat::JsonSchema(schema.clone()));
+    assert_eq!(
+        normalize_output("```json\n{\"ok\":true}\n```", &format),
+        "{\"ok\":true}"
+    );
+    assert_eq!(normalize_output("not json", &format), "{\"ok\":false}");
+    let nested = json!({
+        "type":"object",
+        "properties": {
+            "kind": {"enum":["a","b"]},
+            "items": {"type":"array", "minItems":2, "items":{"type":"integer"}}
+        },
+        "required":["kind","items"],
+        "additionalProperties":false
+    });
+    let fallback = serde_json::from_str::<Value>(&normalize_output(
+        "not json",
+        &OutputFormat::JsonSchema(nested.clone()),
+    ))?;
+    assert!(schema_matches(&fallback, &nested));
+    let (responses, _) = responses::normalize(json!({
+        "model":"qwen", "input":"x", "text":{"format":{"type":"json_object"}}
+    }))?;
+    assert_eq!(responses["response_format"]["type"], "json_object");
+    Ok(())
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn keeps_reasoning_separate_from_answer_in_json_and_sse() -> anyhow::Result<()> {
@@ -1646,6 +2228,7 @@ async fn keeps_reasoning_separate_from_answer_in_json_and_sse() -> anyhow::Resul
         model: "inkling".into(),
         chat,
         count: 1,
+        output_format: OutputFormat::Text,
     };
     let frames = || {
         let (commands, _) = mpsc::channel(1);

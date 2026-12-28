@@ -3,9 +3,10 @@
 use crate::native::prompt_lookup::{Generated, HISTORY, Hint, IndexHandle, IndexWorker};
 use ampweave_core::scheduler::{Batch, PromptTokens, RequestId, Scheduler};
 
-// One committed anchor plus seven proposals stays on the eight-row
-// target kernels. Wider EXL3 reductions can change the logits.
-pub(super) const DEPTH: usize = 7;
+// Three proposals keep verification to four rows, reducing target work per
+// speculative round. The real-checkpoint panel decides whether the shorter
+// window improves final throughput.
+pub(super) const DEPTH: usize = 3;
 
 struct Request {
     id: RequestId,

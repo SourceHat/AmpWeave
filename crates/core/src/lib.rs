@@ -3,6 +3,7 @@ pub mod chat;
 pub mod deepseek;
 mod engram_io;
 pub mod exl3;
+pub mod fitq;
 pub mod flash_next;
 pub mod gguf;
 pub mod glm5;

@@ -486,6 +486,10 @@ impl Forward for ampweave_cuda::native::glm5::runner::Runner {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::mistral5::Runner {
+    fn score(&mut self, batch: &Batch, greedy_only: bool) -> Result<Vec<(RequestId, ScoreRow)>> {
+        self.score(batch, greedy_only)
+    }
+
     fn forward(&mut self, batch: &Batch) -> Result<Vec<(RequestId, Vec<f32>)>> {
         self.forward(batch)
     }
@@ -1049,10 +1053,13 @@ impl<'a> Running<'a> {
             decoder: chat.decoder(),
             rng,
             stop,
-            thinking: options
-                .qwen_effort
-                .as_ref()
-                .map(|_| QwenThinking::new(options.tool_dialect)),
+            thinking: if options.qwen_effort.is_some() {
+                Some(QwenThinking::new(options.tool_dialect))
+            } else if chat.is_mistral5() && options.tool_dialect == crate::protocol::ToolDialect::Mistral5 {
+                Some(QwenThinking::detect_mistral())
+            } else {
+                None
+            },
             tool_output,
             images: req.images,
             options,
@@ -1926,6 +1933,7 @@ mod tests {
                     tool_dialect: crate::protocol::ToolDialect::Json,
                     hy4: None,
                     qwen_effort: None,
+                    output_format: crate::protocol::OutputFormat::Text,
                 }),
                 stop: StopFilter::default(),
                 choice: 0,

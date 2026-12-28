@@ -50,12 +50,32 @@ pub(super) fn normalize(body: Value) -> Result<(Value, Format)> {
             .is_none_or(|v| v.is_null() || v == "disabled"),
         "automatic truncation is not supported"
     );
-    ensure!(
-        chat.get("text")
-            .and_then(|v| v.get("format"))
-            .is_none_or(|v| v.is_null() || v["type"] == "text"),
-        "only text output format is supported"
-    );
+    let response_format = match chat.get("text").and_then(|v| v.get("format")) {
+        None | Some(Value::Null) => None,
+        Some(format) => match format.get("type").and_then(Value::as_str) {
+            Some("text") => None,
+            Some("json_object") => Some(json!({"type":"json_object"})),
+            Some("json_schema") => {
+                let schema = format
+                    .get("schema")
+                    .filter(|v| v.is_object())
+                    .context("text.format.schema is required for json_schema")?;
+                Some(json!({
+                    "type":"json_schema",
+                    "json_schema": {
+                        "name": format.get("name").cloned().unwrap_or_else(|| json!("response")),
+                        "strict": format.get("strict").cloned().unwrap_or_else(|| json!(true)),
+                        "schema": schema,
+                    }
+                }))
+            }
+            Some(other) => bail!("unsupported text.format.type: {other}"),
+            None => bail!("text.format.type is required"),
+        },
+    };
+    if let Some(response_format) = response_format {
+        chat.insert("response_format".into(), response_format);
+    }
     let mut budget = None;
     for key in ["max_output_tokens", "max_completion_tokens", "max_tokens"] {
         let value = chat.remove(key);
@@ -229,6 +249,7 @@ pub(super) fn normalize(body: Value) -> Result<(Value, Format)> {
                 | "template_vars"
                 | "chat_template_kwargs"
                 | "dfly2"
+                | "response_format"
         )
     });
     chat.insert("messages".into(), json!(messages));
@@ -408,6 +429,8 @@ struct Encoder {
     pending: VecDeque<(&'static str, Value)>,
     sequence: u64,
     streaming: bool,
+    output_format: crate::protocol::OutputFormat,
+    buffered_text: String,
 }
 
 impl Encoder {
@@ -427,6 +450,8 @@ impl Encoder {
             pending: VecDeque::new(),
             sequence: 0,
             streaming,
+            output_format: meta.output_format.clone(),
+            buffered_text: String::new(),
         };
         if streaming {
             s.emit(
@@ -470,6 +495,11 @@ impl Encoder {
 
     fn delta(&mut self, kind: Part, text: String) {
         if text.is_empty() {
+            return;
+        }
+        if kind == Part::Text && !matches!(&self.output_format, crate::protocol::OutputFormat::Text)
+        {
+            self.buffered_text.push_str(&text);
             return;
         }
         if self.active.as_ref().is_none_or(|item| item.kind != kind) {
@@ -604,6 +634,23 @@ impl Encoder {
             })
             .transpose();
         let failed = done.is_none() || calls.is_err();
+        let has_tools = calls
+            .as_ref()
+            .is_ok_and(|calls| calls.as_ref().is_some_and(|calls| !calls.is_empty()));
+        if !failed {
+            let raw = std::mem::take(&mut self.buffered_text);
+            if !raw.is_empty() || !has_tools {
+                let text = if has_tools {
+                    raw
+                } else {
+                    super::normalize_output(&raw, &self.output_format)
+                };
+                let format =
+                    std::mem::replace(&mut self.output_format, crate::protocol::OutputFormat::Text);
+                self.delta(Part::Text, text);
+                self.output_format = format;
+            }
+        }
         let (status, event) = if failed {
             ("failed", "response.failed")
         } else if done.as_ref().is_some_and(|d| d.reason == "length") {
@@ -709,6 +756,7 @@ mod tests {
             model: "fixture".into(),
             chat: true,
             count: 1,
+            output_format: crate::protocol::OutputFormat::Text,
         }
     }
 

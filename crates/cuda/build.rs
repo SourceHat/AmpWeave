@@ -67,6 +67,11 @@ fn main() {
         .join(";");
     println!("cargo:rustc-env=AMPWEAVE_INKLING_CUDA_ARCHS={inkling_archs}");
     println!("cargo:rerun-if-changed={}", root.join("native").display());
+    // Cargo does not reliably recurse into directory timestamps; list the
+    // translation units so CUDA edits always rebuild the native archive.
+    for source in ["native/mistral5_gpu.cu", "native/mistral5_prefill.cuh", "native/gguf.cu", "native/CMakeLists.txt", "native/abi.h"] {
+        println!("cargo:rerun-if-changed={}", root.join(source).display());
+    }
     println!("cargo:rerun-if-changed={}", deps.display());
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("native");
     let jobs = build_setting("BUILD_JOBS").unwrap_or_else(|| "4".into());

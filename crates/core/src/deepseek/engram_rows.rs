@@ -1,4 +1,4 @@
-use super::{EngramTable, GROUP};
+use super::{EngramTable, GROUP, TableScales};
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
 use rayon::{ThreadPool, prelude::*};
@@ -112,8 +112,9 @@ impl EngramTable {
 
     fn read_serial(&self, indices: &[usize], output: &mut [u16], decode: Decode) -> Result<()> {
         let width = self.geometry.width;
-        let mut codes = vec![0; width];
-        let mut scales = vec![0; width / GROUP];
+        let (stride, groups) = self.strides();
+        let mut codes = vec![0; stride];
+        let mut scales = vec![0; groups];
         let mut seen = BTreeMap::<usize, usize>::new();
         for (request, &row) in indices.iter().enumerate() {
             let dest = request * width;
@@ -123,7 +124,7 @@ impl EngramTable {
             }
             seen.insert(row, dest);
             self.read_span(row, &mut codes, &mut scales)?;
-            decode.row(&codes, &scales, &mut output[dest..dest + width])?;
+            self.decode_row(decode, &codes, &scales, &mut output[dest..dest + width])?;
         }
         Ok(())
     }
@@ -164,8 +165,7 @@ impl EngramTable {
     }
 
     fn read_sorted(&self, sorted: &mut [Row<'_>], decode: Decode) -> Result<()> {
-        let width = self.geometry.width;
-        let groups = width / GROUP;
+        let (width, groups) = self.strides();
         let mut codes = Vec::new();
         let mut scales = Vec::new();
         let mut at = 0;
@@ -187,7 +187,8 @@ impl EngramTable {
             for equal in sorted[at..end].chunk_by_mut(|a, b| a.0 == b.0) {
                 let ((row, dest), copies) = equal.split_first_mut().expect("nonempty run");
                 let row = *row - first;
-                decode.row(
+                self.decode_row(
+                    decode,
                     &codes[row * width..(row + 1) * width],
                     &scales[row * groups..(row + 1) * groups],
                     dest,
@@ -201,15 +202,59 @@ impl EngramTable {
         Ok(())
     }
 
+    fn strides(&self) -> (usize, usize) {
+        match self.packed {
+            Some((code, _)) => (code.words() * 4, 2),
+            None => (self.geometry.width, self.geometry.width / GROUP),
+        }
+    }
+
+    fn decode_row(
+        &self,
+        decode: Decode,
+        codes: &[u8],
+        scales: &[u8],
+        output: &mut [u16],
+    ) -> Result<()> {
+        let Some((code, unit)) = self.packed else {
+            return decode.row(codes, scales, output);
+        };
+        let scale = f16::from_le_bytes(scales.try_into()?).to_f32();
+        ensure!(scale.is_finite() && scale != 0., "invalid FITQ row scale");
+        let mut words = [0u32; 48];
+        for (dst, src) in words.iter_mut().zip(codes.chunks_exact(4)) {
+            *dst = u32::from_le_bytes(src.try_into()?);
+        }
+        let mut q = [0; 256];
+        code.decode(&words, &mut q)?;
+        for (dst, v) in output.iter_mut().zip(q) {
+            let x = bf16::from_f32((v as f32 - code.centre()) * unit * scale);
+            *dst = match decode {
+                Decode::Bfloat => x.to_bits(),
+                Decode::Half => {
+                    let h = f16::from_f32(x.to_f32());
+                    ensure!(h.is_finite(), "FITQ row overflows FP16");
+                    h.to_bits()
+                }
+            };
+        }
+        Ok(())
+    }
+
     fn read_span(&self, first: usize, codes: &mut [u8], scales: &mut [u8]) -> Result<()> {
-        let width = self.geometry.width as u64;
+        let (stride, groups) = self.strides();
+        let width = stride as u64;
         self.codes
             .0
             .read_exact_at(codes, self.codes.1 + first as u64 * width)?;
-        self.scales.0.read_exact_at(
-            scales,
-            self.scales.1 + first as u64 * (width / GROUP as u64),
-        )?;
+        let start = first * groups;
+        match &self.scales {
+            TableScales::File(file, offset) => file.read_exact_at(scales, offset + start as u64)?,
+            TableScales::Memory(data) => scales.copy_from_slice(
+                data.get(start..start + scales.len())
+                    .context("invalid Engram scale span")?,
+            ),
+        }
         Ok(())
     }
 }
@@ -356,6 +401,42 @@ mod tests {
     }
 
     #[test]
+    fn fitq_cached_scales_match_positional_reads() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let scale_bytes = [0.125, -0.25, 0.5, 0.0625]
+            .into_iter()
+            .flat_map(|x| f16::from_f32(x).to_le_bytes())
+            .collect::<Vec<_>>();
+        file.write_all(&[0; 17])?;
+        file.write_all(&scale_bytes)?;
+        for word in 0..4 * 48u32 {
+            file.write_all(&word.wrapping_mul(0x9e3779b9).to_le_bytes())?;
+        }
+        let mut table = EngramTable {
+            packed: Some((crate::fitq::Code::Fq6, 0.25)),
+            geometry: TableGeometry {
+                layer: 1,
+                rows: 4,
+                width: 256,
+                scale_group: 256,
+                bytes: 4 * 194,
+            },
+            codes: (file.try_clone()?, 25),
+            scales: TableScales::File(file, 17),
+        };
+        let ids = [2, 0, 3, 1, 1, 0, 3];
+        let original = table.read_bf16(&ids)?;
+        table.scales = TableScales::Memory(scale_bytes.into_boxed_slice());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let mut out = vec![0; original.len()];
+        table.read_parallel(&ids, &mut out, &pool, Decode::Bfloat)?;
+        assert_eq!(out, original);
+        assert_ne!(out[..256], out[256..512]);
+        assert_eq!(out[3 * 256..4 * 256], out[4 * 256..5 * 256]);
+        Ok(())
+    }
+
+    #[test]
     fn parallel_rows_keep_serial_values_and_request_order() -> Result<()> {
         const WIDTH: usize = 64;
         const ROWS: usize = 4096;
@@ -372,6 +453,7 @@ mod tests {
             scales.write_all(&[126 + (row % 2) as u8, if row % 5 == 0 { 0 } else { 127 }])?;
         }
         let table = EngramTable {
+            packed: None,
             geometry: TableGeometry {
                 layer: 1,
                 rows: ROWS,
@@ -380,7 +462,7 @@ mod tests {
                 bytes: (ROWS * (WIDTH + WIDTH / GROUP)) as u64,
             },
             codes: (codes, 13),
-            scales: (scales, 7),
+            scales: TableScales::File(scales, 7),
         };
         let mut ids: Vec<_> = (0..PARALLEL_ROWS).map(|i| (i * 1597) % ROWS).collect();
         // Include an adjacent run longer than the coalescing window and duplicate rows.

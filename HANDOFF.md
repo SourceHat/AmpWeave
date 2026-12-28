@@ -1,5 +1,29 @@
 # Current deployment handoff (2026-12-21)
 
+## Pre-release API and capability work (2026-12-28)
+
+The shared AmpWeave API work is documented in `docs/open-source-release-plan.md`
+and `docs/pre-release-worktree-inventory.md`. Chat and Responses now expose
+capability flags from `/v1/models`, accept JSON object/schema formats, preserve
+tool calls, and reject unsupported image/video content with explicit 400
+errors. JSON normalization covers common object, array, enum, union, and
+required-property schemas and is documented as post-generation validation.
+
+The no-CUDA target passes 60 library tests, 5 binary tests, and 7 integration
+tests; the core library passes 114 tests with 4 ignored benchmarks. The native
+feature check passes in `target-open-source-plan`. Strict Clippy remains blocked
+only by lint findings in the dirty Mistral files, which are intentionally kept
+isolated from this shared work. Step 6 remains held: no release build, license
+switch, artifact generation, or publication was performed.
+
+## DeepSeek Flash restart point (2026-12-28)
+
+The four-slot aggregate-KV smoke is complete on the current release build. It used GPUs 2/3/4, FP8 KV, `2,097,152` physical tokens, `524,288` context and four active slots. Four 192-token requests returned HTTP 200 in `5.656 s` (`135.8` aggregate decode tok/s); a one-slot control was `53.5` tok/s. A `498,010`-token prompt returned `OK` in `962.4 s` (HTTP 200). This establishes capacity and near-500K handling, while the speed result remains a one-wave smoke. The temporary process is stopped and Qwen is restored and ready on 8184/8185/8198 (GPUs 3/4/2). Receipt: `.work/runs/20261227-four-slot-2326/receipt.json`.
+
+The high-batch follow-up used the new release `ab32cb488f1f858262e64a4cc530445a7b8b686e340150fc69afcd8d739731b9`. Three slots with a `1,572,864`-token FP8 pool and resident 512/512 chunks were stable at `736` uncached prefill tok/s and `99.8` aggregate decode tok/s. Resident 896 and 1,024-row arms OOMed; no-resident 1,024/512 was stable at `737` prefill and `95.5` aggregate decode. Keep the four-slot resident 256-row profile for full-context capacity unless a later kernel change changes this boundary. Qwen is restored on GPU3/8184, GPU4/8185 and GPU2/8198.
+
+The final winner is release `b533bf4c03d5f2291e6abfbb6531576429299b043d5bc523dba4cc1958e8d272`: three slots, a `1,572,864`-token FP8 pool, no resident projections and peer pipelined prefill. It measured `1,108` tok/s on uncached 12K prompts and `106.5` aggregate decode tok/s for three 192-token requests. A `498,013`-token request returned `OK` at HTTP 200 in `715.6 s`. The multi-slot pipeline change is in `serve_deepseek.rs` and `pipeline.rs`; CPU tests pass 55/65. Qwen is restored and ready on 8184/8185/8198.
+
 The installed shared runtime is `/srv/meshify-work/ampweave-runtime/ampweave`, SHA-256 `1282919fe052859957390b395c0cfe36fe0ea5139fc577d88631a0df2187f0e4`. Qwen loop steering for repeated completed tool calls and long reasoning segments is included in the pushed AmpWeave commit `89253ee`; legitimate polling remains exempt. DeepSeek 2.5/3.4, Qwen4 K8, and Cyber-Frost K6/K8 dashboard profiles use this runtime; the Cyber-Frost NVFP4/vLLM profile remains unchanged.
 
 GPU8 hardware repair is complete: one TPC (two SMs) was disabled on UUID `GPU-412ba3c1-2ab6-fe93-7613-ed8882148df1`. Qwen 8181 is restored on that UUID and is ready on the 48 GiB two-slot tier with the canonical sampler defaults. The readiness receipt is in `../evidence/pex-throughput-20261221/gpu8-repaired-8181-readiness-20261221.json`. The endpoint had live external traffic (68 requests, 23 completed, 2 active, 6 queued, 37 failed at the latest readback); no Xid, CUDA, or OOM error was observed. The live-safe tool/reasoning canary passed under concurrent traffic; do not add GPU-specific UUID logic to AmpWeave.

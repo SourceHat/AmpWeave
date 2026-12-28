@@ -213,15 +213,26 @@ impl PackedAttention {
         let sink = format!("{prefix}.attn_sink");
         weights.require(&sink, Dtype::F32, &[shape.heads])?;
         let sinks = gpu.upload(&floats(weights, &sink, &[shape.heads])?)?;
-        let group_out = (0..shape.groups)
-            .map(|g| {
-                matrix(
-                    &format!("wo_a.slice.{g}"),
-                    shape.group_width(),
-                    shape.output_rank,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let group_out = if weights.fitq().is_some() {
+            Matrix::grouped_output(
+                gpu,
+                weights,
+                &format!("{prefix}.wo_a.weight"),
+                shape.group_width(),
+                shape.output_rank,
+                shape.groups,
+            )?
+        } else {
+            (0..shape.groups)
+                .map(|g| {
+                    matrix(
+                        &format!("wo_a.slice.{g}"),
+                        shape.group_width(),
+                        shape.output_rank,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         Ok(Self {
             layer,
             shape,

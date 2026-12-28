@@ -1,5 +1,104 @@
 # AmpWeave: public Rust inference engine
 
+## 2026-12-28 DeepSeek Flash aggregate KV qualification
+
+The current native release (`target/release/ampweave`, SHA-256
+`a9acc7dc0ad240d78f571ef4a2c1711be7a78949675cf91a3ec1468563cbee47`) was
+started on free GPUs 2, 3 and 4 with a shared FP8 physical pool of
+`2,097,152` tokens, a `524,288`-token context ceiling and four active slots.
+The aggregate-pool geometry now accepts `--auto-kv-slot-budget` equal to the
+physical pool and shares that pool across the four slots; the old invariant
+that required a separate per-slot floor was the startup failure in the prior
+attempt. Resident projection retention used `5,861,097,472` bytes.
+
+The four-request HTTP wave returned four `200` responses with 192 completion
+tokens each in `5.656 s`: `135.8` aggregate decode tok/s (`34.0` tok/s per
+slot). A one-request 192-token control on the same loaded service took
+`3.587 s` (`53.5` tok/s). This is a capacity smoke, not a six-sample final
+speed qualification. A real long-context request returned `OK` at HTTP 200
+with `498,010` prompt tokens and two completion tokens in `962.414 s`, proving
+the near-500K request path against the shared pool. Its effective prefill rate
+was about `517.4` prompt tok/s; the earlier short prefill screen remains
+`1,091` tok/s on 6,331 tokens. The long-context request used no cached prefix,
+returned no error, and readiness remained 200 afterward.
+
+The temporary DeepSeek process was stopped cleanly. Qwen replicas were
+restored and ready on GPU3/port 8184, GPU4/port 8185 and GPU2/port 8198.
+Receipt: `.work/runs/20261227-four-slot-2326/receipt.json`.
+
+## 2026-12-28 high-batch and lower-KV sweep
+
+The automatic KV cap is now applied whenever automatic sizing is enabled, even
+when resident projection retention is off. This keeps the physical pool at the
+requested floor and leaves the difference available to prefill workspaces. The
+new release hash is `ab32cb488f1f858262e64a4cc530445a7b8b686e340150fc69afcd8d739731b9`;
+the locked engine test suite still reports 55 passed and 10 ignored.
+
+The sweep tested the user's lower-capacity option: three slots, a page-aligned
+`1,572,864`-token FP8 pool and a 524,288-token request ceiling. Resident
+projections plus 1,024-row chunks OOMed on the first request. Without resident
+projections, 1,024/512 chunks were stable and gave a median `737` tok/s on
+three uncached 12,021-token prompts, but three-way decode was `95.5` aggregate
+tok/s. Resident projections with 512/512 chunks were stable at `736` tok/s
+prefill and `99.8` aggregate decode tok/s. Resident 896/896 chunks OOMed during
+startup. The stable 512-row arm is the closest three-slot tradeoff, but it does
+not clear both 800 prefill and 100 aggregate decode targets; the earlier
+four-slot 256-row resident arm remains the fastest decode result (`135.8`
+aggregate tok/s) and the only near-500K long-context proof.
+
+All three Qwen replicas were restored and ready on GPU3/8184, GPU4/8185 and
+GPU2/8198 after the sweep. Negative receipts are retained in `ledger.jsonl`.
+
+## 2026-12-28 final three-slot pipeline arm
+
+The peer prefill path now supports multiple active slots. Its window check
+accepts the extra decode-lane rows, and the engine keeps the pipeline workspace
+at one page so the three-slot trunk still fits. The winning release is
+`b533bf4c03d5f2291e6abfbb6531576429299b043d5bc523dba4cc1958e8d272`.
+
+On GPUs 2/3/4 with no resident projections, FP8 KV, a `1,572,864`-token pool,
+three active slots, 524,288 context, peer pipeline prefill and 256-row chunks,
+three uncached 12,019-token prompts measured `1,108` tok/s median. A concurrent
+three-request wave emitted 576 tokens in `5.408 s`, or `106.5` aggregate decode
+tok/s. A real `498,013`-token prompt returned `OK` at HTTP 200 in `715.625 s`
+with no cached prefix. This arm meets the 800 short-prefill and 100 aggregate
+decode targets, keeps three 500K-class slots, and passes the near-500K context
+gate. The resident-projection version did not fit this three-slot window.
+
+Qwen was restored and all three reserved endpoints report ready: GPU3/8184,
+GPU4/8185 and GPU2/8198. The final receipt is
+`.work/runs/20261228-pipeline-3slot/long-context.json`; the raw wave and sweep
+records are in `ledger.jsonl`.
+
+## 2026-12-24 parity audit
+
+The active worktree is `/srv/meshify-work/projects/deepseek-v41-flash-1214-20261214/ampweave`.
+No build process named `51799` exists on the host. GPU0 (`GPU-f4618417-2477-e7ad-93f5-73312528df67`)
+was returned to 0 MiB after each diagnostic.
+
+The rebuilt release was smoke-tested directly on GPU0 after removing the
+slower FP32 packed-projection shortcut and reusing each request's token-ID
+buffer. The fixed 64-token probe measured `16.66 tok/s` decode and the 128-token
+probe measured `15.63 tok/s`; this is within run-to-run noise and remains below
+the `47.71 tok/s` DwarfStar result. The optimization is retained for lower
+allocation pressure, but no performance win or MTP qualification is claimed.
+MMQ runtime initialization is now gated on an explicit MMQ environment
+selection; the default correctness path does not initialize the experimental
+MMQ bridge.
+The opt-in fused Q/K/V Q8 path (`AMPWEAVE_MMQ_FUSE_QKV=1`) measured 18.25 and
+17.23 tok/s on 64- and 128-token probes, respectively, but its matched
+deterministic continuation diverged at character 84. It remains rejected until
+the numerical discrepancy is fixed.
+
+An identical 13-token rendered prompt was compared with DwarfStar's CPU reference.
+The first large divergence is the routed GDP block at layer 6: AmpWeave's captured
+MoE tail reused stale route state. Eager CUDA MoE execution selects the same routes
+as DwarfStar and restores the expected first-token special ID (`34`, `[THINK]`).
+MoE graph replay is therefore opt-in (`AMPWEAVE_MISTRAL_MOE_GRAPHS=1`) and remains
+unqualified; the eager path is the correctness default. No speed win is claimed:
+the prior native screen was about `21.6 tok/s` versus DwarfStar's `47.71 tok/s`.
+Native CUDA tests pass `53` with `55` ignored, and the locked release build passes.
+
 ## Mistral 5 native status (2026-12-22)
 
 ### 22:40 GPU routing experiment

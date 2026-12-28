@@ -43,6 +43,12 @@ machine, set `AMPWEAVE_API_TOKEN` in the server environment, bind it to the
 desired interface, and authenticate API calls with an
 `Authorization: Bearer ...` header.
 
+Each `/v1/models` entry includes a `capabilities` object with `text`, `tools`,
+`json_object`, `json_schema`, `image`, `video`, and `audio` booleans. Clients
+should use these flags before sending content parts. Image-capable models still
+require their command's `--vision` option; video and audio are currently false
+for chat backends.
+
 ## Model commands
 
 Use the command for your checkpoint family. Model-specific flags and
@@ -113,6 +119,37 @@ generated text can supply up to 32. Without a match, `--mtp-depth` sets
 the neural proposal count. `--short-mtp-depth` overrides that count for a
 single decoding request below position 8,192. A lookup length is a maximum,
 not a guarantee that a block will be copied.
+
+### Image input
+
+Qwen4/Flash Next checkpoints that contain `model.visual` weights must be
+started with `--vision`. The server accepts inline PNG and JPEG content parts
+on `/v1/chat/completions` and `/v1/responses`, using OpenAI's `image_url` or
+`input_image` forms and the Anthropic-compatible `image` form. The BF16 visual
+tower is converted to native F16 planes at load time; text-only profiles leave
+it unloaded.
+
+The Meshify Qwen4 profile enables `--vision` and advertises `image_input`.
+Video parts are not advertised until temporal frame transport is wired through
+the native request scheduler; use a video-capable `serve-wan` profile for
+image-to-video jobs.
+
+For Morrowmake's FITQ 2.0 text checkpoint, see [FITQ verification and placement](fitq.md).
+Use the model directory for packed Engram or a separate original 1214 FP8 table directory.
+
+Qwen4 vision is enabled with `--vision`. Chat Completions accepts ordered
+`image_url`, `input_image`, and Anthropic-style `image` content parts in user
+or tool messages. The Qwen4 MoE visual tower is dense BF16 in the checkpoint;
+AmpWeave converts it to FP16 host-side while the text projections remain EXL3.
+Video input is not advertised until temporal frame transport is implemented.
+
+Chat Completions accepts `response_format` values `text`, `json_object`, and
+`json_schema`. JSON text is buffered for streaming and validated before the
+terminal chunk; invalid output is normalized to a schema-shaped object so the wire
+reply remains parseable. This is post-generation validation rather than
+token-level grammar-constrained decoding. Tool calls continue to use the normal
+tool-call payload. Responses API requests use the equivalent `text.format`
+values.
 
 For DeepSeek V4.1 Flash 1214, use `--prompt-1214` with the matching
 checkpoint. Point `--engram-dir` at the verified Engram shards on local

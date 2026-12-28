@@ -310,7 +310,21 @@ impl AttentionLayout {
             let root = format!("layers.{}.attn", l.layer);
             let mut matrix = |suffix: &str, k, n| -> Result<()> {
                 let name = format!("{root}.{suffix}");
-                if suffix == "indexer.wk" && weights.tensors.contains_key(&format!("{name}.weight"))
+                if let Some(m) = weights.fitq() {
+                    use crate::fitq::Kind;
+                    let r = m.get(&format!("{name}.weight"))?;
+                    ensure!(
+                        r.shape == [n, k]
+                            && match r.kind {
+                                Kind::Exact => r.dtype == Some(Dtype::Bf16),
+                                Kind::Packed | Kind::Plain8 =>
+                                    r.rot_in == Some(128) && matches!(r.rot_out, Some(1 | 128)),
+                                _ => false,
+                            },
+                        "unsupported FITQ attention matrix: {name}"
+                    );
+                } else if suffix == "indexer.wk"
+                    && weights.tensors.contains_key(&format!("{name}.weight"))
                 {
                     ensure!(
                         !weights.tensors.contains_key(&format!("{name}.trellis")),
@@ -329,12 +343,16 @@ impl AttentionLayout {
             matrix("wq_a", h, self.query_rank)?;
             matrix("wq_b", self.query_rank, self.query_heads * d)?;
             matrix("wkv", h, d)?;
-            for group in 0..self.output_groups {
-                matrix(
-                    &format!("wo_a.slice.{group}"),
-                    grouped_input,
-                    self.output_rank,
-                )?;
+            if weights.fitq().is_some() {
+                matrix("wo_a", grouped_input, self.output_rank * self.output_groups)?;
+            } else {
+                for group in 0..self.output_groups {
+                    matrix(
+                        &format!("wo_a.slice.{group}"),
+                        grouped_input,
+                        self.output_rank,
+                    )?;
+                }
             }
             matrix("wo_b", self.output_groups * self.output_rank, h)?;
             check("attn_sink", Dtype::F32, &[self.query_heads])?;
@@ -357,7 +375,11 @@ impl AttentionLayout {
                 )?;
                 check(
                     "indexer.weights_proj.weight",
-                    Dtype::F16,
+                    if weights.fitq().is_some() {
+                        Dtype::Bf16
+                    } else {
+                        Dtype::F16
+                    },
                     &[self.index_heads, h],
                 )?;
             }

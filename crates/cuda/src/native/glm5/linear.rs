@@ -106,6 +106,7 @@ pub(in crate::native) fn half_words(
 }
 
 enum Storage {
+    Fitq(super::super::fitq::Linear),
     Dense(CudaSlice<u16>),
     Packed(PackedLinear),
     // EXL3 reconstruction is [input, output], unlike checkpoint dense tensors.
@@ -169,6 +170,27 @@ pub(crate) struct Projections {
 }
 
 impl Projections {
+    pub(in crate::native) fn fitq_groups(
+        &mut self,
+        g: &Gpu,
+        matrices: &[Matrix],
+        x: &CudaSlice<u16>,
+        y: &mut CudaSlice<u16>,
+        rows: usize,
+    ) -> Result<bool> {
+        let Some(Storage::Fitq(first)) = matrices.first().map(|m| &m.data) else {
+            return Ok(false);
+        };
+        ensure!(
+            matrices
+                .iter()
+                .enumerate()
+                .all(|(i, m)| matches!(&m.data,Storage::Fitq(part) if part.group_index(first,i))),
+            "noncontiguous FITQ groups"
+        );
+        first.grouped_bf16(g, x, y, rows, matrices.len(), &mut self.partial)
+    }
+
     pub(in crate::native) fn dense_scratch(&mut self) -> &mut CudaSlice<u16> {
         &mut self.dense
     }
@@ -191,7 +213,15 @@ impl Projections {
         } else {
             1
         };
-        (dense, partial)
+        let fitq = layers
+            .iter()
+            .filter_map(|m| match &m.data {
+                Storage::Fitq(w) => Some(w.workspace(rows)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        (dense, partial.max(fitq))
     }
 
     pub fn new(gpu: &Gpu, layers: &[&Matrix], rows: usize, direct: bool) -> Result<Self> {
@@ -208,7 +238,7 @@ impl Matrix {
     pub(in crate::native) fn packed_weights(&self) -> Option<&PackedLinear> {
         match &self.data {
             Storage::Packed(weight) => Some(weight),
-            Storage::Dense(_) | Storage::Reconstructed(_) => None,
+            Storage::Dense(_) | Storage::Reconstructed(_) | Storage::Fitq(_) => None,
         }
     }
 
@@ -256,7 +286,7 @@ impl Matrix {
     pub(in crate::native) fn dense_weights(&self) -> Option<&CudaSlice<u16>> {
         match &self.data {
             Storage::Dense(weight) => Some(weight),
-            Storage::Packed(_) | Storage::Reconstructed(_) => None,
+            Storage::Packed(_) | Storage::Reconstructed(_) | Storage::Fitq(_) => None,
         }
     }
 
@@ -286,6 +316,15 @@ impl Matrix {
             "unsupported GLM5 projection bias: {name}"
         );
         let w = format!("{name}.weight");
+        if let Some(m) = a.fitq()
+            && m.get(&w)?.kind != ampweave_core::fitq::Kind::Exact
+        {
+            return Ok(Self {
+                data: Storage::Fitq(super::super::fitq::Linear::load(gpu, a, &w, input, output)?),
+                input,
+                output,
+            });
+        }
         let dense = a.tensors.contains_key(&w);
         let packed = a.tensors.contains_key(&format!("{name}.trellis"));
         ensure!(
@@ -296,6 +335,43 @@ impl Matrix {
             return Self::dense_tensor(gpu, a, &w, input, output);
         }
         Self::packed_tensor(gpu, a, name, input, output)
+    }
+
+    pub(in crate::native) fn grouped_output(
+        g: &Gpu,
+        a: &WeightArchive,
+        name: &str,
+        k: usize,
+        n: usize,
+        groups: usize,
+    ) -> Result<Vec<Self>> {
+        use ampweave_core::fitq::Kind;
+        let r = a.fitq().context("expected FITQ data")?.get(name)?;
+        ensure!(r.shape == [groups * n, k], "wrong grouped output shape");
+        if r.kind == Kind::Exact {
+            a.require(name, Dtype::Bf16, &[groups * n, k])?;
+            let data = a.read_u16(name)?;
+            return data
+                .chunks_exact(n * k)
+                .map(|part| {
+                    let half = part
+                        .iter()
+                        .map(|&x| f16::from_f32(bf16::from_bits(x).to_f32()).to_bits())
+                        .collect::<Vec<_>>();
+                    Self::dense_values(g, &half, k, n)
+                })
+                .collect();
+        }
+        let all = super::super::fitq::Linear::load(g, a, name, k, n * groups)?;
+        Ok(all
+            .groups(groups)?
+            .into_iter()
+            .map(|matrix| Self {
+                data: Storage::Fitq(matrix),
+                input: k,
+                output: n,
+            })
+            .collect())
     }
 
     pub fn split_dense(
@@ -334,6 +410,7 @@ impl Matrix {
     ) -> Result<()> {
         let dims = (rows, self.input, self.output);
         match &self.data {
+            Storage::Fitq(m) => m.apply(gpu, x, y, rows, &mut w.partial),
             Storage::Dense(m) => gpu.gemm(x, m, y, dims, true, true),
             Storage::Reconstructed(m) => gpu.gemm(x, m, y, dims, true, false),
             Storage::Packed(m) => {

@@ -56,7 +56,7 @@ impl CpuNormal {
             normal_16(group);
         }
         let len = out.len();
-        if len % 16 != 0 {
+        if !len.is_multiple_of(16) {
             let tail = &mut out[len - 16..];
             self.uniformly(tail);
             normal_16(tail);

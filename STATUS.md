@@ -1,5 +1,25 @@
 # Current deployment handoff (2026-12-21)
 
+## DeepSeek Flash four-slot result (2026-12-28)
+
+The current release build (`a9acc7dc0ad240d78f571ef4a2c1711be7a78949675cf91a3ec1468563cbee47`) passed a private four-slot smoke on GPUs 2/3/4 with FP8 KV, a `2,097,152`-token shared pool and a `524,288`-token request ceiling. Four simultaneous 192-token requests all returned HTTP 200 in `5.656 s` (`135.8` aggregate decode tok/s, `34.0` per slot); a one-slot control was `53.5` tok/s. A separate request with `498,010` prompt tokens returned `OK` in `962.4 s` at HTTP 200, exercising the near-500K path. This is a capacity smoke, not a final six-sample speed qualification. The temporary process was stopped and Qwen is ready again on GPU3/8184, GPU4/8185 and GPU2/8198. Full receipt: `.work/runs/20261227-four-slot-2326/receipt.json`.
+
+The later high-batch sweep tested a three-slot, `1,572,864`-token pool. The
+stable resident 512/512 arm measured `736` uncached prefill tok/s and `99.8`
+aggregate decode tok/s. Resident 1,024 and 896-row arms OOMed; the no-resident
+1,024/512 arm measured `737` prefill and `95.5` aggregate decode. The automatic
+KV cap now remains fixed at the requested pool even when projections are not
+resident, freeing that memory for larger batches. Qwen was restored after all
+trials; the sweep details are in `PLAN.md` and `ledger.jsonl`.
+
+The final peer-pipeline arm removes the one-slot restriction. With three slots,
+1,572,864 FP8 KV tokens and no resident projections, it measured `1,108`
+uncached prefill tok/s on 12,019-token prompts and `106.5` aggregate decode
+tok/s across three 192-token requests. A `498,013`-token prompt returned `OK`
+at HTTP 200 in `715.6 s`. This is the current winner and passes the requested
+short-prefill/decode targets plus the near-500K context gate. Qwen is ready on
+8184/8185/8198 after the run.
+
 The installed shared runtime is `/srv/meshify-work/ampweave-runtime/ampweave`, SHA-256 `1282919fe052859957390b395c0cfe36fe0ea5139fc577d88631a0df2187f0e4`. Qwen loop steering for repeated completed tool calls and long reasoning segments is included in the pushed AmpWeave commit `89253ee`; legitimate polling remains exempt. DeepSeek 2.5/3.4, Qwen4 K8, and Cyber-Frost K6/K8 dashboard profiles use this runtime; the Cyber-Frost NVFP4/vLLM profile remains unchanged.
 
 GPU8 hardware repair is complete: one TPC (two SMs) was disabled on UUID `GPU-412ba3c1-2ab6-fe93-7613-ed8882148df1`. Qwen 8181 is restored on that UUID and is ready on the 48 GiB two-slot tier with the canonical sampler defaults. The readiness receipt is in `../evidence/pex-throughput-20261221/gpu8-repaired-8181-readiness-20261221.json`. The endpoint had live external traffic (68 requests, 23 completed, 2 active, 6 queued, 37 failed at the latest readback); no Xid, CUDA, or OOM error was observed. The live-safe tool/reasoning canary passed under concurrent traffic; do not add GPU-specific UUID logic to AmpWeave.

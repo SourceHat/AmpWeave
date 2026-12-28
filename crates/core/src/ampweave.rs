@@ -208,10 +208,18 @@ impl TextConfig {
                 && (2..=self.vocab_size).contains(&self.unpadded_vocab_size)
                 && (1..=256).contains(&self.loop_config.gate_rank)
                 && (1..=self.num_hidden_layers).contains(&self.n_layers_per_attn_res_block)
-                && self.num_hidden_layers % self.n_layers_per_attn_res_block == 0
+                && self
+                    .num_hidden_layers
+                    .is_multiple_of(self.n_layers_per_attn_res_block)
                 && self.num_hidden_layers / self.n_layers_per_attn_res_block < 16
-                && self.loop_config.core_start % self.n_layers_per_attn_res_block == 0
-                && self.loop_config.core_end % self.n_layers_per_attn_res_block == 0
+                && self
+                    .loop_config
+                    .core_start
+                    .is_multiple_of(self.n_layers_per_attn_res_block)
+                && self
+                    .loop_config
+                    .core_end
+                    .is_multiple_of(self.n_layers_per_attn_res_block)
                 && [
                     self.rms_norm_eps,
                     self.qk_l2_clip_threshold,

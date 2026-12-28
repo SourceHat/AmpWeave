@@ -100,6 +100,16 @@ impl AttentionLayout {
                 && first_capture_layer.is_none_or(|i| i < self.layers.len()),
             "invalid DeepSeek stage cache geometry"
         );
+        if let Some(manifest) = weights.fitq() {
+            return self.place_fitq(
+                manifest,
+                pool,
+                window,
+                window_page,
+                budgets,
+                first_capture_layer,
+            );
+        }
         let window_bytes =
             Fp8MlaPages::new(window.rows().div_ceil(window_page), window_page)?.bytes() as u64;
         let mut trunk = vec![window_bytes; self.layers.len()];
@@ -123,6 +133,103 @@ impl AttentionLayout {
                 .checked_add(tensor.byte_len())
                 .context("DeepSeek weight size overflow")?;
         }
+        self.place_counted(
+            trunk,
+            first,
+            last,
+            pool,
+            window,
+            budgets,
+            first_capture_layer,
+        )
+    }
+
+    /// Keep each matrix intact. A TP=1 checkpoint can still use multiple
+    /// contiguous pipeline stages, including the shared-cache mirrors.
+    pub fn place_fitq(
+        &self,
+        manifest: &crate::fitq::Manifest,
+        pool: CachePool,
+        window: WindowShape,
+        window_page: usize,
+        budgets: &[Budget],
+        capture: Option<usize>,
+    ) -> Result<Vec<Rank>> {
+        self.place_fitq_with_draft(manifest, pool, window, window_page, budgets, capture, None)
+    }
+
+    /// An external draft replaces, rather than supplements, the embedded MTP.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_fitq_with_draft(
+        &self,
+        manifest: &crate::fitq::Manifest,
+        pool: CachePool,
+        window: WindowShape,
+        window_page: usize,
+        budgets: &[Budget],
+        capture: Option<usize>,
+        external_bytes: Option<u64>,
+    ) -> Result<Vec<Rank>> {
+        ensure!(
+            window_page > 0
+                && window.width() == self.window
+                && window.context() <= self.context
+                && external_bytes.is_none_or(|b| b > 0 && capture.is_some())
+                && capture.is_none_or(|i| i < self.layers.len()),
+            "invalid FITQ cache geometry"
+        );
+        let window_bytes =
+            Fp8MlaPages::new(window.rows().div_ceil(window_page), window_page)?.bytes() as u64;
+        let mut trunk = vec![window_bytes; self.layers.len()];
+        let (mut first, mut last) = (0u64, external_bytes.unwrap_or(0));
+        for (name, r) in &manifest.tensors {
+            if r.role == "table"
+                || r.role == "vision"
+                || name.starts_with("VISION.")
+                || (name.starts_with("mtp.") && (capture.is_none() || external_bytes.is_some()))
+            {
+                continue;
+            }
+            let bin = if r.layer >= 0 {
+                trunk
+                    .get_mut(r.layer as usize)
+                    .context("FITQ layer outside trunk")?
+            } else if name.starts_with("mtp.")
+                || name.starts_with("head.")
+                || name.starts_with("HEAD.")
+                || name == "norm.weight"
+            {
+                &mut last
+            } else {
+                &mut first
+            };
+            for (_, ty, dims) in r.expected(name, manifest)? {
+                let n = dims
+                    .iter()
+                    .try_fold(ty.bytes(), |s, &d| s.checked_mul(d as u64))
+                    .context("FITQ part overflow")?;
+                *bin = bin.checked_add(n).context("FITQ stage overflow")?;
+            }
+            if r.kind == crate::fitq::Kind::Int8Row && r.role == "embedding" {
+                *bin = bin
+                    .checked_add((r.shape[0] * r.shape[1]) as u64)
+                    .context("FITQ embedding overflow")?;
+            }
+        }
+        self.place_counted(trunk, first, last, pool, window, budgets, capture)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_counted(
+        &self,
+        trunk: Vec<u64>,
+        first: u64,
+        last: u64,
+        pool: CachePool,
+        window: WindowShape,
+        budgets: &[Budget],
+        first_capture_layer: Option<usize>,
+    ) -> Result<Vec<Rank>> {
         let mut sums = vec![0u64];
         for bytes in trunk {
             sums.push(

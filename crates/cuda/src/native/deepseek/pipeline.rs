@@ -27,6 +27,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 #[derive(Clone, Copy)]
@@ -50,21 +51,58 @@ pub struct Checkpoint {
     weights: WeightArchive,
     attention: AttentionLayout,
     draft: Option<DraftLayout>,
+    draft_weights: Option<WeightArchive>,
 }
 
 impl Checkpoint {
     pub fn open(root: &Path, dspark: bool) -> Result<Self> {
+        Self::open_with_draft(root, dspark, None)
+    }
+
+    pub fn open_with_draft(root: &Path, dspark: bool, draft_dir: Option<&Path>) -> Result<Self> {
         let root = root.canonicalize()?;
         let attention = AttentionLayout::open(&root)?;
-        let weights = WeightArchive::open(&root)?;
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
+        let q = &config["quantization_config"];
+        let weights = if q["quant_method"] == "fitq" {
+            ensure!(
+                q["manifest"] == "fitq_manifest.json" && q["tile_order"] == "input_major",
+                "unsupported FITQ configuration"
+            );
+            let a = ampweave_core::fitq::Manifest::open(&root)?;
+            let m = a.fitq().unwrap();
+            ensure!(
+                m.meta.a8_block_size == Some(128) && q["version"] == m.meta.snapshot,
+                "unsupported FITQ version or activation geometry"
+            );
+            attention.validate_weights(&a)?;
+            a
+        } else {
+            WeightArchive::open(&root)?
+        };
+        ensure!(
+            dspark || draft_dir.is_none(),
+            "external drafter requires DSpark"
+        );
+        let draft_weights = draft_dir
+            .map(|path| DraftLayout::open_external(&root, path))
+            .transpose()?;
         let draft = dspark
-            .then(|| DraftLayout::inspect_with_attention(&root, &weights, &attention))
+            .then(|| {
+                DraftLayout::inspect_with_attention(
+                    &root,
+                    draft_weights.as_ref().unwrap_or(&weights),
+                    &attention,
+                )
+            })
             .transpose()?;
         Ok(Self {
             root,
             weights,
             attention,
             draft,
+            draft_weights,
         })
     }
 
@@ -77,6 +115,9 @@ impl Checkpoint {
     }
 
     pub fn with_load_cancel(mut self, cancel: LoadCancel) -> Self {
+        self.draft_weights = self
+            .draft_weights
+            .map(|w| w.with_load_cancel(cancel.clone()));
         self.weights = self.weights.with_load_cancel(cancel);
         self
     }
@@ -191,6 +232,7 @@ impl Pipeline {
             transport,
             draft_requests,
             false,
+            None,
             &mut |_| {},
         )
     }
@@ -203,6 +245,7 @@ impl Pipeline {
         transport: Transport,
         draft_requests: Option<usize>,
         auto_kv: bool,
+        auto_kv_cap: Option<usize>,
         observe: &mut dyn FnMut(LoadProgress),
     ) -> Result<Self> {
         ensure!(
@@ -216,6 +259,7 @@ impl Pipeline {
             weights,
             attention,
             draft: draft_layout,
+            draft_weights,
         } = checkpoint;
         weights.check_load()?;
         ensure!(
@@ -235,7 +279,7 @@ impl Pipeline {
         let residual = ResidualLayout::open(model)?;
         let rotary = Rotary::open(model)?;
         let hash = EngramHash::open(model)?;
-        let mut tables = EngramTable::open(model, table_dir)?
+        let mut tables = EngramTable::for_checkpoint(model, table_dir, &weights)?
             .into_iter()
             .map(|table| (table.geometry.layer, table))
             .collect::<BTreeMap<_, _>>();
@@ -277,8 +321,24 @@ impl Pipeline {
                     .context("missing DSpark capture layer")
             })
             .transpose()?;
-        let plan =
-            attention.place_with_capture(&weights, minimum_pool, shape, PAGE, &budgets, capture)?;
+        let plan = if draft_weights.is_some() {
+            attention.place_fitq_with_draft(
+                weights.fitq().context("expected FITQ")?,
+                minimum_pool,
+                shape,
+                PAGE,
+                &budgets,
+                capture,
+                Some(
+                    draft_layout
+                        .as_ref()
+                        .context("missing DSpark layout")?
+                        .weight_bytes,
+                ),
+            )?
+        } else {
+            attention.place_with_capture(&weights, minimum_pool, shape, PAGE, &budgets, capture)?
+        };
         let ranges = plan
             .iter()
             .map(|r| r.stage.layers.clone())
@@ -373,7 +433,13 @@ impl Pipeline {
             .zip(draft_layout)
             .map(|(requests, layout)| -> Result<_> {
                 let draft = draft::Draft::load_prepared(
-                    last, &weights, layout, &attention, experts, residual, rotary,
+                    last,
+                    draft_weights.as_ref().unwrap_or(&weights),
+                    layout,
+                    &attention,
+                    experts,
+                    residual,
+                    rotary,
                 )?;
                 let work = draft.workspace_with_slots(last, requests, settings.state_slots)?;
                 Ok(DraftState { model: draft, work })
@@ -405,7 +471,10 @@ impl Pipeline {
                     pages = pages.min(fit);
                 }
             }
-            let tokens = pages as usize * PAGE;
+            let fitted = pages as usize * PAGE;
+            let tokens = auto_kv_cap
+                .map(|cap| fitted.min(cap.next_multiple_of(PAGE)))
+                .unwrap_or(fitted);
             ensure!(
                 tokens >= settings.kv_tokens,
                 "DeepSeek automatic KV is below its token floor"
@@ -493,8 +562,8 @@ impl Pipeline {
         ensure!(
             self.ranks.len() > 1
                 && self.links.iter().all(|(_, link)| link.route().is_peer())
-                && self.shape.rows() - self.shape.width() * self.shape.slots() == PAGE,
-            "DeepSeek prefill pipeline needs peer ranks with one page per slice"
+                && self.shape.rows() - self.shape.width() * self.shape.slots() >= PAGE,
+            "DeepSeek prefill pipeline needs peer ranks with at least one page per slice"
         );
         self.pipelined_prefill = true;
         Ok(())
@@ -653,31 +722,52 @@ impl Pipeline {
         slots: &[(usize, usize)],
         anchors: &[u32],
     ) -> Result<Vec<Vec<u32>>> {
+        let trace = std::env::var_os("AMPWEAVE_DEEPSEEK_TRACE").is_some();
+        let started = trace.then(Instant::now);
         let d = self.draft.as_mut().context("DeepSeek drafting disabled")?;
         let mut block = d.model.prepare_cached(&mut d.work, slots)?;
+        if let Some(t) = started {
+            eprintln!("deepseek trace propose_prepare_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+        }
         let ids = block.block_ids(anchors)?;
         let first = &self.ranks[0].gpu;
         let last = &self.ranks.last().unwrap().gpu;
         first.ctx.bind_to_thread()?;
+        let input_started = trace.then(Instant::now);
         let mut hidden = self.input.forward(first, &ids)?;
+        if let Some(t) = input_started {
+            first.synchronize()?;
+            eprintln!("deepseek trace propose_input_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+        }
         if self.ranks.len() > 1 {
             let to = self.ranks.len() - 1;
             let link = self
                 .links
                 .get(0, to)
                 .context("unplanned DeepSeek draft link")?;
+            let transfer_started = trace.then(Instant::now);
             hidden =
                 hidden.transfer_routed(first, last, link, self.host_relays.get_mut(&(0, to)))?;
+            if let Some(t) = transfer_started {
+                last.synchronize()?;
+                eprintln!("deepseek trace propose_transfer_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+            }
         }
         last.ctx.bind_to_thread()?;
-        block.propose_embedded(
+        let embedded_started = trace.then(Instant::now);
+        let proposals = block.propose_embedded(
             last,
             &self.output,
             anchors,
             hidden,
             |_, _| Ok(()),
             |_, _| Ok(()),
-        )
+        )?;
+        if let Some(t) = embedded_started {
+            last.synchronize()?;
+            eprintln!("deepseek trace propose_embedded_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+        }
+        Ok(proposals)
     }
 
     pub(super) fn verify(
@@ -685,6 +775,8 @@ impl Pipeline {
         segments: &[Segment<'_>],
         sampling: Option<SampledDraft<'_>>,
     ) -> Result<(Vec<DraftVerification>, CudaSlice<u16>)> {
+        let trace = std::env::var_os("AMPWEAVE_DEEPSEEK_TRACE").is_some();
+        let started = trace.then(Instant::now);
         let d = self.draft.as_ref().context("DeepSeek drafting disabled")?;
         let rows = score_indices(segments, true)?;
         ensure!(
@@ -696,6 +788,9 @@ impl Pipeline {
         let selected = rows.iter().map(|&i| i as u32).collect::<Vec<_>>();
         let mut capture = self.capture(segments, d.model.layout(), &selected)?;
         let residual = self.forward_impl(segments, Some(&mut capture), true)?;
+        if let Some(t) = started {
+            eprintln!("deepseek trace verify_forward_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+        }
         let last = &self.ranks.last().unwrap().gpu;
         let mut verified = Vec::with_capacity(segments.len());
         let mut at = 0;
@@ -757,6 +852,12 @@ impl Pipeline {
             }
             ensure!(at == picks.len(), "excess DeepSeek verifier rows");
         }
+        if trace {
+            last.synchronize()?;
+            if let Some(t) = started {
+                eprintln!("deepseek trace verify_total_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+            }
+        }
         Ok((verified, capture.finish()?))
     }
 
@@ -811,6 +912,7 @@ impl Pipeline {
         mut capture: Option<&mut DraftFeatures>,
         verifying: bool,
     ) -> Result<ResidualBatch> {
+        let trace = std::env::var_os("AMPWEAVE_DEEPSEEK_TRACE").is_some();
         let requests = segments
             .iter()
             .map(|s| CacheSequence {
@@ -874,6 +976,7 @@ impl Pipeline {
                 residual = link.relay_residual(&residual, &source.gpu, g)?;
             }
             g.ctx.bind_to_thread()?;
+            let rank_started = trace.then(Instant::now);
             link.advance_observed(
                 &rank.stage,
                 g,
@@ -902,6 +1005,10 @@ impl Pipeline {
                     Ok(())
                 },
             )?;
+            if let Some(t) = rank_started {
+                g.synchronize()?;
+                eprintln!("deepseek trace rank{}_forward_ms={:.3}", index, t.elapsed().as_secs_f64() * 1000.);
+            }
         }
         link.finish()?;
         Ok(residual)

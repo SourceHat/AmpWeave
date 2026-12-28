@@ -50,6 +50,9 @@ pub(super) struct Args {
     /// Use the checkpoint's built-in drafter for greedy decode.
     #[arg(long)]
     dspark: bool,
+    /// Use the MTP weights from a compatible EXL3 checkpoint for a FITQ target.
+    #[arg(long, requires = "dspark")]
+    dspark_model_dir: Option<PathBuf>,
     /// Check DSpark proposals with the request's ordinary target sampler.
     #[arg(long, requires = "dspark")]
     sampled_dspark: bool,
@@ -111,7 +114,11 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             && chat.id(deepseek41::EOS) == Some(special.eos_token_id),
         "DeepSeek checkpoint token IDs do not match the tokenizer"
     );
-    let checkpoint = Checkpoint::open(&args.model_dir, args.dspark)?;
+    let checkpoint = Checkpoint::open_with_draft(
+        &args.model_dir,
+        args.dspark,
+        args.dspark_model_dir.as_deref(),
+    )?;
     let d = checkpoint.draft_depth();
     let a = args.allocation;
     let model_context = checkpoint.context();
@@ -123,10 +130,14 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         );
     }
     if let Some(budget) = auto_kv {
-        // The slot shape is allocated before measuring the KV budget. The
-        // floor keeps that shape valid for every larger pool.
+        // A multi-slot profile may use the physical floor as its aggregate
+        // pool (for example 2M physical tokens shared by four 500K slots).
+        // Otherwise retain the original ceil(budget / pool) slot contract.
         ensure!(
-            budget > 0 && a.kv_tokens >= budget && a.max_running == budget.div_ceil(a.kv_tokens),
+            budget > 0
+                && a.kv_tokens >= budget
+                && (a.max_running == budget.div_ceil(a.kv_tokens)
+                    || (budget == a.kv_tokens && a.max_running > 1)),
             "DeepSeek automatic KV requires a token floor at least as large as its slot budget"
         );
     }
@@ -135,10 +146,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         ensure!(
             matches!(args.transport, Link::RequirePeer)
                 && devices.len() > 1
-                && a.max_running == 1
                 && idle == 256
                 && mixed <= 256,
-            "DeepSeek pipelined prefill requires peer ranks, one slot and 256-row chunks"
+            "DeepSeek pipelined prefill requires peer ranks and 256-row chunks"
         );
     }
     let make_scheduler = move |pool, active| -> Result<Scheduler> {
@@ -155,10 +165,15 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         } else {
             Serving::state_slots(a.max_running)
         },
-        batch_rows: a
-            .idle_chunk()
-            .max(a.mixed_chunk + a.max_running - 1)
-            .max(a.max_running * (1 + d)),
+        batch_rows: if args.pipeline_prefill {
+            // The peer pipeline slices a long prefill into one page at a time;
+            // keep the workspace at one page instead of reserving decode lanes.
+            a.idle_chunk()
+        } else {
+            a.idle_chunk()
+                .max(a.mixed_chunk + a.max_running - 1)
+                .max(a.max_running * (1 + d))
+        },
         workspace_bytes: args
             .workspace_mib
             .checked_mul(1 << 20)
@@ -195,6 +210,10 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 transport,
                 args.dspark.then_some(a.max_running),
                 auto_kv.is_some(),
+                // Keep the automatic pool at the requested physical floor even
+                // when projection residency is disabled, leaving that memory
+                // available for larger prefill batches.
+                auto_kv.is_some().then_some(a.kv_tokens),
                 &mut |update| match update {
                     LoadProgress::Trunk { staged, expected } => {
                         metrics.report_startup(StartupStage::Weights, Some((staged, expected)));
@@ -214,7 +233,11 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             }
             let (scheduler, active) = if let Some(budget) = auto_kv {
                 let pool = pipeline.kv_tokens();
-                let active = budget.div_ceil(pool);
+                let active = if budget == a.kv_tokens {
+                    a.max_running
+                } else {
+                    budget.div_ceil(pool)
+                };
                 ensure!(
                     active == a.max_running,
                     "DeepSeek automatic slot geometry changed"

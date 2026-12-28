@@ -144,6 +144,7 @@ fn load() -> Result<(Pipeline, Settings, PathBuf)> {
         Transport::RequirePeer,
         Some(1),
         true,
+        None,
         &mut |v| {
             if let LoadProgress::Trunk { staged, .. } = v {
                 eprintln!("staged {staged}");

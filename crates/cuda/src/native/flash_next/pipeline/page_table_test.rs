@@ -111,7 +111,16 @@ fn probe() -> Result<Value> {
                 let q = make(qh * d, salt + 47)?;
                 let mut y = gpu.zeros(rows * qh * d)?;
                 let selected = indexer.select(&gpu, &mut w, &indices[arm], span, 0..rows, None)?;
-                s.attend_selected(&gpu, &mut caches[arm], &q, &mut y, qh, &selected, None, None)?;
+                s.attend_selected(
+                    &gpu,
+                    &mut caches[arm],
+                    &q,
+                    &mut y,
+                    qh,
+                    &selected,
+                    None,
+                    None,
+                )?;
                 let picks = selected.inspect_pools(&gpu)?;
                 ensure!(picks.iter().all(|p| p.len() == spec.blocks));
                 compared.push((picks, gpu.download(&y)?));

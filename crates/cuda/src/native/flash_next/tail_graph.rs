@@ -99,7 +99,9 @@ impl Cache {
             return Ok(false);
         };
         if graph.upload().is_err()
-            || gpu.memory().map_or(true, |(free, _)| (free as u64) < self.min_free)
+            || gpu
+                .memory()
+                .map_or(true, |(free, _)| (free as u64) < self.min_free)
         {
             self.no_more_captures = true;
             return Ok(false);
