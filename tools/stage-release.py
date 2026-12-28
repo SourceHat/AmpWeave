@@ -102,6 +102,7 @@ def release_files(args):
         "Cargo.lock": args.source / "Cargo.lock",
         "docs/ampweave-v1.md": args.source / "docs/ampweave-v1.md",
         "docs/inkling-measurements.md": args.source / "docs/inkling-measurements.md",
+        "docs/mistral5-native.md": args.source / "docs/mistral5-native.md",
         "docs/serving.md": args.source / "docs/serving.md",
         "docs/model-support-matrix.md": args.source / "docs/model-support-matrix.md",
         "docs/open-source-release-plan.md": args.source / "docs/open-source-release-plan.md",
