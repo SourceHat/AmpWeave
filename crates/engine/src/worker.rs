@@ -1068,7 +1068,9 @@ impl<'a> Running<'a> {
             stop,
             thinking: if options.qwen_effort.is_some() {
                 Some(QwenThinking::new(options.tool_dialect))
-            } else if chat.is_mistral5() && options.tool_dialect == crate::protocol::ToolDialect::Mistral5 {
+            } else if chat.is_mistral5()
+                && options.tool_dialect == crate::protocol::ToolDialect::Mistral5
+            {
                 Some(QwenThinking::detect_mistral())
             } else {
                 None

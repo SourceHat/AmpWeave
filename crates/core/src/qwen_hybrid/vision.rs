@@ -9,7 +9,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use half::{bf16, f16};
 use image::{ImageFormat, ImageReader, RgbImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs::File, io::Cursor, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Cursor,
+    path::Path,
+};
 
 const PREFIX: &str = "model.visual";
 
@@ -389,7 +394,10 @@ impl Layout {
         weights: &WeightArchive,
     ) -> Result<Self> {
         ensure!(
-            matches!(text.model_type.as_str(), "qwen4_exp_text" | "qwen4_moe_text"),
+            matches!(
+                text.model_type.as_str(),
+                "qwen4_exp_text" | "qwen4_moe_text"
+            ),
             "expected Flash Next text configuration"
         );
         let model_type = if text.model_type == "qwen4_exp_text" {
@@ -446,8 +454,14 @@ impl Layout {
             for suffix in ["weight", "bias"] {
                 let name = format!("{prefix}.{suffix}");
                 let dtype = weights.tensor(&name)?.dtype;
-                ensure!(matches!(dtype, Dtype::F16 | Dtype::Bf16), "invalid visual norm dtype");
-                ensure!(weights.tensor(&name)?.shape == [h], "invalid visual norm shape");
+                ensure!(
+                    matches!(dtype, Dtype::F16 | Dtype::Bf16),
+                    "invalid visual norm dtype"
+                );
+                ensure!(
+                    weights.tensor(&name)?.shape == [h],
+                    "invalid visual norm shape"
+                );
             }
             Ok(())
         };
@@ -474,7 +488,16 @@ impl Layout {
         let patch_bias = weights.tensor(&format!("{PREFIX}.patch_embed.proj.bias"))?;
         ensure!(matches!(patch.dtype, Dtype::F16 | Dtype::Bf16));
         ensure!(matches!(patch_bias.dtype, Dtype::F16 | Dtype::Bf16));
-        ensure!(patch.shape == [h, cfg.in_channels, cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size]);
+        ensure!(
+            patch.shape
+                == [
+                    h,
+                    cfg.in_channels,
+                    cfg.temporal_patch_size,
+                    cfg.patch_size,
+                    cfg.patch_size
+                ]
+        );
         ensure!(patch_bias.shape == [h]);
         let position = weights.tensor(&format!("{PREFIX}.pos_embed.weight"))?;
         ensure!(matches!(position.dtype, Dtype::F16 | Dtype::Bf16));
@@ -484,7 +507,10 @@ impl Layout {
             for name in ["norm1", "norm2"] {
                 norm(&format!("{b}.{name}"))?;
             }
-            if weights.tensors.contains_key(&format!("{b}.attn.qkv.weight")) {
+            if weights
+                .tensors
+                .contains_key(&format!("{b}.attn.qkv.weight"))
+            {
                 add(format!("{b}.attn.qkv"), h, h * 3)?;
             } else {
                 for part in ["q_proj", "k_proj", "v_proj"] {

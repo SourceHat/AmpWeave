@@ -93,7 +93,8 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         Some(dir) => ChatTokenizer::load_mistral5(&dir)?,
         None => ChatTokenizer::load_mistral5_gguf(&archive)?,
     });
-    let eos = archive.unsigned("tokenizer.ggml.eos_token_id")?
+    let eos = archive
+        .unsigned("tokenizer.ggml.eos_token_id")?
         .or_else(|| chat.id("</s>"))
         .context("missing Mistral EOS token")?;
     let mut scheduler = Scheduler::new_paged_recurrent(

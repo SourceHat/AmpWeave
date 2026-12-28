@@ -69,7 +69,13 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.join("native").display());
     // Cargo does not reliably recurse into directory timestamps; list the
     // translation units so CUDA edits always rebuild the native archive.
-    for source in ["native/mistral5_gpu.cu", "native/mistral5_prefill.cuh", "native/gguf.cu", "native/CMakeLists.txt", "native/abi.h"] {
+    for source in [
+        "native/mistral5_gpu.cu",
+        "native/mistral5_prefill.cuh",
+        "native/gguf.cu",
+        "native/CMakeLists.txt",
+        "native/abi.h",
+    ] {
         println!("cargo:rerun-if-changed={}", root.join(source).display());
     }
     println!("cargo:rerun-if-changed={}", deps.display());

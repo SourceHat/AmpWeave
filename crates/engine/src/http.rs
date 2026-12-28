@@ -2092,11 +2092,14 @@ fn qwen4_image_parts_become_ordered_vision_markers() -> anyhow::Result<()> {
         ]
     });
     let urls = take_hybrid_images(&mut body, "<|image_pad|>")?;
-    assert_eq!(urls, [
-        "data:image/png;base64,AAAA",
-        "data:image/jpeg;base64,BBBB",
-    ]);
-    assert_eq!(body["messages"][1]["content"], "First <|image_pad|><|image_pad|>last");
+    assert_eq!(
+        urls,
+        ["data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB",]
+    );
+    assert_eq!(
+        body["messages"][1]["content"],
+        "First <|image_pad|><|image_pad|>last"
+    );
     Ok(())
 }
 

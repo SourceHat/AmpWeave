@@ -1,8 +1,8 @@
 use crate::{INKLING_ARCHS, check_released};
 use anyhow::{Context, Result, bail, ensure};
 use cudarc::driver::{
-    CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, ValidAsZeroBits,
-    result, sys,
+    CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr,
+    ValidAsZeroBits, result, sys,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -83,8 +83,18 @@ struct Paged {
 unsafe extern "C" {
     fn ampweave_add_f32(stream: Ptr, x: Ptr, delta: Const, len: i32) -> i32;
     fn ampweave_gguf_q8_project_many(
-        stream: Ptr, w0: Const, w1: Const, w2: Const, o0: Ptr, o1: Ptr, o2: Ptr,
-        input: Const, k: i32, n0: i32, n1: i32, n2: i32,
+        stream: Ptr,
+        w0: Const,
+        w1: Const,
+        w2: Const,
+        o0: Ptr,
+        o1: Ptr,
+        o2: Ptr,
+        input: Const,
+        k: i32,
+        n0: i32,
+        n1: i32,
+        n2: i32,
     ) -> i32;
     fn ampweave_mistral5_wide_read_rms(
         stream: Ptr,
@@ -118,38 +128,102 @@ unsafe extern "C" {
     fn ampweave_mistral5_sqrelu(stream: Ptr, values: Ptr, count: i32, clamp: f32) -> i32;
     fn ampweave_mistral5_f32_to_f16(stream: Ptr, input: Const, output: Ptr, count: i32) -> i32;
     fn ampweave_mistral5_silu_mul(stream: Ptr, values: Ptr, gate: Const, count: i32) -> i32;
-    fn ampweave_mistral5_axpy(stream: Ptr, output: Ptr, input: Const, scale: f32, count: i32) -> i32;
+    fn ampweave_mistral5_axpy(
+        stream: Ptr,
+        output: Ptr,
+        input: Const,
+        scale: f32,
+        count: i32,
+    ) -> i32;
     fn ampweave_mistral5_mxfp4_expert_up(
-        stream: Ptr, out: Ptr, latent: Const, ids: Const, experts: Const,
-        top: i32, latent_dim: i32, intermediate: i32, clamp: f32,
+        stream: Ptr,
+        out: Ptr,
+        latent: Const,
+        ids: Const,
+        experts: Const,
+        top: i32,
+        latent_dim: i32,
+        intermediate: i32,
+        clamp: f32,
     ) -> i32;
     fn ampweave_mistral5_q2k_expert_down(
-        stream: Ptr, out: Ptr, hidden: Const, ids: Const, experts: Const,
-        weights: Const, top: i32, intermediate: i32, latent_dim: i32,
+        stream: Ptr,
+        out: Ptr,
+        hidden: Const,
+        ids: Const,
+        experts: Const,
+        weights: Const,
+        top: i32,
+        intermediate: i32,
+        latent_dim: i32,
     ) -> i32;
     fn ampweave_mistral5_router_topk(
-        stream: Ptr, logits: Const, bias: Const, ids: Ptr, weights: Ptr,
-        experts: i32, top: i32, scale: f32,
+        stream: Ptr,
+        logits: Const,
+        bias: Const,
+        ids: Ptr,
+        weights: Ptr,
+        experts: i32,
+        top: i32,
+        scale: f32,
     ) -> i32;
     fn ampweave_mistral5_kv_store(
-        stream: Ptr, cache_k: Ptr, cache_v: Ptr, k: Const, v: Const, pos: i32, width: i32, bytes: i32,
+        stream: Ptr,
+        cache_k: Ptr,
+        cache_v: Ptr,
+        k: Const,
+        v: Const,
+        pos: i32,
+        width: i32,
+        bytes: i32,
     ) -> i32;
     fn ampweave_mistral5_mqa(
-        stream: Ptr, out: Ptr, q: Const, cache_k: Const, cache_v: Const, selected: Const,
-        count: i32, heads: i32, kv_heads: i32, head_dim: i32, bytes: i32,
+        stream: Ptr,
+        out: Ptr,
+        q: Const,
+        cache_k: Const,
+        cache_v: Const,
+        selected: Const,
+        count: i32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        bytes: i32,
     ) -> i32;
     fn ampweave_mistral5_layer_norm_f32(
-        stream: Ptr, out: Ptr, x: Const, weight: Const, bias: Const, width: i32, eps: f32,
+        stream: Ptr,
+        out: Ptr,
+        x: Const,
+        weight: Const,
+        bias: Const,
+        width: i32,
+        eps: f32,
     ) -> i32;
     fn ampweave_mistral5_dsa_append(
-        stream: Ptr, cache: Ptr, key: Const, pos: i32, width: i32, bytes: i32,
+        stream: Ptr,
+        cache: Ptr,
+        key: Const,
+        pos: i32,
+        width: i32,
+        bytes: i32,
     ) -> i32;
     fn ampweave_mistral5_dsa_scores(
-        stream: Ptr, scores: Ptr, qi: Const, wi: Const, cache: Const,
-        length: i32, heads: i32, dim: i32, bytes: i32,
+        stream: Ptr,
+        scores: Ptr,
+        qi: Const,
+        wi: Const,
+        cache: Const,
+        length: i32,
+        heads: i32,
+        dim: i32,
+        bytes: i32,
     ) -> i32;
     fn ampweave_mistral5_dsa_topk(
-        stream: Ptr, selected: Ptr, scores: Ptr, length: i32, top_k: i32,
+        stream: Ptr,
+        selected: Ptr,
+        scores: Ptr,
+        length: i32,
+        top_k: i32,
     ) -> i32;
     fn ampweave_mistral5_grouped_rms(
         stream: Ptr,
@@ -699,16 +773,26 @@ impl Gpu {
         o2: &mut CudaSlice<f32>,
         k: usize,
     ) -> Result<()> {
-        status(unsafe {
-            ampweave_gguf_q8_project_many(
-                self.raw(),
-                self.read(weights[0]), self.read(weights[1]), self.read(weights[2]),
-                self.write(o0), self.write(o1), self.write(o2), self.read(input),
-                k.try_into()?, o0.len().try_into()?, o1.len().try_into()?, o2.len().try_into()?,
-            )
-        }, "GGUF fused Q8 projections")
+        status(
+            unsafe {
+                ampweave_gguf_q8_project_many(
+                    self.raw(),
+                    self.read(weights[0]),
+                    self.read(weights[1]),
+                    self.read(weights[2]),
+                    self.write(o0),
+                    self.write(o1),
+                    self.write(o2),
+                    self.read(input),
+                    k.try_into()?,
+                    o0.len().try_into()?,
+                    o1.len().try_into()?,
+                    o2.len().try_into()?,
+                )
+            },
+            "GGUF fused Q8 projections",
+        )
     }
-
 
     pub(crate) fn mistral5_wide_read_rms(
         &self,
@@ -724,14 +808,19 @@ impl Gpu {
         status(
             unsafe {
                 ampweave_mistral5_wide_read_rms(
-                    self.raw(), self.write(out), self.read(residual), self.read(read),
-                    self.read(norm), hidden.try_into()?, streams.try_into()?, eps,
+                    self.raw(),
+                    self.write(out),
+                    self.read(residual),
+                    self.read(read),
+                    self.read(norm),
+                    hidden.try_into()?,
+                    streams.try_into()?,
+                    eps,
                 )
             },
             "Mistral wide residual read/RMS",
         )
     }
-
 
     pub(crate) fn mistral5_wide_write(
         &self,
@@ -748,9 +837,15 @@ impl Gpu {
         status(
             unsafe {
                 ampweave_mistral5_wide_write(
-                    self.raw(), self.write(residual), self.read(value),
-                    extra.map_or(std::ptr::null(), |x| self.read(x)), self.read(write), self.read(retain),
-                    hidden.try_into()?, streams.try_into()?, max_forget,
+                    self.raw(),
+                    self.write(residual),
+                    self.read(value),
+                    extra.map_or(std::ptr::null(), |x| self.read(x)),
+                    self.read(write),
+                    self.read(retain),
+                    hidden.try_into()?,
+                    streams.try_into()?,
+                    max_forget,
                 )
             },
             "Mistral wide residual write",
@@ -769,17 +864,29 @@ impl Gpu {
         status(
             unsafe {
                 ampweave_mistral5_rms_f32(
-                    self.raw(), self.write(out), self.read(x), self.read(weight), width.try_into()?, eps,
+                    self.raw(),
+                    self.write(out),
+                    self.read(x),
+                    self.read(weight),
+                    width.try_into()?,
+                    eps,
                 )
             },
             "Mistral FP32 RMSNorm",
         )
     }
 
-    pub(crate) fn mistral5_sqrelu(&self, values: &mut CudaSlice<f32>, count: usize, clamp: f32) -> Result<()> {
+    pub(crate) fn mistral5_sqrelu(
+        &self,
+        values: &mut CudaSlice<f32>,
+        count: usize,
+        clamp: f32,
+    ) -> Result<()> {
         ensure!(count > 0 && values.len() >= count);
         status(
-            unsafe { ampweave_mistral5_sqrelu(self.raw(), self.write(values), count.try_into()?, clamp) },
+            unsafe {
+                ampweave_mistral5_sqrelu(self.raw(), self.write(values), count.try_into()?, clamp)
+            },
             "Mistral squared ReLU",
         )
     }
@@ -794,7 +901,10 @@ impl Gpu {
         status(
             unsafe {
                 ampweave_mistral5_f32_to_f16(
-                    self.raw(), self.read(input), self.write(output), count.try_into()?,
+                    self.raw(),
+                    self.read(input),
+                    self.write(output),
+                    count.try_into()?,
                 )
             },
             "Mistral FP32 to FP16 conversion",
@@ -811,7 +921,10 @@ impl Gpu {
         status(
             unsafe {
                 ampweave_mistral5_silu_mul(
-                    self.raw(), self.write(values), self.read(gate), count.try_into()?,
+                    self.raw(),
+                    self.write(values),
+                    self.read(gate),
+                    count.try_into()?,
                 )
             },
             "Mistral SiLU gate",
@@ -829,7 +942,11 @@ impl Gpu {
         status(
             unsafe {
                 ampweave_mistral5_axpy(
-                    self.raw(), self.write(output), self.read(input), scale, count.try_into()?,
+                    self.raw(),
+                    self.write(output),
+                    self.read(input),
+                    scale,
+                    count.try_into()?,
                 )
             },
             "Mistral scaled residual accumulation",
@@ -847,13 +964,28 @@ impl Gpu {
         intermediate: usize,
         clamp: f32,
     ) -> Result<()> {
-        ensure!(out.len() >= top * intermediate && latent.len() >= latent_dim && ids.len() >= 1 && experts.len() >= top);
-        status(unsafe {
-            ampweave_mistral5_mxfp4_expert_up(
-                self.raw(), self.write(out), self.read(latent), self.read(ids), self.read(experts),
-                top.try_into()?, latent_dim.try_into()?, intermediate.try_into()?, clamp,
-            )
-        }, "Mistral fused MXFP4 expert up")
+        ensure!(
+            out.len() >= top * intermediate
+                && latent.len() >= latent_dim
+                && ids.len() >= 1
+                && experts.len() >= top
+        );
+        status(
+            unsafe {
+                ampweave_mistral5_mxfp4_expert_up(
+                    self.raw(),
+                    self.write(out),
+                    self.read(latent),
+                    self.read(ids),
+                    self.read(experts),
+                    top.try_into()?,
+                    latent_dim.try_into()?,
+                    intermediate.try_into()?,
+                    clamp,
+                )
+            },
+            "Mistral fused MXFP4 expert up",
+        )
     }
 
     pub(crate) fn mistral5_q2k_expert_down(
@@ -867,13 +999,29 @@ impl Gpu {
         intermediate: usize,
         latent_dim: usize,
     ) -> Result<()> {
-        ensure!(out.len() >= latent_dim && hidden.len() >= top * intermediate && ids.len() >= 1 && experts.len() >= top && weights.len() >= top);
-        status(unsafe {
-            ampweave_mistral5_q2k_expert_down(
-                self.raw(), self.write(out), self.read(hidden), self.read(ids), self.read(experts),
-                self.read(weights), top.try_into()?, intermediate.try_into()?, latent_dim.try_into()?,
-            )
-        }, "Mistral fused Q2_K expert down")
+        ensure!(
+            out.len() >= latent_dim
+                && hidden.len() >= top * intermediate
+                && ids.len() >= 1
+                && experts.len() >= top
+                && weights.len() >= top
+        );
+        status(
+            unsafe {
+                ampweave_mistral5_q2k_expert_down(
+                    self.raw(),
+                    self.write(out),
+                    self.read(hidden),
+                    self.read(ids),
+                    self.read(experts),
+                    self.read(weights),
+                    top.try_into()?,
+                    intermediate.try_into()?,
+                    latent_dim.try_into()?,
+                )
+            },
+            "Mistral fused Q2_K expert down",
+        )
     }
 
     pub(crate) fn mistral5_router_topk(
@@ -888,88 +1036,203 @@ impl Gpu {
     ) -> Result<()> {
         ensure!(experts > 0 && logits.len() >= experts && bias.len() >= experts);
         ensure!(top > 0 && top <= 32 && ids.len() >= top && weights.len() >= top);
-        status(unsafe {
-            ampweave_mistral5_router_topk(
-                self.raw(), self.read(logits), self.read(bias), self.write(ids),
-                self.write(weights), experts.try_into()?, top.try_into()?, scale,
-            )
-        }, "Mistral device router top-k")
+        status(
+            unsafe {
+                ampweave_mistral5_router_topk(
+                    self.raw(),
+                    self.read(logits),
+                    self.read(bias),
+                    self.write(ids),
+                    self.write(weights),
+                    experts.try_into()?,
+                    top.try_into()?,
+                    scale,
+                )
+            },
+            "Mistral device router top-k",
+        )
     }
 
     pub(crate) fn mistral5_kv_store(
-        &self, cache_k: &mut CudaSlice<u8>, cache_v: &mut CudaSlice<u8>,
-        k: &CudaSlice<f32>, v: &CudaSlice<f32>, pos: usize, bytes: usize,
+        &self,
+        cache_k: &mut CudaSlice<u8>,
+        cache_v: &mut CudaSlice<u8>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        pos: usize,
+        bytes: usize,
     ) -> Result<()> {
         let width = k.len();
         let stride = width * bytes + if bytes == 1 { 2 } else { 0 };
         ensure!(width > 0 && width == v.len() && matches!(bytes, 1 | 2 | 4));
         ensure!(pos < cache_k.len() / stride && pos < cache_v.len() / stride);
-        status(unsafe {
-            ampweave_mistral5_kv_store(
-                self.raw(), self.write(cache_k), self.write(cache_v), self.read(k), self.read(v),
-                pos.try_into()?, width.try_into()?, bytes.try_into()?,
-            )
-        }, "Mistral device KV append")
+        status(
+            unsafe {
+                ampweave_mistral5_kv_store(
+                    self.raw(),
+                    self.write(cache_k),
+                    self.write(cache_v),
+                    self.read(k),
+                    self.read(v),
+                    pos.try_into()?,
+                    width.try_into()?,
+                    bytes.try_into()?,
+                )
+            },
+            "Mistral device KV append",
+        )
     }
 
     pub(crate) fn mistral5_mqa(
-        &self, out: &mut CudaSlice<f32>, q: &CudaSlice<f32>, cache_k: &CudaSlice<u8>,
-        cache_v: &CudaSlice<u8>, selected: Option<&CudaSlice<i32>>, length: usize,
-        heads: usize, kv_heads: usize, head_dim: usize, bytes: usize,
+        &self,
+        out: &mut CudaSlice<f32>,
+        q: &CudaSlice<f32>,
+        cache_k: &CudaSlice<u8>,
+        cache_v: &CudaSlice<u8>,
+        selected: Option<&CudaSlice<i32>>,
+        length: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        bytes: usize,
     ) -> Result<()> {
         let stride = kv_heads * head_dim * bytes + if bytes == 1 { 2 } else { 0 };
         ensure!(out.len() >= heads * head_dim && q.len() >= heads * head_dim);
         ensure!(stride > 0 && length <= cache_k.len() / stride && length <= cache_v.len() / stride);
         let count = selected.map_or(length, |s| s.len());
         ensure!(count > 0 && count <= length);
-        status(unsafe {
-            ampweave_mistral5_mqa(
-                self.raw(), self.write(out), self.read(q), self.read(cache_k), self.read(cache_v),
-                selected.map_or(std::ptr::null(), |s| self.read(s)), count.try_into()?,
-                heads.try_into()?, kv_heads.try_into()?, head_dim.try_into()?, bytes.try_into()?,
-            )
-        }, "Mistral device MQA attention")
+        status(
+            unsafe {
+                ampweave_mistral5_mqa(
+                    self.raw(),
+                    self.write(out),
+                    self.read(q),
+                    self.read(cache_k),
+                    self.read(cache_v),
+                    selected.map_or(std::ptr::null(), |s| self.read(s)),
+                    count.try_into()?,
+                    heads.try_into()?,
+                    kv_heads.try_into()?,
+                    head_dim.try_into()?,
+                    bytes.try_into()?,
+                )
+            },
+            "Mistral device MQA attention",
+        )
     }
 
     pub(crate) fn mistral5_layer_norm_f32(
-        &self, out: &mut CudaSlice<f32>, x: &impl DevicePtr<f32>, weight: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>, eps: f32,
+        &self,
+        out: &mut CudaSlice<f32>,
+        x: &impl DevicePtr<f32>,
+        weight: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        eps: f32,
     ) -> Result<()> {
         ensure!(out.len() >= x.len() && weight.len() >= x.len() && bias.len() >= x.len());
-        status(unsafe { ampweave_mistral5_layer_norm_f32(
-            self.raw(), self.write(out), self.read_view(x), self.read(weight), self.read(bias),
-            x.len().try_into()?, eps,
-        ) }, "Mistral DSA layer norm")
+        status(
+            unsafe {
+                ampweave_mistral5_layer_norm_f32(
+                    self.raw(),
+                    self.write(out),
+                    self.read_view(x),
+                    self.read(weight),
+                    self.read(bias),
+                    x.len().try_into()?,
+                    eps,
+                )
+            },
+            "Mistral DSA layer norm",
+        )
     }
 
     pub(crate) fn mistral5_dsa_append(
-        &self, cache: &mut CudaSlice<u8>, key: &CudaSlice<f32>, pos: usize, bytes: usize,
+        &self,
+        cache: &mut CudaSlice<u8>,
+        key: &CudaSlice<f32>,
+        pos: usize,
+        bytes: usize,
     ) -> Result<()> {
-        ensure!(!key.is_empty() && matches!(bytes, 2 | 4) && pos < cache.len() / (key.len() * bytes));
-        status(unsafe { ampweave_mistral5_dsa_append(
-            self.raw(), self.write(cache), self.read(key), pos.try_into()?, key.len().try_into()?, bytes.try_into()?,
-        ) }, "Mistral DSA index cache append")
+        ensure!(
+            !key.is_empty() && matches!(bytes, 2 | 4) && pos < cache.len() / (key.len() * bytes)
+        );
+        status(
+            unsafe {
+                ampweave_mistral5_dsa_append(
+                    self.raw(),
+                    self.write(cache),
+                    self.read(key),
+                    pos.try_into()?,
+                    key.len().try_into()?,
+                    bytes.try_into()?,
+                )
+            },
+            "Mistral DSA index cache append",
+        )
     }
 
     pub(crate) fn mistral5_dsa_scores(
-        &self, scores: &mut CudaSlice<f32>, qi: &CudaSlice<f32>, wi: &CudaSlice<f32>,
-        cache: &CudaSlice<u8>, length: usize, heads: usize, dim: usize, bytes: usize,
+        &self,
+        scores: &mut CudaSlice<f32>,
+        qi: &CudaSlice<f32>,
+        wi: &CudaSlice<f32>,
+        cache: &CudaSlice<u8>,
+        length: usize,
+        heads: usize,
+        dim: usize,
+        bytes: usize,
     ) -> Result<()> {
-        ensure!(matches!(bytes, 2 | 4) && scores.len() >= length && qi.len() >= heads * dim && wi.len() >= heads && cache.len() >= length * dim * bytes);
-        status(unsafe { ampweave_mistral5_dsa_scores(
-            self.raw(), self.write(scores), self.read(qi), self.read(wi), self.read(cache),
-            length.try_into()?, heads.try_into()?, dim.try_into()?, bytes.try_into()?,
-        ) }, "Mistral DSA index scores")
+        ensure!(
+            matches!(bytes, 2 | 4)
+                && scores.len() >= length
+                && qi.len() >= heads * dim
+                && wi.len() >= heads
+                && cache.len() >= length * dim * bytes
+        );
+        status(
+            unsafe {
+                ampweave_mistral5_dsa_scores(
+                    self.raw(),
+                    self.write(scores),
+                    self.read(qi),
+                    self.read(wi),
+                    self.read(cache),
+                    length.try_into()?,
+                    heads.try_into()?,
+                    dim.try_into()?,
+                    bytes.try_into()?,
+                )
+            },
+            "Mistral DSA index scores",
+        )
     }
 
     pub(crate) fn mistral5_dsa_topk(
-        &self, selected: &mut CudaSlice<i32>, scores: &mut CudaSlice<f32>,
-        length: usize, top_k: usize,
+        &self,
+        selected: &mut CudaSlice<i32>,
+        scores: &mut CudaSlice<f32>,
+        length: usize,
+        top_k: usize,
     ) -> Result<()> {
-        ensure!(length > 0 && top_k > 0 && top_k <= length && selected.len() >= top_k && scores.len() >= length);
-        status(unsafe { ampweave_mistral5_dsa_topk(
-            self.raw(), self.write(selected), self.write(scores), length.try_into()?, top_k.try_into()?,
-        ) }, "Mistral DSA top-k")
+        ensure!(
+            length > 0
+                && top_k > 0
+                && top_k <= length
+                && selected.len() >= top_k
+                && scores.len() >= length
+        );
+        status(
+            unsafe {
+                ampweave_mistral5_dsa_topk(
+                    self.raw(),
+                    self.write(selected),
+                    self.write(scores),
+                    length.try_into()?,
+                    top_k.try_into()?,
+                )
+            },
+            "Mistral DSA top-k",
+        )
     }
 
     pub(crate) fn mistral5_grouped_rms(
@@ -980,12 +1243,21 @@ impl Gpu {
         width: usize,
         eps: f32,
     ) -> Result<()> {
-        ensure!(groups > 0 && width > 0 && values.len() >= groups * width && weight.len() >= groups * width);
+        ensure!(
+            groups > 0
+                && width > 0
+                && values.len() >= groups * width
+                && weight.len() >= groups * width
+        );
         status(
             unsafe {
                 ampweave_mistral5_grouped_rms(
-                    self.raw(), self.write(values), self.read(weight), groups.try_into()?,
-                    width.try_into()?, eps,
+                    self.raw(),
+                    self.write(values),
+                    self.read(weight),
+                    groups.try_into()?,
+                    width.try_into()?,
+                    eps,
                 )
             },
             "Mistral grouped RMSNorm",
@@ -1001,12 +1273,21 @@ impl Gpu {
         channels: usize,
         taps: usize,
     ) -> Result<()> {
-        ensure!(out.len() >= channels && input.len() >= channels && history.len() >= channels * taps.saturating_sub(1));
+        ensure!(
+            out.len() >= channels
+                && input.len() >= channels
+                && history.len() >= channels * taps.saturating_sub(1)
+        );
         status(
             unsafe {
                 ampweave_mistral5_conv1d_silu(
-                    self.raw(), self.write(out), self.write(history), self.read(input), self.read(weights),
-                    channels.try_into()?, taps.try_into()?,
+                    self.raw(),
+                    self.write(out),
+                    self.write(history),
+                    self.read(input),
+                    self.read(weights),
+                    channels.try_into()?,
+                    taps.try_into()?,
                 )
             },
             "Mistral GDP convolution",
@@ -1035,10 +1316,22 @@ impl Gpu {
         status(
             unsafe {
                 ampweave_mistral5_gdp_scan(
-                    self.raw(), self.write(out), self.write(state), self.read(q), self.read(k),
-                    self.read(v), self.read(decay), self.read(beta), self.read(a_log),
-                    self.read(dt_bias), q_heads.try_into()?, v_heads.try_into()?, q_dim.try_into()?,
-                    v_dim.try_into()?, householder.try_into()?, decay_lower_bound,
+                    self.raw(),
+                    self.write(out),
+                    self.write(state),
+                    self.read(q),
+                    self.read(k),
+                    self.read(v),
+                    self.read(decay),
+                    self.read(beta),
+                    self.read(a_log),
+                    self.read(dt_bias),
+                    q_heads.try_into()?,
+                    v_heads.try_into()?,
+                    q_dim.try_into()?,
+                    v_dim.try_into()?,
+                    householder.try_into()?,
+                    decay_lower_bound,
                 )
             },
             "Mistral GDP scan",
@@ -1193,9 +1486,10 @@ impl Gpu {
         Ok(self.stream.alloc_zeros(len)?)
     }
 
-
     pub(crate) fn capture(&self, record: impl FnOnce() -> Result<()>) -> Result<Option<CudaGraph>> {
-        if self.stream.capture_status()? != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+        if self.stream.capture_status()?
+            != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+        {
             return Ok(None);
         }
         self.stream
@@ -1203,7 +1497,9 @@ impl Gpu {
         let emitted = record();
         let captured = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
         emitted?;
-        let Some(graph) = captured? else { return Ok(None); };
+        let Some(graph) = captured? else {
+            return Ok(None);
+        };
         graph.upload()?;
         Ok(Some(graph))
     }

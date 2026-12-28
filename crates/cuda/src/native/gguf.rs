@@ -89,12 +89,16 @@ unsafe extern "C" {
         n: i32,
         quant: i32,
     ) -> i32;
-    fn ampweave_gguf_q8_planes(
-        stream: Ptr, src: Const, dst: Ptr, k: i32, n: i32,
-    ) -> i32;
+    fn ampweave_gguf_q8_planes(stream: Ptr, src: Const, dst: Ptr, k: i32, n: i32) -> i32;
     fn ampweave_gguf_q8_fast_gemv(
-        stream: Ptr, weight: Const, input: Const, output: Ptr, scratch: Ptr,
-        scratch_bytes: usize, k: i32, n: i32,
+        stream: Ptr,
+        weight: Const,
+        input: Const,
+        output: Ptr,
+        scratch: Ptr,
+        scratch_bytes: usize,
+        k: i32,
+        n: i32,
     ) -> i32;
 }
 
@@ -116,21 +120,48 @@ impl Q8Planes {
     pub fn from_linear(gpu: &Gpu, w: &PackedLinear) -> Result<Self> {
         ensure!(w.quant == 8);
         let mut codes = gpu.zeros(w.blocks.len())?;
-        status(unsafe {
-            ampweave_gguf_q8_planes(gpu.raw(), gpu.read(&w.blocks), gpu.write(&mut codes),
-                w.k.try_into()?, w.n.try_into()?)
-        }, "Q8 decode layout")?;
-        Ok(Self { k: w.k, n: w.n, codes })
+        status(
+            unsafe {
+                ampweave_gguf_q8_planes(
+                    gpu.raw(),
+                    gpu.read(&w.blocks),
+                    gpu.write(&mut codes),
+                    w.k.try_into()?,
+                    w.n.try_into()?,
+                )
+            },
+            "Q8 decode layout",
+        )?;
+        Ok(Self {
+            k: w.k,
+            n: w.n,
+            codes,
+        })
     }
 
-    pub fn project(&self, gpu: &Gpu, input: &CudaSlice<f32>, output: &mut CudaSlice<f32>,
-        scratch: &mut CudaSlice<u8>) -> Result<()> {
+    pub fn project(
+        &self,
+        gpu: &Gpu,
+        input: &CudaSlice<f32>,
+        output: &mut CudaSlice<f32>,
+        scratch: &mut CudaSlice<u8>,
+    ) -> Result<()> {
         ensure!(input.len() >= self.k && output.len() >= self.n);
-        status(unsafe {
-            ampweave_gguf_q8_fast_gemv(gpu.raw(), gpu.read(&self.codes), gpu.read(input),
-                gpu.write(output), gpu.write(scratch), scratch.len(), self.k.try_into()?,
-                self.n.try_into()?)
-        }, "Q8 planar projection")
+        status(
+            unsafe {
+                ampweave_gguf_q8_fast_gemv(
+                    gpu.raw(),
+                    gpu.read(&self.codes),
+                    gpu.read(input),
+                    gpu.write(output),
+                    gpu.write(scratch),
+                    scratch.len(),
+                    self.k.try_into()?,
+                    self.n.try_into()?,
+                )
+            },
+            "Q8 planar projection",
+        )
     }
 }
 
@@ -210,22 +241,38 @@ impl PackedLinear {
         input_f16: &mut CudaSlice<u16>,
         outputs: &mut [&mut CudaSlice<f32>],
     ) -> Result<bool> {
-        if weights.is_empty() || weights.len() != outputs.len() ||
-            weights.iter().any(|w| w.quant != 8 || w.k % 256 != 0) {
+        if weights.is_empty()
+            || weights.len() != outputs.len()
+            || weights.iter().any(|w| w.quant != 8 || w.k % 256 != 0)
+        {
             return Ok(false);
         }
         let k = weights[0].k;
-        if weights.iter().any(|w| w.k != k) || input.len() < k { return Ok(false); }
-        if weights.len() != 3 { return Ok(false); }
+        if weights.iter().any(|w| w.k != k) || input.len() < k {
+            return Ok(false);
+        }
+        if weights.len() != 3 {
+            return Ok(false);
+        }
         for (weight, output) in weights.iter().zip(outputs.iter_mut()) {
-            if output.len() < weight.n { return Ok(false); }
+            if output.len() < weight.n {
+                return Ok(false);
+            }
         }
         gpu.mistral5_f32_to_f16(input, input_f16, k)?;
         let (first, rest) = outputs.split_at_mut(1);
         let (second, third) = rest.split_at_mut(1);
         gpu.gguf_q8_project_many(
-            [weights[0].packed_blocks(), weights[1].packed_blocks(), weights[2].packed_blocks()],
-            input_f16, first[0], second[0], third[0], k,
+            [
+                weights[0].packed_blocks(),
+                weights[1].packed_blocks(),
+                weights[2].packed_blocks(),
+            ],
+            input_f16,
+            first[0],
+            second[0],
+            third[0],
+            k,
         )?;
         Ok(true)
     }
@@ -555,5 +602,4 @@ impl PackedLinear {
         self.dequant(gpu, dense)?;
         gpu.gemm(x, dense, y, (rows, self.k, self.n), true, true)
     }
-
 }

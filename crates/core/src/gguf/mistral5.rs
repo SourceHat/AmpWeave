@@ -104,15 +104,13 @@ impl Archive {
         };
         let f = |field: &str| -> Result<f32> {
             let key = format!("mistral5.{field}");
-            Ok(self
-                .float(&key)?
-                .with_context(|| format!("missing GGUF metadata {key}"))?)
+            self.float(&key)?
+                .with_context(|| format!("missing GGUF metadata {key}"))
         };
         let s = |field: &str| -> Result<String> {
             let key = format!("mistral5.{field}");
-            Ok(self
-                .string(&key)?
-                .with_context(|| format!("missing GGUF metadata {key}"))?)
+            self.string(&key)?
+                .with_context(|| format!("missing GGUF metadata {key}"))
         };
         let config = Config {
             variant: s("variant")?,

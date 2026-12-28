@@ -334,6 +334,7 @@ impl FlowMatch {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod schedule_tests {
     use super::FlowMatch;
 

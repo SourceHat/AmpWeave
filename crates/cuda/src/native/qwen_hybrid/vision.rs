@@ -132,7 +132,13 @@ impl Projection {
         } else if layout.projections.contains_key(name) {
             let spec = layout.projections.get(name).unwrap();
             (
-                ProjectionWeights::Packed(PackedLinear::load(gpu, w, name, spec.input, spec.output)?),
+                ProjectionWeights::Packed(PackedLinear::load(
+                    gpu,
+                    w,
+                    name,
+                    spec.input,
+                    spec.output,
+                )?),
                 spec.input,
                 spec.output,
             )
@@ -147,7 +153,13 @@ impl Projection {
                 .map(|prefix| format!("{prefix}qkv"))
                 .context("missing verified vision projection")?;
             ensure!(layout.dense.contains(&fused));
-            let index = if name.ends_with("q_proj") { 0 } else if name.ends_with("k_proj") { 1 } else { 2 };
+            let index = if name.ends_with("q_proj") {
+                0
+            } else if name.ends_with("k_proj") {
+                1
+            } else {
+                2
+            };
             let mut matrix = w.read_f16(&format!("{fused}.weight"))?;
             let row = input * output;
             matrix = matrix[index * row..(index + 1) * row].to_vec();
@@ -172,7 +184,13 @@ impl Projection {
         let bias = if bias_name.ends_with("qkv") {
             let full = w.read_f16(&format!("{bias_name}.bias"))?;
             let row = output;
-            let index = if name.ends_with("q_proj") { 0 } else if name.ends_with("k_proj") { 1 } else { 2 };
+            let index = if name.ends_with("q_proj") {
+                0
+            } else if name.ends_with("k_proj") {
+                1
+            } else {
+                2
+            };
             gpu.upload(&full[index * row..(index + 1) * row])?
         } else {
             gpu.upload(&w.read_f16(&format!("{name}.bias"))?)?
@@ -241,7 +259,13 @@ struct Block {
 }
 
 impl Block {
-    fn load(gpu: &Gpu, w: &WeightArchive, layout: &Layout, cfg: &Config, index: usize) -> Result<Self> {
+    fn load(
+        gpu: &Gpu,
+        w: &WeightArchive,
+        layout: &Layout,
+        cfg: &Config,
+        index: usize,
+    ) -> Result<Self> {
         let prefix = format!("{PREFIX}.blocks.{index}");
         let h = cfg.hidden_size;
         let inner = cfg.intermediate_size;
@@ -372,7 +396,14 @@ impl Encoder {
             "vision attention or merger width is not supported by this build"
         );
         let projection = |suffix, input, output| {
-            Projection::load(gpu, weights, &layout, &format!("{PREFIX}.{suffix}"), input, output)
+            Projection::load(
+                gpu,
+                weights,
+                &layout,
+                &format!("{PREFIX}.{suffix}"),
+                input,
+                output,
+            )
         };
         let h = cfg.hidden_size;
         let inner = cfg.intermediate_size;
@@ -394,7 +425,8 @@ impl Encoder {
         Ok(Self {
             layers,
             patch: gpu.upload(&weights.read_f16(&format!("{PREFIX}.patch_embed.proj.weight"))?)?,
-            patch_bias: gpu.upload(&weights.read_f16(&format!("{PREFIX}.patch_embed.proj.bias"))?)?,
+            patch_bias: gpu
+                .upload(&weights.read_f16(&format!("{PREFIX}.patch_embed.proj.bias"))?)?,
             position: gpu.upload(&weights.read_f16(&format!("{PREFIX}.pos_embed.weight"))?)?,
             merger_norm: Norm::load(gpu, weights, &format!("{PREFIX}.merger.norm"))?,
             merge_up: projection("merger.linear_fc1", m, m)?,

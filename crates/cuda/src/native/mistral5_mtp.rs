@@ -7,13 +7,19 @@ use std::collections::BTreeMap;
 
 impl Runner {
     pub fn enable_mtp(&mut self) -> Result<()> {
-        let block = self.weights.mtp.as_ref().context("model has no Mistral draft head")?;
+        let block = self
+            .weights
+            .mtp
+            .as_ref()
+            .context("model has no Mistral draft head")?;
         let c = &self.weights.config;
-        ensure!(block.expert_hidden == c.expert_intermediate_size
-            && block.matrix("eh_proj.weight")?.input() == 2*c.hidden_size
-            && block.matrix("eh_proj.weight")?.output() == c.hidden_size
-            && block.matrix("attn_q.weight")?.output() == c.num_attention_heads*c.head_dim,
-            "unsupported Mistral draft block geometry");
+        ensure!(
+            block.expert_hidden == c.expert_intermediate_size
+                && block.matrix("eh_proj.weight")?.input() == 2 * c.hidden_size
+                && block.matrix("eh_proj.weight")?.output() == c.hidden_size
+                && block.matrix("attn_q.weight")?.output() == c.num_attention_heads * c.head_dim,
+            "unsupported Mistral draft block geometry"
+        );
         self.mtp_enabled = true;
         Ok(())
     }
@@ -23,8 +29,13 @@ impl Runner {
     }
 
     fn greedy_pick(&self, dev: &mut RequestState) -> Result<Option<u32>> {
-        let picks = self.gpu.argmax(&dev.projection, &mut dev.pick_scores, &mut dev.pick_indices,
-            &mut dev.pick_id, (1, self.weights.vocab_size))?;
+        let picks = self.gpu.argmax(
+            &dev.projection,
+            &mut dev.pick_scores,
+            &mut dev.pick_indices,
+            &mut dev.pick_id,
+            (1, self.weights.vocab_size),
+        )?;
         Ok(picks[0])
     }
 
@@ -36,42 +47,86 @@ impl Runner {
         let eps = w.config.rms_norm_eps;
         ensure!(dev.draft_position < dev.capacity && dev.projection.len() >= h * 2);
         // output_head left the target's normalized hidden state in this buffer.
-        g.mistral5_rms_f32(&mut dev.residual_before_mixer, &dev.normalized,
-            self.device_vector(b,"hnorm.weight")?, h, eps)?;
+        g.mistral5_rms_f32(
+            &mut dev.residual_before_mixer,
+            &dev.normalized,
+            self.device_vector(b, "hnorm.weight")?,
+            h,
+            eps,
+        )?;
         let Matrix::Packed(embedding) = &w.embedding else {
             anyhow::bail!("expected packed Mistral embedding");
         };
         g.upload_view(&[input as i32], &mut dev.token_ids)?;
         embedding.gather_q8_exact(g, &dev.token_ids, &mut dev.normalized)?;
-        g.mistral5_rms_f32(&mut dev.projection, &dev.normalized,
-            self.device_vector(b,"enorm.weight")?, h, eps)?;
-        g.copy_view(&dev.residual_before_mixer.slice(..h), &mut dev.projection.slice_mut(h..2*h))?;
-        self.device_project(dev, b.matrix("eh_proj.weight")?, DeviceInput::Projection, 2*h)?;
+        g.mistral5_rms_f32(
+            &mut dev.projection,
+            &dev.normalized,
+            self.device_vector(b, "enorm.weight")?,
+            h,
+            eps,
+        )?;
+        g.copy_view(
+            &dev.residual_before_mixer.slice(..h),
+            &mut dev.projection.slice_mut(h..2 * h),
+        )?;
+        self.device_project(
+            dev,
+            b.matrix("eh_proj.weight")?,
+            DeviceInput::Projection,
+            2 * h,
+        )?;
         g.copy_view(&dev.projection.slice(..h), &mut dev.residual.slice_mut(..h))?;
         if predict {
-            g.mistral5_rms_f32(&mut dev.residual_before_mixer, &dev.residual,
-                self.device_vector(b,"moe_sc_norm.weight")?, h, eps)?;
+            g.mistral5_rms_f32(
+                &mut dev.residual_before_mixer,
+                &dev.residual,
+                self.device_vector(b, "moe_sc_norm.weight")?,
+                h,
+                eps,
+            )?;
         }
-        g.mistral5_rms_f32(&mut dev.normalized, &dev.residual,
-            self.device_vector(b,"attn_norm.weight")?, h, eps)?;
+        g.mistral5_rms_f32(
+            &mut dev.normalized,
+            &dev.residual,
+            self.device_vector(b, "attn_norm.weight")?,
+            h,
+            eps,
+        )?;
         self.attention_device(dev, b)?;
         dev.draft_position += 1;
-        if !predict { return Ok(None); }
+        if !predict {
+            return Ok(None);
+        }
         g.copy_view(&dev.residual_before_mixer.slice(..h), &mut dev.normalized)?;
-        self.device_moe(dev,b)?;
-        g.mistral5_rms_f32(&mut dev.normalized, &dev.residual,
-            self.device_vector(b,"shared_head_norm.weight")?, h, eps)?;
-        self.device_project(dev,&w.output,DeviceInput::Normalized,h)?;
+        self.device_moe(dev, b)?;
+        g.mistral5_rms_f32(
+            &mut dev.normalized,
+            &dev.residual,
+            self.device_vector(b, "shared_head_norm.weight")?,
+            h,
+            eps,
+        )?;
+        self.device_project(dev, &w.output, DeviceInput::Normalized, h)?;
         self.greedy_pick(dev)
     }
 
-    pub fn score_with_draft(&mut self, batch: &Batch, greedy: bool, limits: &[usize])
-        -> Result<Vec<(RequestId, GenerationRow)>> {
+    pub fn score_with_draft(
+        &mut self,
+        batch: &Batch,
+        greedy: bool,
+        limits: &[usize],
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
         let mut proposals = BTreeMap::new();
         if self.mtp_enabled && greedy {
             for (item, &limit) in batch.items.iter().zip(limits) {
-                if limit == 0 || item.prefill || !item.logits || item.tokens.len() != 1 { continue; }
-                let mut dev = self.device_states.remove(&item.id).context("missing Mistral draft state")?;
+                if limit == 0 || item.prefill || !item.logits || item.tokens.len() != 1 {
+                    continue;
+                }
+                let mut dev = self
+                    .device_states
+                    .remove(&item.id)
+                    .context("missing Mistral draft state")?;
                 ensure!(item.start_pos == dev.position);
                 dev.reserve(&self.gpu, dev.position + 2, self.context)?;
                 if let Some(next) = self.draft_step(&mut dev, item.tokens[0], true)? {
@@ -90,7 +145,10 @@ impl Runner {
             // convolution or attention state, so there is nothing to rewind.
             let mut tokens = vec![*verified];
             if proposed == *verified {
-                let mut dev = self.device_states.remove(&id).context("missing Mistral verification state")?;
+                let mut dev = self
+                    .device_states
+                    .remove(&id)
+                    .context("missing Mistral verification state")?;
                 self.draft_step(&mut dev, proposed, false)?;
                 self.device_token(&mut dev, proposed, true)?;
                 let bonus = self.greedy_pick(&mut dev)?;
@@ -101,7 +159,13 @@ impl Runner {
                 };
                 tokens.push(bonus);
             }
-            rows.push((id, GenerationRow::Verified { tokens, proposed: 1 }));
+            rows.push((
+                id,
+                GenerationRow::Verified {
+                    tokens,
+                    proposed: 1,
+                },
+            ));
         }
         Ok(rows)
     }

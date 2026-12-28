@@ -938,7 +938,7 @@ async fn generated_prefix_restores_only_committed_and_matching_history() -> Resu
                     "model":"fixture","prompt":prompt,"max_tokens":max_tokens,
                     "temperature":0,"cache_salt":cache_salt,
                 }));
-                async move { Ok::<Value, reqwest::Error>(req.send().await?.error_for_status()?.json().await?) }
+                async move { req.send().await?.error_for_status()?.json::<Value>().await }
             };
             let input = "hello ".repeat(1031);
             let original = send(&input, 1034, "original").await?;

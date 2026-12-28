@@ -1,6 +1,6 @@
 # Native dependency provenance
 
-AmpWeave's own source and binaries use the [AmpWeave Community License](LICENSE).
+AmpWeave's own source and binaries use the [Apache License 2.0](LICENSE).
 Third-party components and model weights keep their own licenses.
 The Rust command `ampweave-tools prepare-native` stages sources by Git object ID and
 preserves upstream license and notice files in `.work/native-input/licenses`.

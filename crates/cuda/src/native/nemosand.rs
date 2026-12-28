@@ -69,8 +69,14 @@ pub struct Runtime {
 
 unsafe extern "C" {
     fn ampweave_mistral5_conditional_memory(
-        stream: Ptr, residual: Ptr, projected: Const, gate: Const,
-        width: i32, eps: f32, alpha: f32, threshold: f32,
+        stream: Ptr,
+        residual: Ptr,
+        projected: Const,
+        gate: Const,
+        width: i32,
+        eps: f32,
+        alpha: f32,
+        threshold: f32,
     ) -> i32;
 }
 
@@ -127,8 +133,13 @@ impl Runtime {
         alpha: f32,
         threshold: f32,
     ) -> Result<()> {
-        ensure!(residual.len() == 3 * self.hidden, "NemoSand requires three 3072-wide streams");
-        if alpha == 0. || token_ids.is_empty() { return Ok(()); }
+        ensure!(
+            residual.len() == 3 * self.hidden,
+            "NemoSand requires three 3072-wide streams"
+        );
+        if alpha == 0. || token_ids.is_empty() {
+            return Ok(());
+        }
         let ids = self.sidecar.row_ids(token_ids, 0)?;
         let mut input = [0u16; COLS * 256];
         let mut row = [0f32; 256];
@@ -139,16 +150,30 @@ impl Runtime {
             }
         }
         gpu.upload_view(&input, &mut self.input)?;
-        gpu.gemm(&self.input, &self.kv, &mut self.projected,
-            (1, self.kv_input, self.kv_output), true, true)?;
-        status(unsafe {
-            ampweave_mistral5_conditional_memory(
-                gpu.raw(), gpu.write(residual), gpu.read(&self.projected), gpu.read(&self.gate),
-                self.hidden.try_into()?, eps, alpha, threshold,
-            )
-        }, "NemoSand conditional memory")
+        gpu.gemm(
+            &self.input,
+            &self.kv,
+            &mut self.projected,
+            (1, self.kv_input, self.kv_output),
+            true,
+            true,
+        )?;
+        status(
+            unsafe {
+                ampweave_mistral5_conditional_memory(
+                    gpu.raw(),
+                    gpu.write(residual),
+                    gpu.read(&self.projected),
+                    gpu.read(&self.gate),
+                    self.hidden.try_into()?,
+                    eps,
+                    alpha,
+                    threshold,
+                )
+            },
+            "NemoSand conditional memory",
+        )
     }
-
 }
 
 impl Sidecar {
@@ -167,21 +192,30 @@ impl Sidecar {
         ensure!(meta.token_map_size > 0, "empty NemoSand token map");
         let map_bytes = std::fs::read(token_map_path)?;
         let word = map_bytes.len() / meta.token_map_size;
-        ensure!(matches!(word, 4 | 8) && map_bytes.len() == meta.token_map_size * word,
-            "NemoSand token-map size mismatch");
-        let token_map = map_bytes.chunks_exact(word).map(|bytes| -> Result<u32> {
-            let id = if word == 8 {
-                i64::from_le_bytes(bytes.try_into()?)
-            } else {
-                i32::from_le_bytes(bytes.try_into()?) as i64
-            };
-            ensure!((-1..=u32::MAX as i64).contains(&id), "invalid donor token mapping");
-            Ok(id as u32)
-        }).collect::<Result<Vec<_>>>()?;
+        ensure!(
+            matches!(word, 4 | 8) && map_bytes.len() == meta.token_map_size * word,
+            "NemoSand token-map size mismatch"
+        );
+        let token_map = map_bytes
+            .chunks_exact(word)
+            .map(|bytes| -> Result<u32> {
+                let id = if word == 8 {
+                    i64::from_le_bytes(bytes.try_into()?)
+                } else {
+                    i32::from_le_bytes(bytes.try_into()?) as i64
+                };
+                ensure!(
+                    (-1..=u32::MAX as i64).contains(&id),
+                    "invalid donor token mapping"
+                );
+                Ok(id as u32)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let file = File::open(sidecar_path.as_ref())?;
         let size = file.metadata()?.len();
         ensure!(
-            size.checked_sub(meta.engram_data_offset).is_some_and(|bytes| bytes / ROW_BYTES as u64 >= meta.engram_ne1),
+            size.checked_sub(meta.engram_data_offset)
+                .is_some_and(|bytes| bytes / ROW_BYTES as u64 >= meta.engram_ne1),
             "NemoSand sidecar is truncated"
         );
         ensure!(
@@ -190,8 +224,10 @@ impl Sidecar {
             "NemoSand metadata column count mismatch"
         );
         for (&offset, &size) in meta.head_offsets.iter().zip(&meta.head_vocab_sizes) {
-            ensure!(size > 0 && u64::from(offset) + u64::from(size) <= meta.engram_ne1,
-                "invalid NemoSand bucket");
+            ensure!(
+                size > 0 && u64::from(offset) + u64::from(size) <= meta.engram_ne1,
+                "invalid NemoSand bucket"
+            );
         }
         Ok(Self {
             file,
@@ -217,7 +253,10 @@ impl Sidecar {
     }
 
     pub fn row_ids(&self, token_ids: &[u32], slot: usize) -> Result<[u64; COLS]> {
-        ensure!(slot < self.offsets.len() / COLS, "missing NemoSand adapter slot");
+        ensure!(
+            slot < self.offsets.len() / COLS,
+            "missing NemoSand adapter slot"
+        );
         let factors = &self.multipliers[slot * NGRAM_SIZE..];
         let mut toks = [self.pad as u64; NGRAM_SIZE];
         let mut blocked = token_ids.is_empty();
@@ -225,7 +264,11 @@ impl Sidecar {
             let Some(&id) = token_ids.iter().rev().nth(shift) else {
                 break;
             };
-            let mapped = self.token_map.get(id as usize).copied().filter(|x| *x != u32::MAX);
+            let mapped = self
+                .token_map
+                .get(id as usize)
+                .copied()
+                .filter(|x| *x != u32::MAX);
             if let Some(mapped) = mapped {
                 if !blocked {
                     *dst = mapped as u64;
@@ -252,7 +295,8 @@ impl Sidecar {
                     );
                     x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
                     x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-                    row = self.offsets[bucket] as u64 + (x ^ (x >> 31)) % self.primes[bucket] as u64;
+                    row =
+                        self.offsets[bucket] as u64 + (x ^ (x >> 31)) % self.primes[bucket] as u64;
                 }
                 out[col] = row;
             }

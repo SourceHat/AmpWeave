@@ -45,7 +45,7 @@ From the extracted directory:
 
 See docs/ampweave-v1.md for weights, memory limits, and benchmark commands.
 Use the included binaries in bin in place of target/release build paths.
-LICENSE contains the AmpWeave Community License.
+LICENSE contains the Apache License 2.0; NOTICE contains AmpWeave attribution.
 THIRD_PARTY.md and notices record the bundled dependencies.
 notices/engine-build.json records the CUDA targets in the packaged binary.
 """
@@ -95,10 +95,15 @@ def release_files(args):
     files = {
         "README.md": README.encode(),
         "LICENSE": args.source / "LICENSE",
+        "NOTICE": args.source / "NOTICE",
         "THIRD_PARTY.md": args.source / "THIRD_PARTY.md",
+        "RELEASE.md": args.source / "RELEASE.md",
+        "SBOM.spdx.json": args.source / "SBOM.spdx.json",
         "Cargo.lock": args.source / "Cargo.lock",
         "docs/ampweave-v1.md": args.source / "docs/ampweave-v1.md",
         "docs/inkling-measurements.md": args.source / "docs/inkling-measurements.md",
+        "docs/serving.md": args.source / "docs/serving.md",
+        "docs/model-support-matrix.md": args.source / "docs/model-support-matrix.md",
         "notices/native-revisions.txt": args.native_deps / "revisions.txt",
     }
     for name in BINARIES:

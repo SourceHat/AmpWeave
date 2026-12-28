@@ -99,11 +99,6 @@ Both Responses and Chat Completions support JSON and streaming. The
 ## License
 
 AmpWeave's source and binaries are available under the
-[AmpWeave Community License](LICENSE). Personal use is free. Organizations
-can use AmpWeave commercially for free up to US$10 million in consolidated
-gross revenue in their most recently completed fiscal year. Above that
-limit, contact the maintainers for a commercial license.
-
-You can fork, modify, and redistribute AmpWeave under the same terms. You
-can keep private changes private. Dependencies and model weights keep
-their own licenses.
+[Apache License 2.0](LICENSE). Dependencies, optional native components,
+external runtime profiles, and model weights keep their own licenses; see
+`THIRD_PARTY.md` and each model's upstream repository.

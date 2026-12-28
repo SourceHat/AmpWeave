@@ -640,6 +640,7 @@ fn check_pin(seal: &SnapshotSeal) -> Result<()> {
 }
 
 #[tokio::main]
+#[allow(unused_variables)]
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Doctor { build_only } => {

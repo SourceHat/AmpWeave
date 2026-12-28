@@ -11,8 +11,8 @@ changes are reviewed.
 - Included history: the main AmpWeave line, DeepSeek 1214 serving work, the
   peer-prefill/perf work, Qwen API compatibility changes, and committed Mistral
   native commits through `fb93e7d`
-- No release build, license change, artifact publication, or model-weight copy
-  has been performed on this branch.
+- The native release build and Apache-2.0 metadata are now on this branch. No
+  model weights are copied into the public tree.
 
 ## Dirty source worktrees
 
@@ -80,5 +80,6 @@ claimed by this production branch yet.
 4. Apply Mistral changes only after the parallel agent marks the source stable,
    then run parity, native build, and lifecycle checks.
 5. Run the complete CPU/native test matrix and strict lint on the candidate.
-6. Only after those gates are clean should release metadata, license selection,
-   SBOMs, containers, or publication be considered.
+6. Release metadata, Apache-2.0 notices, SBOMs, and the container context are
+   generated only from this candidate; publication remains the final reviewed
+   action.

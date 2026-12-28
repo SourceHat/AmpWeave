@@ -25,17 +25,12 @@ struct StreamOptions {
 /// The format requested for generated text.  The worker still generates normal
 /// tokens; the HTTP layer validates/normalizes the completed text at the wire
 /// boundary so this also works for streamed responses.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum OutputFormat {
+    #[default]
     Text,
     JsonObject,
     JsonSchema(Value),
-}
-
-impl Default for OutputFormat {
-    fn default() -> Self {
-        Self::Text
-    }
 }
 
 fn output_format(value: Option<Value>) -> Result<OutputFormat> {
@@ -276,23 +271,23 @@ impl CompletionRequest {
     pub fn checked(self) -> Result<(String, Options)> {
         ensure!(!self.prompt.is_empty(), "prompt is empty");
         let mut options = Options::new(
-                self.max_completion_tokens
-                    .or(self.max_tokens)
-                    .or(self.max_output_tokens)
-                    .unwrap_or_default(),
-                self.temperature,
-                self.top_p,
-                self.top_k,
-                self.seed,
-                self.speculative_decoding,
-                self.n,
-                self.stop,
-                self.stream.unwrap_or_default(),
-                self.stream_options,
-                vec![],
-                self.cache_salt.or(self.prompt_cache_key),
-                OutputFormat::Text,
-            )?;
+            self.max_completion_tokens
+                .or(self.max_tokens)
+                .or(self.max_output_tokens)
+                .unwrap_or_default(),
+            self.temperature,
+            self.top_p,
+            self.top_k,
+            self.seed,
+            self.speculative_decoding,
+            self.n,
+            self.stop,
+            self.stream.unwrap_or_default(),
+            self.stream_options,
+            vec![],
+            self.cache_salt.or(self.prompt_cache_key),
+            OutputFormat::Text,
+        )?;
         options.output_format = output_format(self.response_format)?;
         Ok((self.prompt, options))
     }
@@ -367,7 +362,10 @@ impl QwenThinking {
     }
 
     pub(crate) fn detect_mistral() -> Self {
-        Self { optional_open: true, ..Self::new(ToolDialect::Mistral5) }
+        Self {
+            optional_open: true,
+            ..Self::new(ToolDialect::Mistral5)
+        }
     }
 
     pub(crate) fn push(&mut self, piece: &str) -> (String, Option<String>) {
@@ -496,13 +494,25 @@ pub(crate) fn parse_tools_dialect(
         };
         let mut calls = Vec::new();
         loop {
-            let (name, raw) = rest.split_once("[ARGS]").context("missing Mistral tool arguments")?;
+            let (name, raw) = rest
+                .split_once("[ARGS]")
+                .context("missing Mistral tool arguments")?;
             let mut json = serde_json::Deserializer::from_str(raw).into_iter::<Value>();
             let args = json.next().context("empty Mistral tool arguments")??;
-            calls.push(checked_tool_call(name.trim().to_owned(), args, tools, request_id, calls.len())?);
+            calls.push(checked_tool_call(
+                name.trim().to_owned(),
+                args,
+                tools,
+                request_id,
+                calls.len(),
+            )?);
             let tail = raw[json.byte_offset()..].trim();
-            if tail.is_empty() { break; }
-            rest = tail.strip_prefix(open).context("unexpected text after Mistral call")?;
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail
+                .strip_prefix(open)
+                .context("unexpected text after Mistral call")?;
         }
         return Ok((visible.trim_end().to_owned(), calls));
     }
@@ -791,7 +801,9 @@ fn hy4_argument(schema: &Value, key: &str, raw: &str) -> Result<Value> {
 
 #[test]
 fn mistral_stream_handles_split_tags_and_markers_in_json() -> Result<()> {
-    let tools = [serde_json::json!({"type":"function","function":{"name":"probe","parameters":{"type":"object"}}})];
+    let tools = [
+        serde_json::json!({"type":"function","function":{"name":"probe","parameters":{"type":"object"}}}),
+    ];
     let dialect = ToolDialect::Mistral5;
     let text = r#"[THINK]notes[/THINK]visible[TOOL_CALLS]probe[ARGS]{"s":"[TOOL_CALLS]"}[TOOL_CALLS]probe[ARGS]{}"#;
     for split in 0..=text.len() {

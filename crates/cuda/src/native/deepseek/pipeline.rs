@@ -727,7 +727,10 @@ impl Pipeline {
         let d = self.draft.as_mut().context("DeepSeek drafting disabled")?;
         let mut block = d.model.prepare_cached(&mut d.work, slots)?;
         if let Some(t) = started {
-            eprintln!("deepseek trace propose_prepare_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+            eprintln!(
+                "deepseek trace propose_prepare_ms={:.3}",
+                t.elapsed().as_secs_f64() * 1000.
+            );
         }
         let ids = block.block_ids(anchors)?;
         let first = &self.ranks[0].gpu;
@@ -737,7 +740,10 @@ impl Pipeline {
         let mut hidden = self.input.forward(first, &ids)?;
         if let Some(t) = input_started {
             first.synchronize()?;
-            eprintln!("deepseek trace propose_input_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+            eprintln!(
+                "deepseek trace propose_input_ms={:.3}",
+                t.elapsed().as_secs_f64() * 1000.
+            );
         }
         if self.ranks.len() > 1 {
             let to = self.ranks.len() - 1;
@@ -750,7 +756,10 @@ impl Pipeline {
                 hidden.transfer_routed(first, last, link, self.host_relays.get_mut(&(0, to)))?;
             if let Some(t) = transfer_started {
                 last.synchronize()?;
-                eprintln!("deepseek trace propose_transfer_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+                eprintln!(
+                    "deepseek trace propose_transfer_ms={:.3}",
+                    t.elapsed().as_secs_f64() * 1000.
+                );
             }
         }
         last.ctx.bind_to_thread()?;
@@ -765,7 +774,10 @@ impl Pipeline {
         )?;
         if let Some(t) = embedded_started {
             last.synchronize()?;
-            eprintln!("deepseek trace propose_embedded_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+            eprintln!(
+                "deepseek trace propose_embedded_ms={:.3}",
+                t.elapsed().as_secs_f64() * 1000.
+            );
         }
         Ok(proposals)
     }
@@ -789,7 +801,10 @@ impl Pipeline {
         let mut capture = self.capture(segments, d.model.layout(), &selected)?;
         let residual = self.forward_impl(segments, Some(&mut capture), true)?;
         if let Some(t) = started {
-            eprintln!("deepseek trace verify_forward_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+            eprintln!(
+                "deepseek trace verify_forward_ms={:.3}",
+                t.elapsed().as_secs_f64() * 1000.
+            );
         }
         let last = &self.ranks.last().unwrap().gpu;
         let mut verified = Vec::with_capacity(segments.len());
@@ -855,7 +870,10 @@ impl Pipeline {
         if trace {
             last.synchronize()?;
             if let Some(t) = started {
-                eprintln!("deepseek trace verify_total_ms={:.3}", t.elapsed().as_secs_f64() * 1000.);
+                eprintln!(
+                    "deepseek trace verify_total_ms={:.3}",
+                    t.elapsed().as_secs_f64() * 1000.
+                );
             }
         }
         Ok((verified, capture.finish()?))
@@ -1007,7 +1025,11 @@ impl Pipeline {
             )?;
             if let Some(t) = rank_started {
                 g.synchronize()?;
-                eprintln!("deepseek trace rank{}_forward_ms={:.3}", index, t.elapsed().as_secs_f64() * 1000.);
+                eprintln!(
+                    "deepseek trace rank{}_forward_ms={:.3}",
+                    index,
+                    t.elapsed().as_secs_f64() * 1000.
+                );
             }
         }
         link.finish()?;

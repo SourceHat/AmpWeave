@@ -76,8 +76,12 @@ pub(super) fn repeated_reasoning(messages: &[Message]) -> bool {
         .rev()
         .filter(|m| m.role == "assistant")
         .take(2);
-    let Some(a) = assistant.next() else { return false; };
-    let Some(b) = assistant.next() else { return false; };
+    let Some(a) = assistant.next() else {
+        return false;
+    };
+    let Some(b) = assistant.next() else {
+        return false;
+    };
     let (Some(left), Some(right)) = (&a.reasoning_content, &b.reasoning_content) else {
         return false;
     };

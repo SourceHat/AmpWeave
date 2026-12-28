@@ -87,7 +87,12 @@ pub(super) struct Checkpoint {
 }
 
 impl RequestState {
-    pub fn new(gpu: &Gpu, weights: &Weights, context: usize, cache_mode: CacheMode) -> Result<Self> {
+    pub fn new(
+        gpu: &Gpu,
+        weights: &Weights,
+        context: usize,
+        cache_mode: CacheMode,
+    ) -> Result<Self> {
         let config = &weights.config;
         let hidden = config.hidden_size;
         let token_ids = gpu.zeros(1)?;
@@ -95,14 +100,14 @@ impl RequestState {
         let residual_before_mixer = gpu.zeros(hidden * config.wide_residual_count)?;
         let normalized = gpu.zeros(hidden)?;
         let max_input = weights
-                .blocks
-                .iter()
-                .flat_map(|b| b.matrices.values())
-                .chain(weights.mtp.iter().flat_map(|b| b.matrices.values()))
-                .map(|m| m.input())
-                .max()
-                .unwrap_or(hidden)
-                .max(hidden);
+            .blocks
+            .iter()
+            .flat_map(|b| b.matrices.values())
+            .chain(weights.mtp.iter().flat_map(|b| b.matrices.values()))
+            .map(|m| m.input())
+            .max()
+            .unwrap_or(hidden)
+            .max(hidden);
         let f16_input = gpu.zeros(max_input)?;
         let project_input = gpu.zeros(max_input)?;
         let q8_scratch = gpu.zeros::<u8>((max_input / 32 + 1) * 48)?;
@@ -158,7 +163,8 @@ impl RequestState {
                 gdp.push(None);
             } else {
                 let qdim = config.gdp_qk_heads * config.gdp_qk_head_dim;
-                let kdim = config.gdp_qk_heads * config.gdp_num_householder * config.gdp_qk_head_dim;
+                let kdim =
+                    config.gdp_qk_heads * config.gdp_num_householder * config.gdp_qk_head_dim;
                 let vdim = config.gdp_v_heads * config.gdp_num_householder * config.gdp_v_head_dim;
                 let history = config.gdp_conv_kernel.saturating_sub(1);
                 let block_index = gdp.len();
@@ -167,25 +173,32 @@ impl RequestState {
                     let values = block.matrix(name)?.dense_f32(gpu)?;
                     Ok(gpu.upload(&values)?)
                 };
-                let vector_control = |name: &str| -> Result<CudaSlice<f32>> {
-                    Ok(gpu.upload(block.vector(name)?)?)
-                };
+                let vector_control =
+                    |name: &str| -> Result<CudaSlice<f32>> { Ok(gpu.upload(block.vector(name)?)?) };
                 ensure!(context > 0);
                 gdp.push(Some(GdpState {
-                    recurrent: gpu.zeros(config.gdp_v_heads * config.gdp_qk_head_dim * config.gdp_v_head_dim)?,
+                    recurrent: gpu.zeros(
+                        config.gdp_v_heads * config.gdp_qk_head_dim * config.gdp_v_head_dim,
+                    )?,
                     q_history: gpu.zeros(history * qdim)?,
                     k_history: gpu.zeros(history * kdim)?,
                     v_history: gpu.zeros(history * vdim)?,
                     q_conv: dense_control("gdp_q_conv.weight")?,
                     k_conv: dense_control("gdp_k_conv.weight")?,
                     v_conv: dense_control("gdp_v_conv.weight")?,
-                    q: gpu.zeros(qdim)?, k: gpu.zeros(kdim)?, v: gpu.zeros(vdim)?,
-                    q_raw: gpu.zeros(qdim)?, k_raw: gpu.zeros(kdim)?, v_raw: gpu.zeros(vdim)?,
-                    decay: gpu.zeros(config.gdp_v_heads)?, beta: gpu.zeros(config.gdp_v_heads * config.gdp_num_householder)?,
+                    q: gpu.zeros(qdim)?,
+                    k: gpu.zeros(kdim)?,
+                    v: gpu.zeros(vdim)?,
+                    q_raw: gpu.zeros(qdim)?,
+                    k_raw: gpu.zeros(kdim)?,
+                    v_raw: gpu.zeros(vdim)?,
+                    decay: gpu.zeros(config.gdp_v_heads)?,
+                    beta: gpu.zeros(config.gdp_v_heads * config.gdp_num_householder)?,
                     gate: gpu.zeros(config.gdp_v_heads * config.gdp_v_head_dim)?,
                     output: gpu.zeros(config.gdp_v_heads * config.gdp_v_head_dim)?,
                     norm_weight: vector_control("gdp_o_norm.weight")?,
-                    a_log: vector_control("gdp_a_log.weight")?, dt_bias: vector_control("gdp_dt_bias.weight")?,
+                    a_log: vector_control("gdp_a_log.weight")?,
+                    dt_bias: vector_control("gdp_dt_bias.weight")?,
                 }));
             }
             if block.mixer == '*' {
@@ -193,13 +206,19 @@ impl RequestState {
                 let idx_width = config.dsa_head_dim.max(1);
                 let idx_heads = config.dsa_head_count.max(1);
                 let kv_stride = kv_width * cache_mode.kv_bytes() as usize
-                    + if cache_mode == CacheMode::Fp8KvFp16Dsa { 2 } else { 0 };
+                    + if cache_mode == CacheMode::Fp8KvFp16Dsa {
+                        2
+                    } else {
+                        0
+                    };
                 let idx_stride = idx_width * cache_mode.dsa_bytes() as usize;
                 attention.push(Some(AttnState {
                     q: gpu.zeros(config.num_attention_heads * config.head_dim)?,
-                    k: gpu.zeros(kv_width)?, v: gpu.zeros(kv_width)?,
+                    k: gpu.zeros(kv_width)?,
+                    v: gpu.zeros(kv_width)?,
                     out: gpu.zeros(config.num_attention_heads * config.head_dim)?,
-                    cache_k: gpu.zeros(context * kv_stride)?, cache_v: gpu.zeros(context * kv_stride)?,
+                    cache_k: gpu.zeros(context * kv_stride)?,
+                    cache_v: gpu.zeros(context * kv_stride)?,
                     idx_key: gpu.zeros(context * idx_stride)?,
                     idx_key_norm: gpu.zeros(idx_width)?,
                     idx_query_norm: gpu.zeros(hidden)?,
@@ -208,7 +227,9 @@ impl RequestState {
                     idx_scores: gpu.zeros(context)?,
                     idx_selected: gpu.zeros(config.dsa_top_k.max(1))?,
                 }));
-            } else { attention.push(None); }
+            } else {
+                attention.push(None);
+            }
         }
         Ok(Self {
             token_ids,
@@ -246,10 +267,14 @@ impl RequestState {
     // changing any pointers captured by the GDP/MoE segments.
     pub fn reserve(&mut self, gpu: &Gpu, needed: usize, limit: usize) -> Result<()> {
         ensure!(needed <= limit, "Mistral context exhausted");
-        if needed <= self.capacity { return Ok(()); }
+        if needed <= self.capacity {
+            return Ok(());
+        }
         // Keep aggregate allocation close to the scheduler's page budget when
         // several long sessions grow past a power-of-two boundary together.
-        let capacity = needed.max(self.capacity + self.capacity.min(16384)).min(limit);
+        let capacity = needed
+            .max(self.capacity + self.capacity.min(16384))
+            .min(limit);
         for attn in self.attention.iter_mut().flatten() {
             for store in [&mut attn.cache_k, &mut attn.cache_v, &mut attn.idx_key] {
                 let stride = store.len() / self.capacity;
@@ -266,29 +291,56 @@ impl RequestState {
     }
 
     pub(super) fn checkpoint(&self) -> Result<Checkpoint> {
-        let recurrent = self.gdp.iter().flatten().map(|state| -> Result<_> {
-            Ok([state.recurrent.try_clone()?, state.q_history.try_clone()?,
-                state.k_history.try_clone()?, state.v_history.try_clone()?])
-        }).collect::<Result<_>>()?;
-        Ok(Checkpoint { position: self.position, sand_window: self.sand_window.clone(), recurrent })
+        let recurrent = self
+            .gdp
+            .iter()
+            .flatten()
+            .map(|state| -> Result<_> {
+                Ok([
+                    state.recurrent.try_clone()?,
+                    state.q_history.try_clone()?,
+                    state.k_history.try_clone()?,
+                    state.v_history.try_clone()?,
+                ])
+            })
+            .collect::<Result<_>>()?;
+        Ok(Checkpoint {
+            position: self.position,
+            sand_window: self.sand_window.clone(),
+            recurrent,
+        })
     }
 
-    pub(super) fn fork(&self, gpu: &Gpu, weights: &Weights, context: usize, saved: &Checkpoint) -> Result<Self> {
-        ensure!(saved.position <= self.position && saved.position <= context, "stale Mistral prefix");
+    pub(super) fn fork(
+        &self,
+        gpu: &Gpu,
+        weights: &Weights,
+        context: usize,
+        saved: &Checkpoint,
+    ) -> Result<Self> {
+        ensure!(
+            saved.position <= self.position && saved.position <= context,
+            "stale Mistral prefix"
+        );
         let capacity = (saved.position + 1).next_multiple_of(4096).min(context);
         let mut out = Self::new(gpu, weights, capacity, self.cache_mode)?;
         out.position = saved.position;
         out.sand_window.clone_from(&saved.sand_window);
-        for ([state,q,k,v], target) in saved.recurrent.iter().zip(out.gdp.iter_mut().flatten()) {
+        for ([state, q, k, v], target) in saved.recurrent.iter().zip(out.gdp.iter_mut().flatten()) {
             gpu.copy(state, &mut target.recurrent)?;
             gpu.copy(q, &mut target.q_history)?;
             gpu.copy(k, &mut target.k_history)?;
             gpu.copy(v, &mut target.v_history)?;
         }
         for (source, target) in self.attention.iter().zip(out.attention.iter_mut()) {
-            let (Some(source), Some(target)) = (source, target.as_mut()) else { continue; };
-            for (src, dst) in [(&source.cache_k, &mut target.cache_k),
-                (&source.cache_v, &mut target.cache_v), (&source.idx_key, &mut target.idx_key)] {
+            let (Some(source), Some(target)) = (source, target.as_mut()) else {
+                continue;
+            };
+            for (src, dst) in [
+                (&source.cache_k, &mut target.cache_k),
+                (&source.cache_v, &mut target.cache_v),
+                (&source.idx_key, &mut target.idx_key),
+            ] {
                 let len = saved.position * (src.len() / self.capacity);
                 gpu.copy_view(&src.slice(..len), dst)?;
             }

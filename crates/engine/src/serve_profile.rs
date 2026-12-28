@@ -75,6 +75,7 @@ pub(crate) fn supports_board(device: &ampweave_cuda::DeviceInfo) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use crate::{Cli, Command};

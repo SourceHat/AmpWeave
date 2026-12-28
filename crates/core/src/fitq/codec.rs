@@ -56,7 +56,10 @@ impl Code {
         let tail = width % 256;
         let n = tail / v;
         ensure!(
-            width > 0 && width % 32 == 0 && tail % (4 * v) == 0 && (n == 0 || n * k >= l),
+            width > 0
+                && width.is_multiple_of(32)
+                && tail.is_multiple_of(4 * v)
+                && (n == 0 || n * k >= l),
             "invalid FITQ row width {width}"
         );
         Ok(width / 256 * self.words() + (n * k).div_ceil(32) + (n * f).div_ceil(8))
@@ -79,13 +82,13 @@ impl Code {
         let (v, l, k, f, sc, delta, _) = self.spec();
         let len = out.len() / v * k;
         let (ring, fine) = words.split_at(len.div_ceil(32));
-        if len % 32 != 0 && ring[ring.len() - 1] << (len % 32) != 0 {
+        if !len.is_multiple_of(32) && ring[ring.len() - 1] << (len % 32) != 0 {
             bail!("nonzero FITQ tail padding");
         }
         let fold = |x: u32| x.wrapping_sub(15 * ((x >> 4) & 0x0f0f0f0f));
         for (t, step) in out.chunks_exact_mut(v).enumerate() {
             let pos = ((t + 1) * k + len - l) % len;
-            let state = if len % 32 == 0 {
+            let state = if len.is_multiple_of(32) {
                 let j = pos / 32;
                 let pair = ((ring[j] as u64) << 32) | ring[(j + 1) % ring.len()] as u64;
                 ((pair << (pos % 32)) >> (64 - l)) as u32

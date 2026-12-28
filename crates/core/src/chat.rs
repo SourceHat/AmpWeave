@@ -408,7 +408,7 @@ impl ChatTokenizer {
                     .collect(),
                 special_count: archive
                     .unsigned("tokenizer.ggml.tekken_special_count")?
-                    .unwrap_or(1000) as u32,
+                    .unwrap_or(1000),
             }),
             literal_tokenizer: None,
             env,
@@ -774,7 +774,10 @@ impl ChatTokenizer {
         if let Some(tekken) = &self.tekken {
             return id < tekken.special_count;
         }
-        self.tokenizer.get_added_tokens_decoder().get(&id).is_some_and(|t| t.special)
+        self.tokenizer
+            .get_added_tokens_decoder()
+            .get(&id)
+            .is_some_and(|t| t.special)
     }
 
     pub fn decode_text(&self, ids: &[u32]) -> Result<String> {
@@ -973,11 +976,14 @@ mod reasoning_history_tests {
             reasoning_effort => "low", add_generation_prompt => true,
         })?;
         assert!(text.starts_with("<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"));
-        assert!(text.ends_with(concat!(
-            r#"[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]"#,
-            r#"[INST]check[/INST][THINK]plan[/THINK][TOOL_CALLS]lookup[ARGS]{"id": 3}"#,
-            "</s>[TOOL_RESULTS]found[/TOOL_RESULTS][THINK]"
-        )), "{text}");
+        assert!(
+            text.ends_with(concat!(
+                r#"[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]"#,
+                r#"[INST]check[/INST][THINK]plan[/THINK][TOOL_CALLS]lookup[ARGS]{"id": 3}"#,
+                "</s>[TOOL_RESULTS]found[/TOOL_RESULTS][THINK]"
+            )),
+            "{text}"
+        );
         Ok(())
     }
 
