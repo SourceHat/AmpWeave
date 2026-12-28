@@ -74,6 +74,7 @@ pub struct RequestState {
     pub attention: Vec<Option<AttnState>>,
     pub graphs: Vec<Option<CudaGraph>>,
     pub sand_window: Vec<u32>,
+    pub draft_position: usize,
     pub position: usize,
     pub capacity: usize,
     pub cache_mode: CacheMode,
@@ -97,7 +98,7 @@ impl RequestState {
                 .blocks
                 .iter()
                 .flat_map(|b| b.matrices.values())
-                .chain(weights.mtp.values())
+                .chain(weights.mtp.iter().flat_map(|b| b.matrices.values()))
                 .map(|m| m.input())
                 .max()
                 .unwrap_or(hidden)
@@ -110,7 +111,7 @@ impl RequestState {
                 .blocks
                 .iter()
                 .flat_map(|b| b.matrices.values())
-                .chain(weights.mtp.values())
+                .chain(weights.mtp.iter().flat_map(|b| b.matrices.values()))
                 .chain(std::iter::once(&weights.embedding))
                 .chain(std::iter::once(&weights.output))
                 .chain(
@@ -152,7 +153,7 @@ impl RequestState {
         let moe_main_out = gpu.zeros(hidden)?;
         let mut gdp = Vec::with_capacity(weights.blocks.len());
         let mut attention = Vec::with_capacity(weights.blocks.len());
-        for block in &weights.blocks {
+        for block in weights.blocks.iter().chain(weights.mtp.iter()) {
             if block.mixer != 'M' {
                 gdp.push(None);
             } else {
@@ -234,6 +235,7 @@ impl RequestState {
             attention,
             graphs: (0..weights.blocks.len()).map(|_| None).collect(),
             sand_window: Vec::new(),
+            draft_position: 0,
             position: 0,
             capacity: context,
             cache_mode,

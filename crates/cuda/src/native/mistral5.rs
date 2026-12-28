@@ -6,6 +6,8 @@
 
 #[path = "mistral5_prefill.rs"]
 mod prefill;
+#[path = "mistral5_mtp.rs"]
+mod mtp;
 
 use super::{Gpu, gguf::{PackedLinear, Q8Planes}, mistral5_device::RequestState};
 use ampweave_core::{
@@ -145,8 +147,7 @@ pub struct Weights {
     pub output_wide_read_device: CudaSlice<f32>,
     pub output_norm_device: CudaSlice<f32>,
     pub blocks: Vec<BlockWeights>,
-    pub mtp: BTreeMap<String, Matrix>,
-    pub mtp_vectors: BTreeMap<String, Vec<f32>>,
+    pub mtp: Option<BlockWeights>,
 }
 
 fn float_values(archive: &Archive, name: &str, ty: WeightType, bytes: usize) -> Result<Vec<f32>> {
@@ -261,14 +262,18 @@ impl Weights {
         let output_wide_read = load_vector(archive, "output_wide_read.weight")?;
         let output_norm = load_vector(archive, "output_norm.weight")?;
         let mut blocks = Vec::with_capacity(config.block_count);
-        for (index, mixer, routed_ffn) in
-            parse_pattern(&config.hybrid_layer_pattern, config.block_count)?
-        {
+        let mut mtp = None;
+        let mut pattern = parse_pattern(&config.hybrid_layer_pattern, config.block_count)?;
+        if config.nextn_predict_layers != 0 {
+            pattern.push((config.block_count, '*', true));
+        }
+        for (index, mixer, routed_ffn) in pattern {
             let mut matrices = BTreeMap::new();
             let mut vectors = BTreeMap::new();
             let mut expert_up = None;
             let mut expert_down = None;
-            let prefix = format!("blk.{index}.");
+            let draft = index == config.block_count;
+            let prefix = if draft { "mtp.".to_owned() } else { format!("blk.{index}.") };
             for (name, tensor) in archive
                 .tensors()
                 .iter()
@@ -324,7 +329,7 @@ impl Weights {
                 gpu.upload(&pointers)
             }).transpose()?;
             let expert_hidden = expert_up.as_ref().map(|bank| bank[0].output()).unwrap_or(0);
-            blocks.push(BlockWeights {
+            let block = BlockWeights {
                 index,
                 mixer,
                 routed_ffn,
@@ -336,20 +341,11 @@ impl Weights {
                 expert_up_ptrs,
                 expert_down_ptrs,
                 expert_hidden,
-            });
-        }
-        let mut mtp = BTreeMap::new();
-        let mut mtp_vectors = BTreeMap::new();
-        for (name, tensor) in archive
-            .tensors()
-            .iter()
-            .filter(|(n, _)| n.starts_with("mtp."))
-        {
-            let suffix = name.strip_prefix("mtp.").unwrap().to_owned();
-            if tensor.dimensions.len() == 1 {
-                mtp_vectors.insert(suffix, load_vector(archive, name)?);
+            };
+            if draft {
+                mtp = Some(block);
             } else {
-                mtp.insert(suffix, load_matrix(gpu, archive, name)?);
+                blocks.push(block);
             }
         }
         gpu.synchronize()?;
@@ -366,7 +362,6 @@ impl Weights {
             output_norm_device,
             blocks,
             mtp,
-            mtp_vectors,
         }))
     }
 }
@@ -460,6 +455,7 @@ pub struct Runner {
     graphs: bool,
     prefill: Option<prefill::Workspace>,
     chunked: bool,
+    mtp_enabled: bool,
 }
 
 #[cfg(test)]
@@ -512,7 +508,7 @@ impl Runner {
             .blocks
             .iter()
             .flat_map(|b| b.matrices.values())
-            .chain(weights.mtp.values())
+            .chain(weights.mtp.iter().flat_map(|b| b.matrices.values()))
             .filter_map(|m| match m {
                 Matrix::Dense(_, k, n, _) | Matrix::DenseF32(_, _, k, n, _) => Some(k * n),
                 Matrix::Packed(_) | Matrix::Planar(_) => None,
@@ -535,6 +531,7 @@ impl Runner {
             graphs: std::env::var("AMPWEAVE_MISTRAL_MOE_GRAPHS").as_deref() != Ok("0"),
             prefill: None,
             chunked: std::env::var("AMPWEAVE_MISTRAL_BATCH").as_deref() == Ok("1"),
+            mtp_enabled: false,
         })
     }
 
@@ -602,6 +599,10 @@ impl Runner {
         extra: Option<&CudaSlice<f32>>,
         routed: bool,
     ) -> Result<()> {
+        if b.index == self.weights.blocks.len() {
+            return self.gpu.mistral5_axpy(&mut device.residual, &device.projection, 1.,
+                self.weights.config.hidden_size);
+        }
         let write = self.device_vector(b, if routed || b.mixer == '-' {
             "ffn_write.weight"
         } else {
@@ -765,9 +766,14 @@ impl Runner {
         self.gpu.mistral5_rms_f32(&mut device.normalized, &device.moe_acc, up_norm, config.expert_latent_dim, config.rms_norm_eps)?;
         self.device_project(device, b.matrix("moe_up_proj.weight")?, DeviceInput::Normalized, config.expert_latent_dim)?;
         self.gpu.copy_view(&device.projection.slice(..config.hidden_size), &mut device.moe_main_out)?;
-        let shared_read = self.device_vector(b, "ffn_read.weight")?;
         let shared_norm = self.device_vector(b, "ffn_norm.weight")?;
-        self.gpu.mistral5_wide_read_rms(&mut device.normalized, &device.residual, shared_read, shared_norm, config.hidden_size, config.wide_residual_count, config.rms_norm_eps)?;
+        if b.index == self.weights.blocks.len() {
+            self.gpu.mistral5_rms_f32(&mut device.normalized, &device.residual, shared_norm,
+                config.hidden_size, config.rms_norm_eps)?;
+        } else {
+            let shared_read = self.device_vector(b, "ffn_read.weight")?;
+            self.gpu.mistral5_wide_read_rms(&mut device.normalized, &device.residual, shared_read, shared_norm, config.hidden_size, config.wide_residual_count, config.rms_norm_eps)?;
+        }
         self.device_project(device, b.matrix("ffn_up_shexp.weight")?, DeviceInput::Normalized, config.hidden_size)?;
         self.gpu.copy_view(&device.projection.slice(..shared_hidden), &mut device.moe_shared_hidden)?;
         self.gpu.mistral5_sqrelu(&mut device.moe_shared_hidden, shared_hidden, config.squared_relu_tanh_clamp_scale)?;
@@ -831,6 +837,11 @@ impl Runner {
         b: &BlockWeights,
     ) -> Result<()> {
         let config = &self.weights.config;
+        let position = if b.index == self.weights.blocks.len() {
+            device.draft_position
+        } else {
+            device.position
+        };
         let mut attn = device.attention[b.index].take().context("missing device attention state")?;
         let q_len = config.num_attention_heads * config.head_dim;
         let kv_len = config.num_key_value_heads * config.head_dim;
@@ -855,9 +866,9 @@ impl Runner {
         let kv_bytes = device.cache_mode.kv_bytes() as usize;
         let index_bytes = device.cache_mode.dsa_bytes() as usize;
         self.gpu.mistral5_kv_store(
-            &mut attn.cache_k, &mut attn.cache_v, &attn.k, &attn.v, device.position, kv_bytes,
+            &mut attn.cache_k, &mut attn.cache_v, &attn.k, &attn.v, position, kv_bytes,
         )?;
-        let length = device.position + 1;
+        let length = position + 1;
         if config.dsa_head_count > 0 {
             let idx_dim = config.dsa_head_dim;
             self.device_project(device, b.matrix("idx_wk.weight")?, DeviceInput::Normalized, config.hidden_size)?;
@@ -866,7 +877,7 @@ impl Runner {
             self.gpu.mistral5_layer_norm_f32(
                 &mut attn.idx_key_norm, &device.projection.slice(..idx_dim), idx_k_weight, idx_k_bias, 1e-6,
             )?;
-            self.gpu.mistral5_dsa_append(&mut attn.idx_key, &attn.idx_key_norm, device.position, index_bytes)?;
+            self.gpu.mistral5_dsa_append(&mut attn.idx_key, &attn.idx_key_norm, position, index_bytes)?;
 
         }
         let sparse = config.dsa_head_count > 0 && length > config.dsa_top_k;

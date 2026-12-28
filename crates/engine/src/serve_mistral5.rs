@@ -24,6 +24,9 @@ pub(super) struct Args {
     max_running: usize,
     #[arg(long, value_enum, default_value = "f16")]
     cache_mode: CacheArg,
+    /// Verify one embedded MTP proposal per eligible greedy decode step.
+    #[arg(long)]
+    mtp: bool,
     #[arg(long, default_value_t = 512)]
     idle_chunk: usize,
     #[arg(long, default_value_t = 256)]
@@ -151,7 +154,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 .map(|dir| ChatTokenizer::load_deepseek41_1214(dir))
                 .transpose()?
                 .map(Arc::new);
-            let model = Runner::load(
+            let mut model = Runner::load(
                 gpu,
                 &archive,
                 context,
@@ -161,6 +164,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 Some(chat.clone()),
                 donor,
             )?;
+            if args.mtp {
+                model.enable_mtp()?;
+            }
             metrics.report_startup(StartupStage::Warmup, None);
             worker::run(model, &chat, &[eos], scheduler, rx, metrics)
         },

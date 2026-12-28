@@ -89,10 +89,6 @@ unsafe extern "C" {
         n: i32,
         quant: i32,
     ) -> i32;
-    fn ampweave_gguf_dot_f32(
-        stream: Ptr, weight: *const u8, input: Const, output: *mut f32,
-        k: i32, n: i32, quant: i32,
-    ) -> i32;
     fn ampweave_gguf_q8_planes(
         stream: Ptr, src: Const, dst: Ptr, k: i32, n: i32,
     ) -> i32;
@@ -205,14 +201,6 @@ impl PackedLinear {
 
     pub fn output_size(&self) -> usize {
         self.n
-    }
-
-    pub fn apply_f32(&self, gpu: &Gpu, input: &impl DevicePtr<f32>, output: &mut CudaSlice<f32>) -> Result<()> {
-        ensure!(output.len() >= self.n);
-        status(unsafe { ampweave_gguf_dot_f32(
-            gpu.raw(), gpu.read(&self.blocks).cast(), gpu.read_view(input), gpu.write(output).cast(),
-            self.k.try_into()?, self.n.try_into()?, self.quant,
-        ) }, "FP32 GGUF projection")
     }
 
     pub(crate) fn q8_project_many(

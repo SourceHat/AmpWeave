@@ -1,64 +1,82 @@
-# Native Mistral 5
+# Mistral 5 Nano
 
-AmpWeave can load the embedded Mistral 5 Nano GGUF directly. The native path
-does not invoke another serving engine and does not contain host-specific GPU
-selection or Meshify policy.
+AmpWeave serves the hybrid Nano GGUF directly on CUDA. The server reads its
+Tekken tokenizer from the file. Use `--tokenizer-dir` only to override it with
+a matching external tokenizer. Build the native backend first (see the
+[serving guide](serving.md)).
 
 ```sh
-ampweave serve-mistral5 \
-  --model-file /srv/meshify/models/mistral5-nano/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-Q2_K.gguf \
-  --device GPU-<uuid> --max-context 524288 --kv-tokens 2230000 \
-  --max-running 5 --cache-mode fp8-kv-fp16-dsa \
-  --served-model-name mistral-5-nano --host 0.0.0.0 --port 8210
+AMPWEAVE_MISTRAL_BATCH=1 ampweave serve-mistral5 \
+  --model-file "$MODEL_FILE" --device "$GPU_UUID" \
+  --max-context 524288 --kv-tokens 1339904 --max-running 3 \
+  --cache-mode f16 --served-model-name mistral-5-nano \
+  --host 127.0.0.1 --port 8080
 ```
 
-Use `--cache-mode f16` and `--max-running 3` for the FP16 K/V profile. The
-tokenizer is read from the GGUF automatically; `--tokenizer-dir` is optional
-when an external tokenizer snapshot is preferred.
+For FP8 use `--cache-mode fp8-kv-fp16-dsa --kv-tokens 2229760 --max-running 5`.
+These are examples for the mixed Q8_0/MXFP4/Q2_K Nano artifact, not automatic
+memory sizing. The KV budget is shared, in multiples of 256 tokens. The two
+examples admit three and five concurrent requests respectively, with room for
+two and four full 524288-token histories by token budget. Shorter requests can
+share the remaining pages. Actual capacity also depends on weight, recurrent
+state, workspace and retained-prefix memory.
 
-The two Meshify profiles remain separate deployment records. Promotion requires
-direct greedy parity, vision and MTP checks, and the 16K/65K/490K plus five- or
-three-request concurrency probes. Until those checks are run on an admitted
-card, the profiles must not claim native qualification.
+`ampweave inspect-mistral5 --file "$MODEL_FILE"` reports the model shape,
+tensor inventory and auxiliary tensors. For the memory estimator, use
+`ampweave plan-mistral5-memory --file "$MODEL_FILE" --context 524288 --prefill-chunk 512`.
+The estimator's FP8 spelling is `fp8_kv_fp16_dsa`.
 
-The native executor now includes the Mistral DSA index path on the device:
-index-key layer normalization and cache append, per-token index scoring,
-parallel radix top-k selection, and sparse MQA over the selected positions.
-The routed path also keeps router top-k selection and expert weights on the GPU,
-and the expert kernels use device-side route parallelism. The MXFP4 expert-up
-kernel covers the complete expert hidden vector.
+## Execution
 
-The implementation still requires a fresh model qualification before promotion.
-The previous matched warm screen measured `28.31 tok/s` median against a
-`28.51 tok/s` native control, while the installed DwarfStar FP16 reference
-measured `47.71 tok/s` on its streaming probe. Direct greedy parity, long-context
-retrieval, vision/MTP, and the throughput target must be rerun with the current
-binary. The first-token route parity check now passes with eager CUDA MoE
-execution; full multi-token greedy parity, vision/MTP and the throughput target
-remain open, so the profiles stay unqualified.
+The GPU owns the wide residual streams, GDP convolution histories and recurrent
+state, sparse attention keys and values, router and experts. The server runs
+position-independent block groups as CUDA graphs. Greedy decoding returns a
+device-selected ID; sampling can request the final logits. There is no CPU
+inference fallback or dependency on another server.
 
-The current release reuses a request's token-ID device buffer and gathers the
-embedding directly into the normalized activation buffer. A direct GPU0 check
-measured 16.66 tok/s on a 64-token decode probe and 15.63 tok/s on a 128-token
-probe; these measurements do not beat the DwarfStar reference and are retained
-as diagnostics only.
+- FP8 stores finite E4M3 keys and values with FP16 row scales and keeps the DSA
+  index in FP16. FP16 and diagnostic FP32 caches use their native formats.
+- Chunked prefill batches projections, organizes expert assignments into
+  independent tiles, and enforces a separate causal attention boundary for
+  each row. Short tails and unsupported chunk shapes use the single-row GPU path.
+- A saved prefix retains the original append-only attention history and a copy
+  of the recurrent state. Each restored request gets a private writable history.
+- Set `AMPWEAVE_Q8_FAST=0` to compare the original packed Q8 projection, or
+  `AMPWEAVE_MISTRAL_MOE_GRAPHS=0` to compare eager CUDA execution.
 
-`AMPWEAVE_MMQ_FUSE_QKV=1` remains an unqualified diagnostic. On the same GPU0
-probe it measured 18.25 tok/s (64 tokens) and 17.23 tok/s (128 tokens), about
-10% above the default control, but a matched deterministic continuation
-diverged at character 84. It is not enabled in a profile.
+## Chat and experimental features
 
-MoE graph replay is experimental and opt-in through
-`AMPWEAVE_MISTRAL_MOE_GRAPHS=1`. It currently fails the route-state parity check;
-the eager CUDA tail is the correctness default until graph updates are fixed.
+`/v1/chat/completions` supports streaming, tool calls, tool-result continuation
+and separate reasoning and visible text. Use the tool call ID returned by the
+server in the following tool message. `reasoning_effort` accepts `low`, `high`
+or `max`; `none` omits the effort prefix. If the model opens a reasoning span
+itself, the stream parser still keeps it separate from the answer. A length
+finish can occur before the first visible token.
 
-## NemoSand experiment
+`--mtp` opts into one draft proposal on eligible greedy decode rows. The
+draft head uses its own attention history. Only a proposal that matches the
+target pick is committed, followed by a target bonus token. Check the
+`ampweave_draft_proposed_tokens_total` and
+`ampweave_draft_accepted_tokens_total` counters. This option is experimental;
+it does not change the sampling contract or imply a measured speedup.
 
-The experimental profiles `mistral5-nano-nemosand-fp8` and
-`mistral5-nano-nemosand-fp16` are installed as disabled qualification records.
-They accept the published sidecar metadata, token map, Q8_0 Engram file and
-M4-Sparse adapter directory through `--nemosand-meta`, `--nemosand-token-map`,
-`--nemosand-engram` and `--nemosand-adapter-dir`, with `true-hash` and
-`shuffled-hash` controls. The sidecar is read-only and adapter injection is
-opt-in; these profiles are experimental and unqualified until the donor
-tokenizer bridge, sidecar availability, greedy parity and benchmark checks pass.
+The experimental [NemoSand](https://github.com/RNA4219/NemoSand) M4-Sparse
+adapter is external to the engine. Supply all five inputs to `serve-mistral5`:
+
+```sh
+--nemosand-meta "$ADAPTER/ds41_engram_meta.json" \
+--nemosand-token-map "$ADAPTER/ds41_token_map.bin" \
+--nemosand-engram "$ENGRAM_FILE" \
+--nemosand-adapter-dir "$ADAPTER" \
+--nemosand-donor-tokenizer-dir "$DONOR_TOKENIZER"
+```
+
+Use the matching DeepSeek V4.1 Flash 1214 donor tokenizer and Q8_0 Engram
+table. The auxiliary lookup reads the selected rows only. Each request
+maintains its own eight-token suffix and clears it on control symbols.
+The folded adapter projects on the GPU and updates the third residual stream
+before block 1. `--nemosand-mode shuffled-hash` is the control for the default
+`true-hash`; use `--nemosand-seed` for reproducibility. Run
+`inspect-nemo-sand --meta PATH --token-map PATH --engram PATH --slot 0`
+to inspect row IDs without running inference. The adapter does not enable
+vision. Its performance and quality must be evaluated separately.

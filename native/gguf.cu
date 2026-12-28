@@ -45,7 +45,7 @@ __global__ void emulate_q8_1(const half* in, half* out, size_t count) {
 }
 
 template<int Type>
-__device__ float value_at(const uint8_t* packed, size_t i) {
+__device__ half value_at(const uint8_t* packed, size_t i) {
     const uint8_t* b = packed + (i / Layout<Type>::values) * Layout<Type>::bytes;
     const int j = i % Layout<Type>::values;
     float value;
@@ -99,13 +99,13 @@ __device__ float value_at(const uint8_t* packed, size_t i) {
         const int high = (b[128 + section * 32 + lane] >> (2 * quarter)) & 3;
         value = half_at(b, 208) * int8_t(b[192 + j / 16]) * (low + 16 * high - 32);
     }
-    return value;
+    return __float2half_rn(value);
 }
 
 template<int Type>
 __global__ void unpack(const uint8_t* weight, half* dense, size_t values) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < values) dense[i] = __float2half_rn(value_at<Type>(weight, i));
+    if (i < values) dense[i] = value_at<Type>(weight, i);
 }
 
 template<int Type>
@@ -114,7 +114,7 @@ __global__ void project(const uint8_t* packed, const half* input, float* output,
     const int t = threadIdx.x;
     float total = 0.f;
     for (int i = t; i < k; i += blockDim.x) {
-        total = fmaf(value_at<Type>(packed, first + i), __half2float(input[i]), total);
+        total = fmaf(__half2float(value_at<Type>(packed, first + i)), __half2float(input[i]), total);
     }
     for (int delta = 16; delta; delta /= 2)
         total += __shfl_xor_sync(0xffffffff, total, delta);
@@ -123,23 +123,6 @@ __global__ void project(const uint8_t* packed, const half* input, float* output,
     __syncthreads();
     if (t == 0) output[blockIdx.x] = warps[0] + warps[1] + warps[2] + warps[3];
 }
-
-template<int Type>
-__global__ void project_f32(const uint8_t* packed, const float* input, float* output, int k) {
-    const size_t first = size_t(blockIdx.x) * k;
-    const int t = threadIdx.x;
-    float total = 0.f;
-    for (int i = t; i < k; i += blockDim.x)
-        total = fmaf(value_at<Type>(packed, first + i), input[i], total);
-    for (int delta = 16; delta; delta /= 2)
-        total += __shfl_xor_sync(0xffffffff, total, delta);
-    __shared__ float warps[4];
-    if (t % 32 == 0) warps[t / 32] = total;
-    __syncthreads();
-    if (t == 0) output[blockIdx.x] = warps[0] + warps[1] + warps[2] + warps[3];
-}
-
-
 
 // Q2_K has eight 32-value sections per block. Each warp owns one section so
 // scale/min decoding is shared across the row reduction instead of repeated by
@@ -294,7 +277,7 @@ __global__ void project_q8_many(const uint8_t* w0, const uint8_t* w1,
     const int lane = threadIdx.x;
     float total = 0.f;
     for (int i = lane; i < k; i += blockDim.x)
-        total = fmaf(value_at<8>(packed, first + i), __half2float(input[i]), total);
+        total = fmaf(__half2float(value_at<8>(packed, first + i)), __half2float(input[i]), total);
     for (int delta = 16; delta; delta /= 2)
         total += __shfl_xor_sync(0xffffffff, total, delta);
     __shared__ float warps[4];
@@ -315,25 +298,6 @@ extern "C" int ampweave_gguf_q8_project_many(cudaStream_t stream,
         w0, w1, w2, o0, o1, o2, reinterpret_cast<const half*>(input), k, n0, n1, n2);
     return cudaPeekAtLastError();
 }
-
-extern "C" int ampweave_gguf_dot_f32(cudaStream_t stream, const uint8_t* packed,
-    const float* input, float* output, int k, int n, int type) {
-    if (!stream || !packed || !input || !output || k < 32 || n < 1) return cudaErrorInvalidValue;
-    switch (type) {
-        case 6: return project_f32<6><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        case 7: return project_f32<7><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        case 8: return project_f32<8><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        case 10: return project_f32<10><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        case 11: return project_f32<11><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        case 12: return project_f32<12><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        case 13: return project_f32<13><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        case 14: return project_f32<14><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        case 39: return project_f32<39><<<n, 128, 0, stream>>>(packed, input, output, k), cudaPeekAtLastError();
-        default: return cudaErrorNotSupported;
-    }
-}
-
-
 
 namespace {
 // For decode, put the eight int32 words of every Q8 group in separate
@@ -358,9 +322,12 @@ __global__ void q8_fast_quantize(const float* x, int8_t* q, float* scales, int g
     const float value = x[group * 32 + lane];
     float peak = fabsf(value);
     for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
-    const float inv = peak ? 127.f / peak : 0.f;
-    if (!lane) scales[group] = inv ? 1.f / inv : 0.f;
-    q[((lane >> 2) * groups + group)*4 + (lane & 3)] = int8_t(roundf(value * inv));
+    // Q8_1 rounds codes using the original scale, but stores that scale
+    // as FP16. The DP4A reduction itself accumulates in FP32.
+    const float scale = peak / 127.f;
+    if (!lane) scales[group] = __half2float(__float2half_rn(scale));
+    q[((lane >> 2) * groups + group)*4 + (lane & 3)] =
+        scale ? int8_t(roundf(value / scale)) : 0;
 }
 
 template<int Groups>
@@ -615,7 +582,7 @@ __global__ void vocab_gather(const uint8_t* w, const int* ids, Bf* out, int k, i
     const int row = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= k) return;
     const int id = ids[row];
-    const float value = id < 0 || id >= n ? 0.f : value_at<Type>(w, size_t(id) * k + j);
+    const float value = id < 0 || id >= n ? 0.f : __half2float(value_at<Type>(w, size_t(id) * k + j));
     out[size_t(row) * k + j] = __float2bfloat16_rn(value);
 }
 
@@ -650,7 +617,7 @@ __global__ void vocab_score(const uint8_t* w, const Bf* x, float* out, int k, in
     if (col >= n) return;
     float sums[Rows] = {};
     for (int j = lane; j < k; j += 32) {
-        const float v = value_at<Type>(w, size_t(col) * k + j);
+        const float v = __half2float(value_at<Type>(w, size_t(col) * k + j));
         #pragma unroll
         for (int r = 0; r < Rows; ++r)
             if (r < rows) sums[r] = fmaf(v, __bfloat162float(x[size_t(r) * k + j]), sums[r]);
@@ -764,8 +731,8 @@ __global__ void decode_gate(const uint8_t* bank, const Bf* input, const int* ids
         const Bf* x = input + size_t(row) * h;
         for (int j = lane; j < h; j += 32) {
             const float v = __half2float(__float2half_rn(__bfloat162float(x[j])));
-            a = fmaf(value_at<Type>(gate, j), v, a);
-            b = fmaf(value_at<Type>(up, j), v, b);
+            a = fmaf(__half2float(value_at<Type>(gate, j)), v, a);
+            b = fmaf(__half2float(value_at<Type>(up, j)), v, b);
         }
     }
     a = sum_warp(a);
@@ -789,7 +756,7 @@ __global__ void decode_down(const uint8_t* bank, const int* ids, DecodeScratch s
     } else {
         const half* x = s.mid + size_t(pair) * i;
         for (int j = lane; j < i; j += 32)
-            sum = fmaf(value_at<Type>(w, j), __half2float(x[j]), sum);
+            sum = fmaf(__half2float(value_at<Type>(w, j)), __half2float(x[j]), sum);
     }
     sum = sum_warp(sum);
     if (!lane) s.down[size_t(pair) * h + col] = sum;
@@ -991,7 +958,7 @@ __device__ __forceinline__ void unpack_four(const uint8_t* packed, size_t first,
         }
     } else {
         #pragma unroll
-        for (int v = 0; v < 4; ++v) value[v] = __float2half_rn(value_at<Type>(packed, first + v));
+        for (int v = 0; v < 4; ++v) value[v] = value_at<Type>(packed, first + v);
     }
     *reinterpret_cast<uint2*>(dest) = make_uint2(
         uint32_t(__half_as_ushort(value[0])) | (uint32_t(__half_as_ushort(value[1])) << 16),

@@ -486,6 +486,19 @@ impl Forward for ampweave_cuda::native::glm5::runner::Runner {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::mistral5::Runner {
+    fn draft_depth(&self) -> usize {
+        self.draft_depth()
+    }
+
+    fn score_with_draft(
+        &mut self,
+        batch: &Batch,
+        greedy_only: bool,
+        limits: &[usize],
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        self.score_with_draft(batch, greedy_only, limits)
+    }
+
     fn score(&mut self, batch: &Batch, greedy_only: bool) -> Result<Vec<(RequestId, ScoreRow)>> {
         self.score(batch, greedy_only)
     }
@@ -1933,7 +1946,6 @@ mod tests {
                     tool_dialect: crate::protocol::ToolDialect::Json,
                     hy4: None,
                     qwen_effort: None,
-                    output_format: crate::protocol::OutputFormat::Text,
                 }),
                 stop: StopFilter::default(),
                 choice: 0,
