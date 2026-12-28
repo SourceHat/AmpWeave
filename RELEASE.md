@@ -8,7 +8,7 @@ local qualification logs.
 ## Build
 
 - Source branch: `main`
-- Source commit: `f8ff214d601ec776472910c9603d5fa815c98d80`
+- Source commit: the immutable `v0.1.0` tag
 - CUDA toolkit: 13.1
 - Native targets: SM80 and SM120 kernels; SM86 engine compatibility
 - Rust toolchain: 1.97.1
