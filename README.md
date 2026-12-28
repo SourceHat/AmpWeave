@@ -103,6 +103,56 @@ generation use their dedicated endpoints documented in the serving guide.
 These are serving recipes, not claims about model quality. Pin weights,
 tokenizers, CUDA, engine commit, and GPU placement for reproducible results.
 
+## Prefill and decode measurements
+
+The table separates prompt processing from generation. **Prefill** is input
+token throughput for the stated prompt workload. **Decode** is generated-token
+throughput after the prompt is resident; concurrent values are aggregate across
+the listed requests. TTFT includes admission, scheduling, and prefill, so it is
+not interchangeable with either tok/s number.
+
+| Family / arm | Prefill workload | Prefill tok/s | Decode workload | Decode tok/s |
+| --- | --- | ---: | --- | ---: |
+| Qwen4 SM80 tuned preset | Cold 4,101 / 16,389-token prompts | 5,248 / 4,962 | Warm decode after a 32K prefix restore, 1 / 4 requests | 167.98 / 434.25 aggregate |
+| DeepSeek V4.1 Flash 1214 EXL3 2.5 | Uncached, 3 x 12,019-token prompts | 1,108 median | 3 x 192-token concurrent outputs | 106.5 aggregate |
+| Mistral 5 Nano FP16 | 16K / 65K / 490K prompts | 1,116 / 1,116 / 1,006 | Streaming generated-token rate | 57.08 |
+| Mistral 5 Nano FP8 K/V + FP16 DSA | 16K / 65K / 490K prompts | 1,035 / 1,024 / 923 | Streaming generated-token rate | 57.57 |
+
+These are configuration-specific measurements, not a cross-model ranking. The
+full receipts and workload definitions are in [`docs/deepseek-v41-performance.md`](docs/deepseek-v41-performance.md), [`docs/mistral5-native.md`](docs/mistral5-native.md), and [`docs/text-sampling.md`](docs/text-sampling.md).
+
+## How the speed was hill-climbed
+
+Optimization used paired A/B brackets with the checkpoint, GPU placement,
+driver, CUDA build, prompt, seed, cache geometry, and request schedule held
+constant. We changed one dispatch or scheduler choice at a time, warmed both
+arms, compared medians across repeated brackets, and checked logits, sampled
+tokens, draft decisions, HTTP behavior, and peak memory before promoting a
+candidate. A faster run that changed outputs, failed a long-context gate, or
+fell inside timing noise was rejected.
+
+The largest practical gains came from model-specific choices rather than a
+global fast-math switch. On Qwen4 SM80, selecting a 2,048-row idle prefill
+chunk instead of the former 512-row default moved a 4K cold prompt from 4,046
+to 5,640 tok/s (+39.2%) while preserving the following decode step. The final
+full-model projection and attention passes reached 5,248 tok/s at 4,101 tokens
+and 4,962 tok/s at 16,389 tokens. Warm graph replay raised one-request decode
+from 161.66 to 167.98 tok/s and four-request aggregate decode from 419.86 to
+434.25 tok/s with matching logits and draft decisions.
+
+DeepSeek's hill climb selected a three-card peer pipeline with 256-row mixed
+chunks and no resident projection bases: 1,108 tok/s uncached prefill and
+106.5 aggregate decode tok/s across three requests. Larger resident and
+non-pipelined arms were retained as negative controls. Mistral's native runner
+was measured separately in FP16 and FP8 K/V modes; the FP8 arm improved the
+streaming decode rate slightly but reduced long-prompt prefill, which is why
+both numbers remain visible instead of being collapsed into one winner.
+
+CUTLASS was screened the same way. The Qwen4 and Mistral changes were within
+noise, and the DeepSeek arm was slower; a Qwen Image reference attention path
+was faster by about 1.3% but changed the deterministic PNG. None of those
+arms met the parity gate, so the production dispatch stayed unchanged.
+
 ## Verification and release
 
 Run the CPU suite and build checks from a clean checkout:
@@ -121,7 +171,13 @@ generated from the tagged source tree.
 
 ## License
 
-AmpWeave source is Apache License 2.0 (`LICENSE`). Rust crates, CUDA helper
-projects, model weights, tokenizers, external launchers, and container base
-images retain their own licenses. See [`THIRD_PARTY.md`](THIRD_PARTY.md) and
-the upstream checkpoint documentation before redistribution.
+AmpWeave source is Apache License 2.0 (`LICENSE`). Apache-2.0 is intentional:
+it is an OSI-approved, permissive license that supports both self-hosted and
+commercial deployments while retaining an express patent grant. AGPL would add
+network-copyleft source-offer obligations for hosted modifications and should
+only be chosen if that policy is a deliberate product requirement. FSL-MIT is
+source-available during its delayed-conversion period, so it should not be
+presented as the license for an open-source engine release. Rust crates, CUDA
+helper projects, model weights, tokenizers, external launchers, and container
+base images retain their own licenses. See [`THIRD_PARTY.md`](THIRD_PARTY.md)
+and the upstream checkpoint documentation before redistribution.
