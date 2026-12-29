@@ -781,7 +781,9 @@ impl Scheduler {
         };
         ensure!(
             idle <= self.max_idle_chunk
-                && (standard.contains(&idle) || matches!(idle, 2048 | 4096))
+                && (standard.contains(&idle)
+                    || matches!(idle, 2048 | 4096)
+                    || idle == 1)
                 && supported_mixed,
             "unsupported prefill chunk"
         );
@@ -2853,6 +2855,7 @@ mod tests {
     fn qwen_prefill_still_takes_the_first_arrival() -> Result<()> {
         let now = Instant::now();
         let mut s = Scheduler::new(16, 8192, 2, 8192)?;
+        assert!(s.set_chunks(1, 128).is_ok());
         assert!(s.set_chunks(512, 64).is_err());
         assert!(s.set_chunks(2048, 256).is_err());
         assert!(s.set_mixed_prefill_target_ms(Some(200)).is_err());
