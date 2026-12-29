@@ -145,6 +145,7 @@ impl Bank {
         unsafe { ampweave_int8_moe_workspace(&shape) }
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn forward(
         &self,
         gpu: &Gpu,

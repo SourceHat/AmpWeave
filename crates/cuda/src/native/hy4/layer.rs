@@ -16,6 +16,7 @@ use cudarc::driver::CudaSlice;
 
 type Words = CudaSlice<u16>;
 
+#[expect(clippy::large_enum_variant)]
 enum FeedForward {
     Dense(DenseMlp),
     Routed { latent: LatentMlp, experts: Experts },

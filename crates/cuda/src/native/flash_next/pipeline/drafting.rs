@@ -296,38 +296,6 @@ impl<'a> CompactPanel<'a> {
     }
 }
 
-#[cfg(test)]
-mod compact_panel_tests {
-    use super::*;
-
-    #[test]
-    fn panels_keep_each_draft_and_its_peer_positions() {
-        let sampled = [12, 13, 20, 21, 22, 30, 31, 32, 40];
-        let mut remaining = CompactPanel {
-            first: 0,
-            sampled: &sampled,
-            peers: &[0, 1, 8],
-            ranges: &[(4, 2..5), (9, 5..8)],
-        };
-        let first = remaining.take(4).unwrap();
-        assert_eq!(first.sampled, &sampled[..2]);
-        assert_eq!(first.peers, [0, 1]);
-        assert!(first.ranges.is_empty());
-        let second = remaining.take(4).unwrap();
-        assert_eq!(
-            (second.first, second.sampled, second.ranges),
-            (2, &sampled[2..5], &[(4, 2..5)][..])
-        );
-        let third = remaining.take(4).unwrap();
-        assert_eq!(
-            (third.first, third.sampled, third.ranges),
-            (5, &sampled[5..], &[(9, 5..8)][..])
-        );
-        assert_eq!(third.peers, [8]);
-        assert!(remaining.take(4).is_none());
-    }
-}
-
 impl Head {
     #[allow(clippy::too_many_arguments)]
     fn compact_panel(
@@ -1237,4 +1205,36 @@ fn overlay(
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod compact_panel_tests {
+    use super::*;
+
+    #[test]
+    fn panels_keep_each_draft_and_its_peer_positions() {
+        let sampled = [12, 13, 20, 21, 22, 30, 31, 32, 40];
+        let mut remaining = CompactPanel {
+            first: 0,
+            sampled: &sampled,
+            peers: &[0, 1, 8],
+            ranges: &[(4, 2..5), (9, 5..8)],
+        };
+        let first = remaining.take(4).unwrap();
+        assert_eq!(first.sampled, &sampled[..2]);
+        assert_eq!(first.peers, [0, 1]);
+        assert!(first.ranges.is_empty());
+        let second = remaining.take(4).unwrap();
+        assert_eq!(
+            (second.first, second.sampled, second.ranges),
+            (2, &sampled[2..5], &[(4, 2..5)][..])
+        );
+        let third = remaining.take(4).unwrap();
+        assert_eq!(
+            (third.first, third.sampled, third.ranges),
+            (5, &sampled[5..], &[(9, 5..8)][..])
+        );
+        assert_eq!(third.peers, [8]);
+        assert!(remaining.take(4).is_none());
+    }
 }

@@ -95,6 +95,7 @@ impl AttentionBias<'_> {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn rms(
     g: &Gpu,
     src: Const,
@@ -175,6 +176,7 @@ pub(super) struct Routing<'a> {
 }
 
 impl Attention {
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn load(
         g: &Gpu,
         pack: &Checkpoint,

@@ -229,11 +229,13 @@ enum AttentionBlock {
     Sparse(Box<sparse::Block>),
 }
 
+#[expect(clippy::large_enum_variant)]
 enum FeedForwardBlock {
     Dense(FeedForward),
     Routed(Box<RoutedMlp>),
 }
 
+#[expect(clippy::large_enum_variant)]
 pub enum LayerState {
     Recurrent(State),
     Sparse(sparse::Cache),
@@ -269,6 +271,7 @@ enum AttentionScratch {
     Sparse(Box<sparse::Workspace>),
 }
 
+#[expect(clippy::large_enum_variant)]
 enum MlpScratch {
     Dense(FfnScratch),
     Routed(moe::Workspace),

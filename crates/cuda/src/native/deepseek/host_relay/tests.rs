@@ -27,7 +27,7 @@ fn run(fixture: &Path, site: &mut &'static str) -> Result<Value> {
     let mut inputs = Vec::new();
     let mut reference = Vec::new();
     for (case, (rows, mixer)) in cases.into_iter().cycle().take(2 * cases.len()).enumerate() {
-        let word = |i: usize| (i as u32).wrapping_mul(0x85eb_ca6b) ^ (case as u32 + 3) * 131_071;
+        let word = |i: usize| (i as u32).wrapping_mul(0x85eb_ca6b) ^ ((case as u32 + 3) * 131_071);
         let hidden = (0..rows * layout.stream_width())
             .map(|i| word(i) as u16)
             .collect::<Vec<_>>();

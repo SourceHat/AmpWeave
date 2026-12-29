@@ -254,7 +254,6 @@ impl Convolution {
             channels: self.output,
             height: self.spatial.extent(s.height)?,
             width: self.spatial.extent(s.width)?,
-            ..s
         };
         let mut output = result.allocate(g)?;
         let args = ConvCall {

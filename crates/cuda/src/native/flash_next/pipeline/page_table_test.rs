@@ -11,7 +11,7 @@ fn probe() -> Result<Value> {
     let layout = DecoderLayout::read(&dir)?;
     let spec = layout.index;
     let start = (spec.group * spec.blocks).next_multiple_of(PAGE) + PAGE;
-    let n = start / PAGE as usize;
+    let n = start / PAGE;
     let pool = (n + 3) * PAGE;
     let limits = Limits {
         context: start + PAGE,

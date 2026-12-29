@@ -222,7 +222,7 @@ fn main() -> Result<()> {
     let scores = first
         .iter()
         .map(|v| {
-            let mut top = v.iter().copied().collect::<Vec<_>>();
+            let mut top = v.to_vec();
             top.sort_unstable_by(|a, b| b.total_cmp(a));
             let (best, next, tail) = (
                 *top.first().context("no scores")?,

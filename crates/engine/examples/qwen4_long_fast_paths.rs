@@ -67,11 +67,9 @@ fn words(scores: Vec<(RequestId, Vec<f32>)>) -> Result<Vec<u32>> {
     Ok(out)
 }
 
-fn draft(
-    model: &mut Serving,
-    suffix: &[u32],
-    lanes: usize,
-) -> Result<(Vec<(Vec<u32>, usize)>, f64)> {
+type DraftRows = Vec<(Vec<u32>, usize)>;
+
+fn draft(model: &mut Serving, suffix: &[u32], lanes: usize) -> Result<(DraftRows, f64)> {
     restore(model, lanes)?;
     // Start the restored request with an ordinary token to rebuild draft carry.
     let initial = (0..lanes)

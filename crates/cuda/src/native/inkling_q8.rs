@@ -838,6 +838,7 @@ impl AttentionScratch {
         self.attend_selected(gpu, cache, query, output, q_heads, selection, None, None)
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(in crate::native) fn attend_selected(
         &mut self,
         gpu: &Gpu,

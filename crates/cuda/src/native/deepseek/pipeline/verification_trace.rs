@@ -313,12 +313,12 @@ fn check_parallel_verification() -> Result<()> {
     for pos in [
         65, 126, 199, 251, 286, 511, 1023, 2047, 2050, 2561, 2813, 3073, 4093,
     ] {
-        for slot in 0..2 {
+        for (slot, page) in pages.iter().enumerate() {
             p.reset(slot)?;
             let mut at = 0;
             while at < pos {
                 let count = (pos - at).min(256);
-                let mut s = segment(&ids, &pages[slot], lookback, slot, at, count);
+                let mut s = segment(&ids, page, lookback, slot, at, count);
                 s.score = false;
                 p.forward_impl(&[s], None, false)?;
                 at += count;
@@ -347,16 +347,15 @@ fn check_parallel_verification() -> Result<()> {
                     .count();
                 let first = mismatch.map(|i| {
                     let mut start = i / stride * stride;
-                    let mut idx = i / stride * sizes.len();
+                    let base = i / stride * sizes.len();
                     if i >= nl * stride {
                         return (nl * sizes.len(), nl * stride, seq.len() - nl * stride);
                     }
-                    for &width in &sizes {
+                    for (index, &width) in sizes.iter().enumerate() {
                         if start + width > i {
-                            return (idx, start, width);
+                            return (base + index, start, width);
                         }
                         start += width;
-                        idx += 1;
                     }
                     unreachable!()
                 });

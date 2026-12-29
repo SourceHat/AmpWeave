@@ -84,8 +84,8 @@ impl Bank {
             m.meta.a8_block_size == Some(128)
                 && k > 0
                 && n > 0
-                && k % 128 == 0
-                && n % 128 == 0
+                && k.is_multiple_of(128)
+                && n.is_multiple_of(128)
                 && k <= 65536
                 && n <= 262144
                 && !keys.is_empty(),
@@ -213,7 +213,7 @@ impl Linear {
     }
     pub(super) fn groups(self, groups: usize) -> Result<Vec<Self>> {
         ensure!(
-            groups > 0 && self.n % groups == 0 && (self.n / groups) % 128 == 0,
+            groups > 0 && self.n.is_multiple_of(groups) && (self.n / groups).is_multiple_of(128),
             "FITQ group cuts output rotation"
         );
         let n = self.n / groups;

@@ -580,6 +580,7 @@ impl CompressedChunk {
 
     /// The scheduler supplies one physical slot for each completed logical
     /// row. Both cache planes receive the same rows and group positions.
+    #[expect(clippy::too_many_arguments)]
     pub fn publish(
         &self,
         gpu: &Gpu,

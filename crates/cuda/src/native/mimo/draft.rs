@@ -237,6 +237,7 @@ impl Head {
         self.block.cache(gpu, 0)
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn forward<'a>(
         &self,
         gpu: &Gpu,

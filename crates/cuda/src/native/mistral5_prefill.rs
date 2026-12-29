@@ -291,6 +291,7 @@ impl Workspace {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn read(
         g: &Gpu,
         c: &Config,

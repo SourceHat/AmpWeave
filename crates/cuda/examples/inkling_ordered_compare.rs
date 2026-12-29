@@ -104,6 +104,7 @@ impl Fixture {
         Ok((result, ms))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn decode(
         &self,
         runner: &mut InklingRunner,

@@ -277,6 +277,7 @@ impl Ops<'_> {
         self.norm_heads(src, weight, (width, 1), eps, None)
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn l2_clip(
         &self,
         src: &Tensor,
@@ -408,7 +409,7 @@ impl Ops<'_> {
         let g = self.0;
         let n = partial.len();
         ensure!(
-            n % width == 0
+            n.is_multiple_of(width)
                 && saved.len() < 16
                 && saved.iter().all(|t| t.len() == n)
                 && (index + 1) * width <= query.len(),
@@ -438,6 +439,7 @@ impl Ops<'_> {
         Ok(z.into())
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn conv(
         &self,
         x: &Tensor,

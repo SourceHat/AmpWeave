@@ -21,9 +21,11 @@ fn run() -> Result<usize> {
     const W: usize = 8192;
     const N: usize = 72;
     let f = |i: usize| ((i * 271 % 509) as f32 - 254.) / 1024.;
-    let h = |i: usize| 0x2400 + ((i * 193 % 1537) as u16) | if i % 2 == 0 { 0x8000 } else { 0 };
+    let h = |i: usize| {
+        (0x2400 + ((i * 193 % 1537) as u16)) | if i.is_multiple_of(2) { 0x8000 } else { 0 }
+    };
     let conv = (0..W * 4)
-        .map(|i| 0x3b00 + ((i * 31 % 247) as u16) | if i % 7 == 0 { 0x8000 } else { 0 })
+        .map(|i| (0x3b00 + ((i * 31 % 247) as u16)) | if i % 7 == 0 { 0x8000 } else { 0 })
         .collect::<Vec<_>>();
     let coeff = Weights::upload(
         &gpu,

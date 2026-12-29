@@ -16,6 +16,7 @@ pub struct Limits {
     pub draft: bool,
 }
 
+#[expect(clippy::large_enum_variant)]
 enum CacheSet {
     Global(Cache),
     Local(Vec<Cache>),

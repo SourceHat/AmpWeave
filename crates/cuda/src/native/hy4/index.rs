@@ -401,6 +401,7 @@ impl CompressedIndexer {
     /// Stage an append, keeping unfinished groups separate until commit.
     /// Completed trial groups are safe to write because later queries cannot
     /// read beyond their own committed or explicitly staged causal boundary.
+    #[expect(clippy::too_many_arguments)]
     pub fn stage<'a, 'w>(
         &self,
         g: &'a Gpu,
@@ -424,6 +425,7 @@ impl CompressedIndexer {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn stage_lanes<'a, 'w>(
         &self,
         g: &'a Gpu,

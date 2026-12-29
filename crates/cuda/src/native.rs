@@ -794,6 +794,7 @@ impl Gpu {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn mistral5_wide_read_rms(
         &self,
         out: &mut CudaSlice<f32>,
@@ -822,6 +823,7 @@ impl Gpu {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn mistral5_wide_write(
         &self,
         residual: &mut CudaSlice<f32>,
@@ -953,6 +955,7 @@ impl Gpu {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn mistral5_mxfp4_expert_up(
         &self,
         out: &mut CudaSlice<f32>,
@@ -967,7 +970,7 @@ impl Gpu {
         ensure!(
             out.len() >= top * intermediate
                 && latent.len() >= latent_dim
-                && ids.len() >= 1
+                && !ids.is_empty()
                 && experts.len() >= top
         );
         status(
@@ -988,6 +991,7 @@ impl Gpu {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn mistral5_q2k_expert_down(
         &self,
         out: &mut CudaSlice<f32>,
@@ -1002,7 +1006,7 @@ impl Gpu {
         ensure!(
             out.len() >= latent_dim
                 && hidden.len() >= top * intermediate
-                && ids.len() >= 1
+                && !ids.is_empty()
                 && experts.len() >= top
                 && weights.len() >= top
         );
@@ -1024,6 +1028,7 @@ impl Gpu {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn mistral5_router_topk(
         &self,
         logits: &CudaSlice<f32>,
@@ -1083,6 +1088,7 @@ impl Gpu {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn mistral5_mqa(
         &self,
         out: &mut CudaSlice<f32>,
@@ -1171,6 +1177,7 @@ impl Gpu {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn mistral5_dsa_scores(
         &self,
         scores: &mut CudaSlice<f32>,
@@ -1294,6 +1301,7 @@ impl Gpu {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn mistral5_gdp_scan(
         &self,
         out: &mut CudaSlice<f32>,

@@ -468,6 +468,7 @@ impl Pipeline {
 
     /// Select the faster idle prefill workspace when it fits at the existing prefix quota.
     /// With automatic KV sizing, `limits.pool` is the minimum pool and `active` is the slot cap.
+    #[expect(clippy::too_many_arguments)]
     pub fn load_for_serving_tuned(
         dir: &Path,
         devices: &[String],
@@ -1557,6 +1558,7 @@ impl Rank {
         self.gpu.synchronize()
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn load(
         mut gpu: Gpu,
         dir: &Path,

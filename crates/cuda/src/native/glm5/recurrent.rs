@@ -102,7 +102,7 @@ impl Block {
                 "v_conv1d.bias"
             ]
             .iter()
-            .all(|s| !a.tensors.contains_key(&key(*s))),
+            .all(|s| !a.tensors.contains_key(&key(s))),
             "unsupported GLM5 convolution bias"
         );
         let weights = qwen_gdn::Weights::upload_kda(

@@ -132,7 +132,7 @@ mod tests {
                 } else {
                     i.saturating_sub(window)..(i + window + 1).min(rows)
                 };
-                for head in 0..qh {
+                for (head, &sink_bits) in source_sink.iter().enumerate() {
                     let query = (i * qh + head) * WIDTH;
                     let key_head = head / (qh / kvh);
                     let weights = valid
@@ -140,7 +140,7 @@ mod tests {
                         .map(|j| {
                             let key = (j * kvh + key_head) * WIDTH;
                             let bias = if window != 0 && j == 0 {
-                                unpack(source_sink[head])
+                                unpack(sink_bits)
                             } else {
                                 0.
                             };

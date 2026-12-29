@@ -336,6 +336,7 @@ impl LatentPages {
     }
 
     /// Keep sparse indexer results device-resident as they enter MLA.
+    #[expect(clippy::too_many_arguments)]
     pub fn attend_indexed(
         &self,
         gpu: &Gpu,
@@ -382,6 +383,7 @@ impl LatentPages {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn attend_indexed_uploaded(
         &self,
         gpu: &Gpu,

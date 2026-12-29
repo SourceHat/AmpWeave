@@ -409,10 +409,8 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-fn authorized(s: &Http, headers: &HeaderMap) -> Result<(), Response> {
-    auth(s.key.as_ref(), headers)
-        .then_some(())
-        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Invalid API token"))
+fn auth_error(s: &Http, headers: &HeaderMap) -> Option<Response> {
+    (!auth(s.key.as_ref(), headers)).then(|| error(StatusCode::UNAUTHORIZED, "Invalid API token"))
 }
 
 async fn ready(State(s): State<Arc<Http>>) -> StatusCode {
@@ -453,7 +451,7 @@ async fn health(State(s): State<Arc<Http>>) -> Response {
 }
 
 async fn metrics(State(s): State<Arc<Http>>, headers: HeaderMap) -> Response {
-    if let Err(response) = authorized(&s, &headers) {
+    if let Some(response) = auth_error(&s, &headers) {
         return response;
     }
     let mut out = Prometheus::new(s.ready());
@@ -470,7 +468,7 @@ async fn metrics(State(s): State<Arc<Http>>, headers: HeaderMap) -> Response {
 }
 
 async fn models(State(s): State<Arc<Http>>, headers: HeaderMap) -> Response {
-    if let Err(response) = authorized(&s, &headers) {
+    if let Some(response) = auth_error(&s, &headers) {
         return response;
     }
     let mut capabilities = Vec::new();
@@ -488,7 +486,7 @@ async fn submit(
     headers: HeaderMap,
     data: Result<Json<Input>, JsonRejection>,
 ) -> Response {
-    if let Err(response) = authorized(&s, &headers) {
+    if let Some(response) = auth_error(&s, &headers) {
         return response;
     }
     let Ok(Json(value)) = data else {
@@ -545,7 +543,7 @@ async fn submit(
 }
 
 async fn job(State(s): State<Arc<Http>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if let Err(response) = authorized(&s, &headers) {
+    if let Some(response) = auth_error(&s, &headers) {
         return response;
     }
     match s
@@ -566,7 +564,7 @@ async fn content(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(response) = authorized(&s, &headers) {
+    if let Some(response) = auth_error(&s, &headers) {
         return response;
     }
     match s
@@ -592,7 +590,7 @@ async fn cancel(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(response) = authorized(&s, &headers) {
+    if let Some(response) = auth_error(&s, &headers) {
         return response;
     }
     let mut current = s.control.current.lock().unwrap();
@@ -608,7 +606,7 @@ async fn cancel(
 }
 
 async fn drain(State(s): State<Arc<Http>>, headers: HeaderMap) -> Response {
-    if let Err(response) = authorized(&s, &headers) {
+    if let Some(response) = auth_error(&s, &headers) {
         return response;
     }
     s.control.draining.store(true, Ordering::Release);

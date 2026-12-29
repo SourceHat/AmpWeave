@@ -112,6 +112,7 @@ impl StreamAttention {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn apply(
         &self,
         g: &Gpu,
@@ -248,6 +249,7 @@ impl AvBlock {
         Ok([input, fast, wide])
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         g: &Gpu,

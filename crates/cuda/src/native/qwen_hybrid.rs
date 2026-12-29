@@ -212,6 +212,7 @@ struct Layer {
 }
 
 impl Layer {
+    #[expect(clippy::too_many_arguments)]
     fn forward(
         &self,
         gpu: &Gpu,

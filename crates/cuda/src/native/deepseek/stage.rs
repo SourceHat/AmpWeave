@@ -760,6 +760,7 @@ impl Stage {
 
     /// Execute an already admitted batch with no speculative rows. A caller
     /// can inject Engram updates ahead of the relevant layer.
+    #[expect(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         gpu: &Gpu,

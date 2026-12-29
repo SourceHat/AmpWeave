@@ -60,6 +60,7 @@ impl Head {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn forward(
         &self,
         g: &Gpu,
@@ -90,7 +91,7 @@ impl Head {
             "LTX output rows differ from the latent grid"
         );
         ensure!(
-            embedded.len() > 0 && embedded.len().is_multiple_of(width),
+            !embedded.is_empty() && embedded.len().is_multiple_of(width),
             "wrong LTX output timestep width"
         );
         let tile_rows = (work.hidden.len() / width).min(rows);
@@ -179,6 +180,7 @@ impl LatentEgress {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         g: &Gpu,

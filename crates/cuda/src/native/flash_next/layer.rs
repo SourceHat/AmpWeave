@@ -192,6 +192,7 @@ impl Workspace {
     }
 }
 
+#[expect(clippy::large_enum_variant)]
 enum AttentionWorkspace {
     Full {
         projections: Projections,
@@ -526,6 +527,7 @@ impl Layer {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         gpu: &Gpu,
@@ -548,6 +550,7 @@ impl Layer {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn forward_observed(
         &self,
         gpu: &Gpu,
@@ -617,6 +620,7 @@ impl Layer {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn cache_only(
         &self,
         gpu: &Gpu,

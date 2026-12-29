@@ -3,7 +3,6 @@ use ampweave_core::{ampweave::PAGE, scheduler::PageIds};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
-    mem,
     ops::Range,
     rc::Rc,
 };
@@ -156,12 +155,10 @@ impl CheckedPages {
         if capacity <= referenced.saturating_mul(4) {
             let mut owners = vec![None; capacity];
             validate_pages(&self.pages, |physical, owner| {
-                Ok(mem::replace(
-                    owners
-                        .get_mut(physical as usize)
-                        .context("Flash Next page outside the KV pool")?,
-                    Some(owner),
-                ))
+                Ok(owners
+                    .get_mut(physical as usize)
+                    .context("Flash Next page outside the KV pool")?
+                    .replace(owner))
             })
         } else {
             let mut owners = HashMap::with_capacity(referenced);

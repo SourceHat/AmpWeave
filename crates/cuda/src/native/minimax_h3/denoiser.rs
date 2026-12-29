@@ -387,6 +387,7 @@ struct Projection {
     n: usize,
 }
 
+#[expect(clippy::large_enum_variant)]
 enum Base {
     Packed(convrot::Matrix),
     Dense(Words),

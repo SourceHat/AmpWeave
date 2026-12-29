@@ -248,7 +248,7 @@ fn load_norm(
 
 fn norm(gpu: &Gpu, x: &Bf, g: &Bf, silu: bool) -> Result<Bf> {
     ensure!(
-        g.len() > 0 && x.len() > 0 && x.len().is_multiple_of(g.len()),
+        !g.is_empty() && !x.is_empty() && x.len().is_multiple_of(g.len()),
         "invalid Qwen Image VAE normalization input"
     );
     let mut out = unsafe { gpu.overwritten(x.len())? };

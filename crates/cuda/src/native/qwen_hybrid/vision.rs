@@ -169,9 +169,7 @@ impl Projection {
                 output,
             )
         };
-        let bias_name = if layout.dense.contains(name) {
-            name.to_owned()
-        } else if layout.projections.contains_key(name) {
+        let bias_name = if layout.dense.contains(name) || layout.projections.contains_key(name) {
             name.to_owned()
         } else {
             let prefix = name

@@ -342,7 +342,7 @@ pub(super) const IMAGE_MEAN: [f32; CHANNELS] = [
 ];
 pub(super) const IMAGE_STD: [f32; CHANNELS] = [
     1.2223774, 1.2767264, 1.6831775, 1.7549455, 1.5636216, 2.1941435, 0.9653138, 1.0569886,
-    0.8419489, 0.7729953, 1.8955938, 0.94684184, 0.79968095, 0.449889, 0.71973997, 0.6936293,
+    0.8419489, 0.7729953, 1.8955938, 0.94684184, 0.79968095, 0.449889, 0.719_74, 0.6936293,
     2.961095, 2.76942, 3.0496185, 2.1088054, 3.2762263, 3.1627357, 2.2816813, 2.6127844,
 ];
 
@@ -528,10 +528,10 @@ impl VisualVae {
         let image = ..image_rows * width;
         normalize(
             g,
-            &s.state.slice(image.clone()),
+            &s.state.slice(image),
             &self.norm,
             Some(&self.bias),
-            &mut s.norm.slice_mut(image.clone()),
+            &mut s.norm.slice_mut(image),
         )?;
         self.output
             .forward(g, &s.norm.slice(image), &mut s.patches, &mut s.blas)

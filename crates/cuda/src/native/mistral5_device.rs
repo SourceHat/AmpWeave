@@ -171,10 +171,10 @@ impl RequestState {
                 let block = &weights.blocks[block_index];
                 let dense_control = |name: &str| -> Result<CudaSlice<f32>> {
                     let values = block.matrix(name)?.dense_f32(gpu)?;
-                    Ok(gpu.upload(&values)?)
+                    gpu.upload(&values)
                 };
                 let vector_control =
-                    |name: &str| -> Result<CudaSlice<f32>> { Ok(gpu.upload(block.vector(name)?)?) };
+                    |name: &str| -> Result<CudaSlice<f32>> { gpu.upload(block.vector(name)?) };
                 ensure!(context > 0);
                 gdp.push(Some(GdpState {
                     recurrent: gpu.zeros(

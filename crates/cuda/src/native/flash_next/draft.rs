@@ -225,6 +225,7 @@ impl Draft {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         gpu: &Gpu,
@@ -290,6 +291,7 @@ impl Draft {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn forward_prepared(
         &self,
         gpu: &Gpu,
@@ -312,6 +314,7 @@ impl Draft {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn forward_observed(
         &self,
         gpu: &Gpu,

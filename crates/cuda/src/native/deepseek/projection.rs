@@ -525,7 +525,7 @@ impl PackedIndexLayer {
         writes: &[Option<CacheWrite>],
     ) -> Result<()> {
         if writes.is_empty() {
-            ensure!(latent.len() == 0, "unexpected DeepSeek latent rows");
+            ensure!(latent.is_empty(), "unexpected DeepSeek latent rows");
             return Ok(());
         }
         let keys = self.project_keys(gpu, work, latent)?;

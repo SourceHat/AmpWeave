@@ -46,12 +46,8 @@ fn exercise(model: &Path, site: &mut &'static str) -> Result<Value> {
         .into_iter()
         .enumerate()
     {
-        let values = (0..words)
-            .map(|i| {
-                (i as i32)
-                    .wrapping_mul(0x5b82_70a1)
-                    .wrapping_add(73 * seed as i32)
-            })
+        let values = (0i32..words)
+            .map(|i| i.wrapping_mul(0x5b82_70a1).wrapping_add(73 * seed as i32))
             .collect::<Vec<_>>();
         let data = source.upload(&values)?;
         let wire = mirror::Payload::capture(&source, &data, true)?;

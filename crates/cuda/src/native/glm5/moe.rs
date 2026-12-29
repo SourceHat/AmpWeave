@@ -31,7 +31,7 @@ pub enum DraftExpertPrecision {
     #[default]
     Original,
     Int8,
-    #[doc(hidden)]
+    /// Load both representations for numerical comparison.
     Compare,
 }
 

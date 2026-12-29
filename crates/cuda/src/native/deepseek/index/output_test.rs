@@ -62,10 +62,7 @@ fn compare(
     ensure!(gpu.download(slots.slots())? == reference);
     ensure!(gpu.download(&logical)? == gpu.download(both.logical())?);
     if width < top {
-        ensure!(
-            reference.iter().any(|&p| p == -1),
-            "missing short-context padding"
-        );
+        ensure!(reference.contains(&-1), "missing short-context padding");
     }
     for direct in [false, true] {
         let copy = slots.export(gpu, direct)?;

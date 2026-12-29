@@ -560,6 +560,7 @@ impl Runner {
         Ok(pool)
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn load(
         gpu: Gpu,
         archive: &Archive,

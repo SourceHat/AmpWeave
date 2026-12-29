@@ -382,6 +382,7 @@ impl Head {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn collect<T: DeviceRepr>(
         &mut self,
         gpu: &Gpu,
@@ -495,7 +496,8 @@ impl Head {
             let group: Vec<_> = owners
                 .iter()
                 .enumerate()
-                .filter_map(|(o, &owner)| (i == owner).then(|| &a[o * w..(o + 1) * w]))
+                .filter(|&(_, &owner)| i == owner)
+                .map(|(o, _)| &a[o * w..(o + 1) * w])
                 .collect();
             ensure!(!group.is_empty(), "Clef question has no options");
             let mut weights = group

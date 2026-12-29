@@ -80,6 +80,7 @@ impl Trunk {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn forward(
         &self,
         g: &Gpu,

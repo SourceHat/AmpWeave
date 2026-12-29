@@ -120,8 +120,8 @@ impl Fixture {
                 let w = (score - peak).exp();
                 denom += w;
                 let begin = (pos * self.kv + group) * VALUE;
-                for i in 0..VALUE {
-                    weighted[i] += self.values[begin + i] * w;
+                for (i, value) in weighted.iter_mut().enumerate() {
+                    *value += self.values[begin + i] * w;
                 }
             }
             for i in 0..VALUE {

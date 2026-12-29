@@ -555,6 +555,7 @@ impl Block {
         self.forward_observed(gpu, w, cache, x, y, batch, |_, _, _| Ok(()))
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn forward_observed(
         &self,
         gpu: &Gpu,

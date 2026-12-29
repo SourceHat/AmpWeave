@@ -178,7 +178,7 @@ impl PackedLinear {
         ensure!(
             rows > 0
                 && rows <= input.len() / spec.input
-                && columns.len() > 0
+                && !columns.is_empty()
                 && columns.end <= spec.output
                 && columns.start.is_multiple_of(128)
                 && columns.end.is_multiple_of(128)

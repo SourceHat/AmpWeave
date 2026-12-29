@@ -60,10 +60,11 @@ fn fitted_pool(minimum: usize, limit: Option<usize>, pages: u64) -> Result<Cache
 #[cfg(test)]
 #[test]
 fn automatic_pool_grows_beyond_the_floor_and_respects_whole_pages() -> Result<()> {
-    let limit = Some(ampweave_core::scheduler::MAX_PAGED_KV_TOKENS);
+    let max = ampweave_core::scheduler::MAX_PAGED_KV_TOKENS;
+    let limit = Some(max);
     assert_eq!(fitted_pool(524288, limit, 6144)?.tokens(), 1572864);
     assert_eq!(fitted_pool(PAGE, Some(2 * PAGE - 1), 8)?.tokens(), PAGE);
-    assert_eq!(fitted_pool(PAGE, limit, u64::MAX)?.tokens(), limit.unwrap());
+    assert_eq!(fitted_pool(PAGE, limit, u64::MAX)?.tokens(), max);
     assert!(fitted_pool(524288, limit, 2047).is_err());
     Ok(())
 }
@@ -261,6 +262,7 @@ impl Pipeline {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn load_prepared_observed(
         devices: &[String],
         checkpoint: Checkpoint,

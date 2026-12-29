@@ -20,11 +20,13 @@ use ampweave_core::mimo::{Checkpoint, DRAFT, TRUNK};
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::CudaSlice;
 
+#[expect(clippy::large_enum_variant)]
 enum Mlp {
     Dense(FeedForward),
     Routed(Box<RoutedMlp>),
 }
 
+#[expect(clippy::large_enum_variant)]
 enum MlpScratch {
     Dense(FfnScratch),
     Routed(ExpertScratch),

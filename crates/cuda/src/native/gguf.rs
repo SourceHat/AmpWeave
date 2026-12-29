@@ -219,7 +219,7 @@ impl Q8TensorLinear {
 
 impl PackedLinear {
     pub(crate) fn device_address(&self, gpu: &Gpu) -> u64 {
-        self.blocks.device_ptr(&gpu.stream).0 as u64
+        self.blocks.device_ptr(&gpu.stream).0
     }
 
     pub(crate) fn packed_blocks(&self) -> &CudaSlice<u8> {

@@ -196,6 +196,8 @@ fn benchmark_reused_page_checks() -> Result<()> {
         }
         let mut micros = [[0.; 6]; 3];
         let iterations = if lengths.len() > 1 { 96 } else { 1024 };
+        // Alternate arms on every sample to avoid grouping cold and warm runs.
+        #[expect(clippy::needless_range_loop)]
         for sample in 0..6 {
             for (arm, reuse) in [false, true, false].into_iter().enumerate() {
                 let mut previous = reuse.then(|| PageChecks(Some(Rc::clone(&input.checked))));

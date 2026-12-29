@@ -176,7 +176,8 @@ impl StagedBlock<'_> {
         let mut dest = unsafe { out.transmute_mut::<u8>(bytes) }.context("invalid weight view")?;
         let (ptr, _record_write) = dest.device_ptr_mut(self.stream);
         *self.queued = true;
-        Ok(unsafe { result::memcpy_htod_async(ptr, source, self.stream.cu_stream())? })
+        unsafe { result::memcpy_htod_async(ptr, source, self.stream.cu_stream())? };
+        Ok(())
     }
 }
 
