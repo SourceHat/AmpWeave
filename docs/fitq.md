@@ -57,6 +57,19 @@ The service measures available memory after the selected weights and work
 buffers have been loaded. The KV argument is a floor; use the reported
 pool for actual capacity. Each FITQ matrix stays on one device. Pipeline
 ranks own contiguous layers, so the TP=1 restriction is respected.
+
+### Current safe serving mode
+
+The qualified Meshify fallback for the 2.60 bpw checkpoint is target-only FITQ
+with one-row prefill chunks. Use `--idle-chunk 1 --mixed-chunk 128` and omit
+the DSpark flags. This keeps every FITQ projection on the verified single-row
+path and serves the pinned model with FP8 KV. The scheduler accepts the
+one-row idle chunk specifically for this recovery mode. The multi-token DSpark
+verification arm is not enabled in the production profile: its first
+multi-token router batch currently produces non-finite logits before the FITQ
+expert launch, so enabling it would turn a valid target-only service into a
+request-time CUDA failure.
+
 For a target-only comparison omit all four draft switches or set
 `speculative_decoding: false` per request. Omitting just `--dspark-model-dir`
 uses the embedded BF16/F32 MTP (26.50 GiB rather than 6.75 GiB).
