@@ -38,6 +38,12 @@ Native image servers use `POST /v1/images/generations` and
 use `GET /v1/videos/{id}` to check a job and
 `GET /v1/videos/{id}/content` to download its output.
 
+Clef and SourceHat RLCD are SystemOne decision checkpoints rather than chat
+models. Their native API is `POST /v1/systemone` with a JSON `state` and
+non-empty `questions` object. They intentionally return 404 for
+`/v1/chat/completions`; use `/v1/models`, `/readyz`, and `/metrics` for the
+standard service checks.
+
 The quick start binds to `127.0.0.1`. To accept requests from another
 machine, set `AMPWEAVE_API_TOKEN` in the server environment, bind it to the
 desired interface, and authenticate API calls with an
