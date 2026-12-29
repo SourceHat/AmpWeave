@@ -223,7 +223,7 @@ impl Record {
             value["completed_at"] = json!(at);
         }
         if let Some(output) = &self.output {
-            value["meshify"] = output.metrics.clone();
+            value["ampweave"] = output.metrics.clone();
         }
         if let Some(failure) = self.failure {
             value["error"] = json!({

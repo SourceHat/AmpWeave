@@ -188,6 +188,7 @@ impl Processor {
             }
         }
         Ok(ImageInput {
+            embeddings: None,
             patches,
             patch_rows: rows * self.merge_size,
             patch_cols: cols * self.merge_size,
@@ -248,6 +249,8 @@ struct ProcessorConfig {
 
 #[derive(Serialize)]
 pub struct Layout {
+    #[serde(skip)]
+    pub host_encoder: bool,
     pub config: Config,
     pub processor: Processor,
     pub image_ids: [u32; 3],
@@ -388,6 +391,7 @@ impl Layout {
         Ok(Self {
             config: cfg,
             processor: processor.image_processor,
+            host_encoder: false,
             image_ids,
             indexed_bytes,
             projections,

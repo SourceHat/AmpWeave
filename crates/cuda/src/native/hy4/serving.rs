@@ -6,7 +6,8 @@ use super::{
 use ampweave_core::{
     ampweave::PAGE,
     scheduler::{
-        Batch, GenerationRow, InklingPrefixPolicy, RequestId, ScoreRow, SnapshotKey, Work,
+        Batch, DraftLane, GenerationRow, InklingPrefixPolicy, RequestId, SampledDraft, ScoreRow,
+        SnapshotKey, Work,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -231,10 +232,29 @@ impl Serving {
         greedy: bool,
         limits: &[usize],
     ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        self.generate_inner(batch, greedy, limits, None)
+    }
+
+    pub fn generate_sampled(
+        &mut self,
+        batch: &Batch,
+        limits: &[usize],
+        sampling: SampledDraft<'_>,
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        self.generate_inner(batch, false, limits, Some(sampling))
+    }
+
+    fn generate_inner(
+        &mut self,
+        batch: &Batch,
+        greedy: bool,
+        limits: &[usize],
+        sampling: Option<SampledDraft<'_>>,
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
         let depth = self.draft_depth();
         ensure!(
             limits.is_empty()
-                || (greedy
+                || ((greedy || sampling.is_some())
                     && depth > 0
                     && limits.len() == batch.items.len()
                     && limits.iter().all(|&n| n <= depth)),
@@ -316,21 +336,57 @@ impl Serving {
             .collect::<Vec<_>>();
         let mut output = Vec::with_capacity(segments.len());
         let mut committed = Vec::new();
-        self.model.verify_greedy(&segments, |winners| {
-            let mut offset = 0;
-            for (item, ids) in batch.items.iter().zip(&input) {
-                let end = offset + ids.len();
-                let predicted = winners
-                    .get(offset..end)
-                    .context("missing HY4 target picks")?;
-                let (choice, kept) = GenerationRow::verify_greedy(&ids[1..], predicted)?;
-                output.push((item.id, choice));
-                committed.push(kept);
-                offset = end;
-            }
-            ensure!(offset == winners.len(), "excess HY4 target picks");
-            Ok(committed.clone())
-        })?;
+        if let Some(sampling) = sampling {
+            self.model.verify_decode(&segments, |logits| {
+                let mut rows = logits.iter();
+                for (index, (item, ids)) in batch.items.iter().zip(&input).enumerate() {
+                    let target = rows.next().context("missing HY4 target distribution")?;
+                    if ids.len() == 1 {
+                        output.push((
+                            item.id,
+                            GenerationRow::Single(ScoreRow::Logits(target.clone())),
+                        ));
+                        committed.push(1);
+                        continue;
+                    }
+                    ensure!(
+                        sampling.lanes.get(index) == Some(&true),
+                        "unexpected HY4 draft lane"
+                    );
+                    let scores = std::iter::once(target.as_slice())
+                        .chain(rows.by_ref().take(ids.len() - 1).map(Vec::as_slice))
+                        .collect::<Vec<_>>();
+                    ensure!(scores.len() == ids.len(), "short HY4 verification batch");
+                    let (choice, kept) = (sampling.verify)(&[DraftLane {
+                        index,
+                        proposals: &ids[1..],
+                        scores: &scores,
+                    }])?
+                    .pop()
+                    .context("missing HY4 sampled result")?;
+                    output.push((item.id, choice));
+                    committed.push(kept);
+                }
+                ensure!(rows.next().is_none(), "excess HY4 verification rows");
+                Ok(committed.clone())
+            })?;
+        } else {
+            self.model.verify_greedy(&segments, |winners| {
+                let mut offset = 0;
+                for (item, ids) in batch.items.iter().zip(&input) {
+                    let end = offset + ids.len();
+                    let predicted = winners
+                        .get(offset..end)
+                        .context("missing HY4 target picks")?;
+                    let (choice, kept) = GenerationRow::verify_greedy(&ids[1..], predicted)?;
+                    output.push((item.id, choice));
+                    committed.push(kept);
+                    offset = end;
+                }
+                ensure!(offset == winners.len(), "excess HY4 target picks");
+                Ok(committed.clone())
+            })?;
+        }
         for ((item, ids), n) in batch.items.iter().zip(&input).zip(committed) {
             if n == 0 {
                 continue;

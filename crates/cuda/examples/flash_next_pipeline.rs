@@ -121,7 +121,7 @@ fn main() -> Result<()> {
     let devices = visible.split(',').map(str::to_owned).collect::<Vec<_>>();
     ensure!(
         devices.len() == 2 && devices.iter().all(|s| s.starts_with("GPU-")),
-        "expected two Meshify-admitted GPU UUIDs"
+        "expected two admitted GPU UUIDs"
     );
     let mut input: Vec<Vec<u32>> = serde_json::from_reader(io::stdin().lock())?;
     let image = if vision {
@@ -267,6 +267,7 @@ fn check_vision(model: &mut Pipeline, path: &Path, mut ids: Vec<u32>) -> Result<
     let pixels = [32, 32, 224].repeat(256 * 256);
     let blue = tower.processor.prepare_rgb8(256, 256, pixels)?;
     let input = |patches| ImageInput {
+        embeddings: None,
         first_token: first,
         patch_rows: blue.grid[1],
         patch_cols: blue.grid[2],

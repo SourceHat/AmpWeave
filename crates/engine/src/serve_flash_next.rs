@@ -118,6 +118,12 @@ pub(super) struct Args {
     resident_recurrent_output: bool,
     #[arg(long)]
     vision: bool,
+    /// Run the image tower on the CPU (default) or on the input CUDA device.
+    #[arg(long, value_enum, default_value = "cpu", requires = "vision")]
+    vision_device: super::VisionDevice,
+    /// Maximum CPU workers for image projection.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
+    vision_threads: u8,
     #[arg(long, value_enum, default_value = "prefer-peer")]
     transport: Link,
     #[arg(long, default_value_t = 2048)]
@@ -185,6 +191,18 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     };
     if let Some(layout) = &vision {
         chat = chat.with_qwen_vision(layout.processor.clone(), layout.special_ids)?;
+        if args.vision_device == super::VisionDevice::Cpu {
+            let weights = model.open_weights(&args.model_dir)?;
+            let tower = ampweave_core::vision_cpu::Qwen::load(
+                &weights,
+                layout,
+                super::vision_reconstructor(&devices[0], &weights),
+            )?;
+            chat.cpu_vision = Some(ampweave_core::vision_cpu::Encoder::new(
+                tower,
+                args.vision_threads.into(),
+            )?);
+        }
     }
     let end = super::serve_profile::read_end_tokens(&args.model_dir, model.text.vocab_size)?;
     let thin_projections =
@@ -225,7 +243,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         args.paired_expert_projections,
         args.mixed_draft,
         args.packed_fixed_projections,
-        vision.as_ref().map(|l| &l.config),
+        vision
+            .as_ref()
+            .map(|l| (&l.config, chat.cpu_vision.is_some())),
     ))?);
     let fingerprint = if args.recurrent_fast_path {
         sha256(&serde_json::to_vec(&(&fingerprint, "recurrent-fast-path"))?)
@@ -359,7 +379,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         thinking_sampling,
         move |chat, rx, metrics| {
             metrics.report_startup(StartupStage::Weights, None);
-            let (mut pipeline, retained) = Pipeline::load_for_serving_tuned(
+            let (mut pipeline, retained) = Pipeline::load_for_serving_with_vision(
                 &args.model_dir,
                 &devices,
                 limits,
@@ -368,6 +388,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 args.prefix_cache_entries,
                 tune_prefill,
                 auto_kv,
+                chat.cpu_vision.is_some(),
             )?;
             metrics.set_transport_links(pipeline.transport_links());
             let (pool, context, active) = pipeline.serving_capacity(retained)?;

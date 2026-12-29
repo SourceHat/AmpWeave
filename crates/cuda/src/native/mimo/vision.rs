@@ -340,8 +340,11 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn load(gpu: &Gpu, pack: &Checkpoint, layout: &Layout) -> Result<Self> {
+        Self::load_weights(gpu, &pack.weights, layout)
+    }
+
+    pub fn load_weights(gpu: &Gpu, w: &WeightArchive, layout: &Layout) -> Result<Self> {
         let c = &layout.config;
-        let w = &pack.weights;
         let (h, m) = (c.hidden_size, c.merged_width());
         Ok(Self {
             cfg: c.clone(),

@@ -254,6 +254,7 @@ pub struct Checkpoint {
     pub manifest: Manifest,
     pub archive: WeightArchive,
     deferred: Option<StreamSeal>,
+    host_visual_bytes: u64,
 }
 
 struct StreamSeal {
@@ -370,11 +371,41 @@ impl Checkpoint {
             manifest,
             archive,
             deferred,
+            host_visual_bytes: 0,
         })
     }
 
     pub fn is_streaming(&self) -> bool {
         self.deferred.is_some()
+    }
+
+    pub fn load_host_vision(&mut self, threads: usize) -> Result<crate::vision_cpu::Encoder> {
+        let cfg = self
+            .config
+            .vision_config
+            .as_ref()
+            .context("missing Inkling visual config")?;
+        let tower = crate::vision_cpu::Inkling::load(&self.archive, cfg)?;
+        self.host_visual_bytes = self
+            .archive
+            .tensors
+            .iter()
+            .filter(|(key, _)| key.starts_with("model.visual."))
+            .map(|(_, t)| t.byte_len())
+            .sum();
+        ensure!(
+            self.host_visual_bytes > 0 && self.host_visual_bytes <= self.manifest.weight_bytes,
+            "invalid Inkling vision weight count"
+        );
+        crate::vision_cpu::Encoder::new(tower, threads)
+    }
+
+    pub fn host_visual_bytes(&self) -> u64 {
+        self.host_visual_bytes
+    }
+
+    pub fn host_tensor(&self, name: &str) -> bool {
+        self.host_visual_bytes != 0 && name.starts_with("model.visual.")
     }
 
     pub fn stream_weights(

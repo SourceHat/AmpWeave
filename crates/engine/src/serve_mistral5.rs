@@ -18,13 +18,16 @@ pub(super) struct Args {
     device: Option<String>,
     #[arg(long)]
     max_context: usize,
+    /// Cap total prompt and generated tokens below the internal cache ceiling.
+    #[arg(long)]
+    request_context: Option<usize>,
     #[arg(long)]
     kv_tokens: usize,
     #[arg(long)]
     max_running: usize,
     #[arg(long, value_enum, default_value = "f16")]
     cache_mode: CacheArg,
-    /// Verify one embedded MTP proposal per eligible greedy decode step.
+    /// Verify one embedded MTP proposal per eligible greedy or sampled decode step.
     #[arg(long)]
     mtp: bool,
     #[arg(long, default_value_t = 512)]
@@ -86,8 +89,17 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             .is_none_or(|d| d.starts_with("GPU-") && !d.contains(',')),
         "--device must be one GPU UUID"
     );
+    let request_context = args.request_context.unwrap_or(args.max_context);
+    ensure!(
+        (1..=args.max_context).contains(&request_context),
+        "--request-context must be positive and at most --max-context"
+    );
     let archive = Arc::new(Archive::open(&args.model_file)?);
     let config = archive.mistral5_config()?;
+    ensure!(
+        args.max_context <= config.context_length,
+        "--max-context exceeds the model context length"
+    );
     let fingerprint = sha256(&serde_json::to_vec(&(archive.digest()?, &config))?);
     let chat = Arc::new(match args.tokenizer_dir {
         Some(dir) => ChatTokenizer::load_mistral5(&dir)?,
@@ -100,7 +112,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let mut scheduler = Scheduler::new_paged_recurrent(
         args.kv_tokens,
         args.max_running,
-        args.max_context,
+        request_context,
         config.context_length,
     )?;
     scheduler.set_chunks(args.idle_chunk, args.mixed_chunk)?;
@@ -131,7 +143,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         token,
         args.served_model_name,
         args.model_alias,
-        args.max_context,
+        request_context,
         fingerprint,
         chat.clone(),
         move |chat, rx, metrics| {

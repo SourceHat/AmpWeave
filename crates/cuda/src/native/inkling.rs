@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, ops::Range};
 mod geometry_trace;
 mod gguf_weights;
 pub(super) mod loader;
+mod lookup;
 mod stock;
 mod vision;
 
@@ -99,6 +100,8 @@ struct Item<'a> {
     rows: Range<usize>,
     slot: usize,
 }
+
+type Evaluation = (Vec<(RequestId, i32)>, Option<Tensor>);
 
 fn positions<'a>(items: &'a [Item<'a>]) -> impl Iterator<Item = (Range<usize>, usize, usize)> + 'a {
     items
@@ -236,6 +239,7 @@ pub struct InklingRunner {
     max_rows: usize,
     vision: Option<Vision>,
     images: BTreeMap<RequestId, Vec<vision::Embeds>>,
+    lookup: lookup::Lookup,
     replays: Vec<Option<DecodeReplay>>,
     graph_enabled: bool,
     pair_replay: Option<DecodeReplay>,
@@ -291,7 +295,7 @@ impl InklingRunner {
         };
         Self::plan(
             &ckpt.config,
-            ckpt.manifest.weight_bytes,
+            ckpt.manifest.weight_bytes - ckpt.host_visual_bytes(),
             context,
             pool,
             slots,
@@ -299,6 +303,7 @@ impl InklingRunner {
             prefix_policy,
             expert_workspace,
             0,
+            ckpt.host_visual_bytes() != 0,
         )
     }
 
@@ -322,6 +327,7 @@ impl InklingRunner {
             InklingPrefixPolicy::Exact,
             gguf_weights::Layer::workspace_bytes(max_rows, t.experts())?,
             layout.upload_workspace,
+            false,
         )
     }
 
@@ -336,14 +342,19 @@ impl InklingRunner {
         prefix_policy: InklingPrefixPolicy,
         expert_workspace: usize,
         upload_workspace: u64,
+        cpu_vision: bool,
     ) -> Result<InklingMemoryPlan> {
         let t = &config.text_config;
         let e = t.experts();
         let vision = config.vision_config.as_ref();
         let vision_workspace = if let Some(v) = vision {
             v.validate(t.hidden_size)?;
-            (v.max_patch_rows() * (48 * v.hidden_size + 8 * v.projection_hidden_dim)
-                + slots * MAX_IMAGE_TOKENS * t.hidden_size * 2) as u64
+            let scratch = if cpu_vision {
+                0
+            } else {
+                v.max_patch_rows() * (48 * v.hidden_size + 8 * v.projection_hidden_dim)
+            };
+            (scratch + slots * MAX_IMAGE_TOKENS * t.hidden_size * 2) as u64
         } else {
             0
         };
@@ -407,7 +418,7 @@ impl InklingRunner {
             }
             let mut weights = BTreeMap::new();
             for (name, meta) in &ckpt.archive.tensors {
-                if name.contains(".mlp.experts.") {
+                if name.contains(".mlp.experts.") || ckpt.host_tensor(name) {
                     continue;
                 }
                 let bytes = ckpt.archive.read(name)?;
@@ -474,6 +485,7 @@ impl InklingRunner {
             prefix_policy,
             gguf_weights::Layer::workspace_bytes(max_rows, t.experts())?,
             layout.upload_workspace,
+            false,
         )?;
         plan.budget.fit(gpu.memory()?.0 as u64, limit_bytes)?;
         gpu.full_precision_reduction(true)?;
@@ -563,6 +575,7 @@ impl InklingRunner {
             max_rows,
             vision: config.vision_config,
             images: BTreeMap::new(),
+            lookup: lookup::Lookup::default(),
             replays: (0..slots).map(|_| None).collect(),
             graph_enabled: true,
             pair_replay: None,
@@ -628,6 +641,7 @@ impl InklingRunner {
         retained: &[SnapshotKey],
     ) -> Result<()> {
         self.active.retain(|id, _| live.contains(id));
+        self.lookup.retain(live);
         self.images.retain(|id, _| live.contains(id));
         for &id in live {
             if self.active.contains_key(&id) {
@@ -962,11 +976,16 @@ impl InklingRunner {
         self.pair_replay.as_ref().is_some_and(|r| r.graph.is_some())
     }
 
-    fn evaluate(
+    fn evaluate(&mut self, batch: &Batch, replay: Option<&DecodeInput>) -> Result<Evaluation> {
+        self.evaluate_rows(batch, replay, None)
+    }
+
+    fn evaluate_rows(
         &mut self,
         batch: &Batch,
         replay: Option<&DecodeInput>,
-    ) -> Result<(Vec<(RequestId, i32)>, Option<Tensor>)> {
+        verify: Option<RequestId>,
+    ) -> Result<Evaluation> {
         let mut cursor = 0;
         let items = batch
             .items
@@ -1088,7 +1107,14 @@ impl InklingRunner {
         let targets = items
             .iter()
             .filter(|i| i.work.logits)
-            .map(|i| (i.work.id, (i.rows.end - 1) as i32))
+            .flat_map(|i| {
+                let start = if Some(i.work.id) == verify {
+                    i.rows.start
+                } else {
+                    i.rows.end - 1
+                };
+                (start..i.rows.end).map(|row| (i.work.id, row as i32))
+            })
             .collect::<Vec<_>>();
         if targets.is_empty() {
             return Ok((targets, None));

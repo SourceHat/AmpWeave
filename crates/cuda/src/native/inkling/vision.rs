@@ -63,6 +63,17 @@ pub(super) struct Embeds {
 }
 
 pub(super) fn encode(g: &Gpu, w: &Weights, cfg: &Vision, image: ImageInput) -> Result<Embeds> {
+    if let Some(host) = image.embeddings {
+        ensure!(
+            image.patches.is_empty() && host.len() == image.tokens * cfg.text_hidden_size,
+            "invalid Inkling host embeddings"
+        );
+        return Ok(Embeds {
+            first: image.first_token,
+            tokens: image.tokens,
+            values: g.upload(&host)?,
+        });
+    }
     let ops = Ops(g);
     let h = cfg.hidden_size;
     let merge = cfg.adapter_merge_size;

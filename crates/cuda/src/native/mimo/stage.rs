@@ -61,7 +61,13 @@ pub(super) fn plan_with_vision(
     devices[0].fixed = devices[0]
         .fixed
         .checked_add(input)
-        .and_then(|n| n.checked_add(vision.map_or(0, |l| l.weight_bytes)))
+        .and_then(|n| {
+            n.checked_add(
+                vision
+                    .filter(|l| !l.host_encoder)
+                    .map_or(0, |l| l.weight_bytes),
+            )
+        })
         .context("MiMo input budget overflow")?;
     devices[last].fixed = devices[last]
         .fixed
@@ -130,6 +136,7 @@ pub struct Stage {
     lookup: Option<Arc<CudaSlice<u16>>>,
     head: Option<Head>,
     vision: Option<vision::Encoder>,
+    host_vision: bool,
     images: BTreeMap<usize, Vec<StoredImage>>,
     pub(super) image_budget: usize,
     residual: Arc<CudaSlice<f32>>,
@@ -212,7 +219,9 @@ impl Stage {
             .then(|| gpu.zeros(limits.rows * l.hidden_size))
             .transpose()?;
         let residual = gpu.zeros(limits.rows * l.hidden_size)?;
+        let host_vision = vision.is_some_and(|layout| layout.host_encoder);
         let vision = vision
+            .filter(|layout| !layout.host_encoder)
             .map(|layout| vision::Encoder::load(&gpu, pack, layout))
             .transpose()?;
         staging.finish()?;
@@ -225,6 +234,7 @@ impl Stage {
             lookup: lookup.map(Arc::new),
             head,
             vision,
+            host_vision,
             images: BTreeMap::new(),
             image_budget: 0,
             hidden: l.hidden_size,
@@ -388,7 +398,6 @@ impl Stage {
     }
 
     pub(super) fn prepare_images(&mut self, slot: usize, images: Vec<ImageInput>) -> Result<()> {
-        let encoder = self.vision.as_ref().ok_or(ImageRejection::Unsupported)?;
         ensure!(
             !self.images.contains_key(&slot),
             "duplicate MiMo image slot"
@@ -401,8 +410,25 @@ impl Stage {
             .sum();
         let mut prepared = Vec::with_capacity(images.len());
         for image in images {
-            let values =
-                encoder.encode(&self.gpu, &image, self.image_budget.saturating_sub(used))?;
+            let budget = self.image_budget.saturating_sub(used);
+            let values = if self.host_vision {
+                let host = image.embeddings.ok_or(ImageRejection::Unsupported)?;
+                ensure!(
+                    image.patches.is_empty()
+                        && image.tokens > 0
+                        && image.tokens.checked_mul(self.hidden) == Some(host.len()),
+                    "invalid MiMo host image span"
+                );
+                if host.len() * 2 > budget.min(self.gpu.memory()?.0) {
+                    return Err(ImageRejection::DeviceMemory.into());
+                }
+                self.gpu.upload(&host)?
+            } else {
+                self.vision
+                    .as_ref()
+                    .ok_or(ImageRejection::Unsupported)?
+                    .encode(&self.gpu, &image, budget)?
+            };
             used += 2 * values.len();
             prepared.push(StoredImage {
                 span: image.first_token

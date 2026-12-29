@@ -25,12 +25,15 @@ struct StreamOptions {
 /// The format requested for generated text.  The worker still generates normal
 /// tokens; the HTTP layer validates/normalizes the completed text at the wire
 /// boundary so this also works for streamed responses.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) enum OutputFormat {
     #[default]
     Text,
     JsonObject,
-    JsonSchema(Value),
+    JsonSchema {
+        schema: Value,
+        validator: std::sync::Arc<jsonschema::Validator>,
+    },
 }
 
 fn output_format(value: Option<Value>) -> Result<OutputFormat> {
@@ -50,7 +53,19 @@ fn output_format(value: Option<Value>) -> Result<OutputFormat> {
                 .filter(|v| v.is_object())
                 .cloned()
                 .context("json_schema response_format requires json_schema.schema")?;
-            Ok(OutputFormat::JsonSchema(schema))
+            ensure!(
+                schema.to_string().len() <= 65_536,
+                "JSON schema exceeds 64 KiB"
+            );
+            // Keep validation local and use the linear-time regex engine.
+            let validator = jsonschema::options()
+                .with_pattern_options(jsonschema::PatternOptions::regex())
+                .build(&schema)
+                .map_err(|_| anyhow::anyhow!("invalid or unsupported JSON schema"))?;
+            Ok(OutputFormat::JsonSchema {
+                schema,
+                validator: validator.into(),
+            })
         }
         Some(other) => bail!("unsupported response_format type: {other}"),
         None => bail!("response_format.type is required"),
@@ -310,7 +325,7 @@ mod compatibility_tests {
             "top_k": 20,
             "frequency_penalty": 0.0,
             "metadata": {"source":"claude-code"},
-            "litellm_params": {"model":"meshify/glm-5.3-flash"}
+            "litellm_params": {"model":"custom/glm-5.3-flash"}
         }))?;
 
         let (_, options) = request.checked()?;
@@ -330,7 +345,7 @@ mod compatibility_tests {
             "model": "fixture",
             "prompt": "hello",
             "max_tokens": 8,
-            "litellm_params": {"model":"meshify/glm-5.3-flash"}
+            "litellm_params": {"model":"custom/glm-5.3-flash"}
         }))?;
 
         let (_, options) = request.checked()?;
@@ -1042,6 +1057,8 @@ pub(crate) enum InklingDelta {
 pub(crate) struct InklingStream {
     pending: String,
     part: InklingPart,
+    direct_text: bool,
+    has_text: bool,
     name: String,
     json: String,
     calls: Vec<(String, String)>,
@@ -1050,9 +1067,10 @@ pub(crate) struct InklingStream {
 }
 
 impl InklingStream {
-    pub(crate) fn new(stop: StopFilter) -> Self {
+    pub(crate) fn new(stop: StopFilter, direct_text: bool) -> Self {
         Self {
             stop,
+            direct_text,
             ..Self::default()
         }
     }
@@ -1084,6 +1102,13 @@ impl InklingStream {
             let Some((marker, len)) = marker else {
                 break true;
             };
+            // A prefilled direct answer is one text message. Do not append a
+            // second response if the model opens another channel before EOS.
+            if self.direct_text && self.has_text && matches!(self.part, InklingPart::Text) {
+                self.stopped = true;
+                rest = "";
+                break true;
+            }
             rest = &rest[len..];
             match marker {
                 InklingMarker::Model => {
@@ -1112,6 +1137,7 @@ impl InklingStream {
         }
         match self.part {
             InklingPart::Text => {
+                self.has_text |= self.direct_text && !s.trim().is_empty();
                 if self.stop.is_empty() {
                     return Some(InklingDelta::Text(s));
                 }
@@ -1174,6 +1200,32 @@ impl InklingStream {
         }
         Ok((output, calls, self.stopped))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inkling_direct_answer_ends_before_a_second_model_message() -> Result<()> {
+    let mut stream = InklingStream::new(StopFilter::default(), true);
+    let mut text = String::new();
+    let mut collect = |delta| match delta {
+        InklingDelta::Text(s) => {
+            text.push_str(&s);
+            true
+        }
+        InklingDelta::Reasoning(_) => panic!("reasoning after a direct answer"),
+    };
+    assert!(stream.push("echo echo<|end_mes", &mut collect));
+    assert!(!stream.stopped());
+    assert!(stream.push(
+        "sage|><|message_model|><|content_thinking|>retry",
+        &mut collect
+    ));
+    assert!(stream.stopped());
+    assert!(stream.push("<|content_text|>echo echo", &mut collect));
+    let (tail, calls, stopped) = stream.finish(&[], 1, false)?;
+    assert!(tail.is_empty() && calls.is_empty() && stopped);
+    assert_eq!(text, "echo echo");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1250,7 +1302,7 @@ fn inkling_stops_match_visible_text_across_chunks() -> Result<()> {
             "type":"object","properties":{"key":{"type":"string"}},"required":["key"]
         }}
     })];
-    let mut stream = InklingStream::new(StopFilter::new(vec!["STOP".into()]));
+    let mut stream = InklingStream::new(StopFilter::new(vec!["STOP".into()]), false);
     let mut visible = String::new();
     let mut reasoning = String::new();
     let mut send = |delta| {

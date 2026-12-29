@@ -781,9 +781,7 @@ impl Scheduler {
         };
         ensure!(
             idle <= self.max_idle_chunk
-                && (standard.contains(&idle)
-                    || matches!(idle, 2048 | 4096)
-                    || idle == 1)
+                && (standard.contains(&idle) || matches!(idle, 2048 | 4096) || idle == 1)
                 && supported_mixed,
             "unsupported prefill chunk"
         );

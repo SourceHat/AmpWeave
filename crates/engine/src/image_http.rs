@@ -491,7 +491,7 @@ async fn submit(s: Arc<Http>, req: Request, is_edit: bool) -> Response {
         Ok(Ok(output)) => Json(json!({
             "created": created,
             "data": [{"b64_json": STANDARD.encode(output.png)}],
-            "meshify": {
+            "ampweave": {
                 "model": s.options.model, "width": width, "height": height, "seed": seed,
                 "steps": steps, "input_image_count": count, "mode": output.mode,
                 "generation_seconds": output.generation_seconds,

@@ -21,6 +21,8 @@ sentencepiece = { version = "=0.14.0", features = ["static"] }
 sha2.workspace = true
 tokenizers.workspace = true
 zerocopy = "0.8"
+matrixmultiply = "0.3.10"
+libm = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

@@ -351,6 +351,7 @@ impl Processor {
         });
         let prepared = self.prepare_rgb(&rgb)?;
         Ok(ImageInput {
+            embeddings: None,
             patches: prepared.patches,
             patch_rows: prepared.grid[1],
             patch_cols: prepared.grid[2],
@@ -370,6 +371,7 @@ struct VisionMetadata {
 }
 
 pub struct Layout {
+    pub host_encoder: bool,
     pub config: Config,
     pub processor: Processor,
     pub special_ids: [u32; 3],
@@ -535,6 +537,7 @@ impl Layout {
             .map(|(_, tensor)| tensor.byte_len())
             .sum();
         Ok(Self {
+            host_encoder: false,
             config: cfg,
             processor,
             special_ids: ids,

@@ -135,6 +135,37 @@ pub trait Forward {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::inkling::InklingRunner {
+    fn draft_depth(&self) -> usize {
+        self.draft_depth()
+    }
+
+    fn prepare_prompt(&mut self, id: RequestId, prompt: &PromptTokens) {
+        self.prepare_prompt(id, prompt);
+    }
+
+    fn prepare_draft(&mut self, batch: &Batch, scheduler: &Scheduler, limits: &[usize]) {
+        self.prepare_draft(batch, scheduler, limits);
+    }
+
+    fn take_prompt_lookup_proposals(&mut self) -> u64 {
+        self.take_prompt_lookup_proposals()
+    }
+
+    fn sampled_score(&self) -> Option<SampledScore<Self>> {
+        (self.draft_depth() != 0).then_some(|model, batch, limits, sampling| {
+            model.score_lookup(batch, false, limits, Some(sampling))
+        })
+    }
+
+    fn score_with_draft(
+        &mut self,
+        batch: &Batch,
+        greedy: bool,
+        limits: &[usize],
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        self.score_lookup(batch, greedy, limits, None)
+    }
+
     fn decode_prefix_capture(&self) -> Option<DecodePrefixCapture<Self>> {
         Some(Self::snapshot)
     }
@@ -360,6 +391,12 @@ impl Forward for ampweave_cuda::native::flash_next::serving::Serving {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::hy4::serving::Serving {
+    fn sampled_score(&self) -> Option<SampledScore<Self>> {
+        (self.draft_depth() != 0).then_some(|model, batch, limits, sampling| {
+            model.generate_sampled(batch, limits, sampling)
+        })
+    }
+
     fn decode_prefix_capture(&self) -> Option<DecodePrefixCapture<Self>> {
         Some(Self::snapshot)
     }
@@ -449,6 +486,10 @@ impl Forward for ampweave_cuda::native::deepseek::serving::Serving {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::glm5::runner::Runner {
+    fn sampled_score(&self) -> Option<SampledScore<Self>> {
+        (self.draft_depth() != 0).then_some(Self::score_sampled)
+    }
+
     fn decode_prefix_capture(&self) -> Option<DecodePrefixCapture<Self>> {
         Some(Self::snapshot)
     }
@@ -486,6 +527,10 @@ impl Forward for ampweave_cuda::native::glm5::runner::Runner {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::mistral5::Runner {
+    fn sampled_score(&self) -> Option<SampledScore<Self>> {
+        (self.draft_depth() != 0).then_some(Self::score_sampled)
+    }
+
     fn draft_depth(&self) -> usize {
         self.draft_depth()
     }
@@ -1040,9 +1085,18 @@ impl<'a> Running<'a> {
             rng.set_stream(u64::from(req.choice));
         }
         let (stop, tool_output) = if chat.is_inkling() {
+            let direct_text = options.tools.is_empty()
+                && req.images.is_empty()
+                && chat
+                    .id("<|message_model|>")
+                    .zip(chat.id("<|content_text|>"))
+                    .is_some_and(|(model, text)| req.pending.prompt.ends_with(&[model, text]));
             (
                 StopFilter::default(),
-                Some(ToolOutput::Inkling(InklingStream::new(req.stop))),
+                Some(ToolOutput::Inkling(InklingStream::new(
+                    req.stop,
+                    direct_text,
+                ))),
             )
         } else {
             (
@@ -1390,6 +1444,7 @@ pub fn run(
                         true
                     } else if keep_metadata {
                         image.patches = Vec::new();
+                        image.embeddings = None;
                         true
                     } else {
                         false
@@ -2529,6 +2584,7 @@ mod tests {
         } = fixture(ImageFaults, false)?;
         let image = || {
             vec![ImageInput {
+                embeddings: None,
                 patches: vec![0; 3],
                 patch_rows: 1,
                 patch_cols: 1,
@@ -2596,6 +2652,7 @@ mod tests {
             let images = spans
                 .into_iter()
                 .map(|(first_token, tokens)| ImageInput {
+                    embeddings: None,
                     patches: vec![0; tokens * 3],
                     patch_rows: 1,
                     patch_cols: tokens,

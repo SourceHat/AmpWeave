@@ -212,7 +212,10 @@ fn shared_score_tail(greedy: usize, sampled: usize, panel: usize) -> Option<(usi
 }
 
 struct VisionSite {
-    encoder: Encoder,
+    encoder: Option<Encoder>,
+    merge: usize,
+    width: usize,
+    max_image_tokens: usize,
     image_token: u32,
     images: HashMap<usize, Vec<StoredImage>>,
 }
@@ -475,6 +478,31 @@ impl Pipeline {
         tune_prefill: bool,
         auto_kv: Option<AutoKv>,
     ) -> Result<(Self, RecurrentPrefixRetention)> {
+        Self::load_for_serving_with_vision(
+            dir,
+            devices,
+            limits,
+            transport,
+            active,
+            exact_prefixes,
+            tune_prefill,
+            auto_kv,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_for_serving_with_vision(
+        dir: &Path,
+        devices: &[String],
+        limits: Limits,
+        transport: Transport,
+        active: usize,
+        exact_prefixes: Option<usize>,
+        tune_prefill: bool,
+        auto_kv: Option<AutoKv>,
+        cpu_vision: bool,
+    ) -> Result<(Self, RecurrentPrefixRetention)> {
         let layout = Arc::new(DecoderLayout::read(dir)?);
         let prefixes = PrefixLaunch {
             active,
@@ -482,8 +510,15 @@ impl Pipeline {
             tune_prefill,
             auto_kv,
         };
-        let (pipeline, entries) =
-            Self::load_inner(dir, devices, limits, transport, layout, Some(prefixes))?;
+        let (pipeline, entries) = Self::load_inner(
+            dir,
+            devices,
+            limits,
+            transport,
+            layout,
+            Some(prefixes),
+            cpu_vision,
+        )?;
         Ok((
             pipeline,
             entries.expect("serving placement chose a prefix quota"),
@@ -497,7 +532,8 @@ impl Pipeline {
         transport: Transport,
         layout: Arc<DecoderLayout>,
     ) -> Result<Self> {
-        Self::load_inner(dir, devices, limits, transport, layout, None).map(|(model, _)| model)
+        Self::load_inner(dir, devices, limits, transport, layout, None, false)
+            .map(|(model, _)| model)
     }
 
     fn load_inner(
@@ -507,6 +543,7 @@ impl Pipeline {
         transport: Transport,
         layout: Arc<DecoderLayout>,
         prefixes: Option<PrefixLaunch>,
+        cpu_vision: bool,
     ) -> Result<(Self, Option<RecurrentPrefixRetention>)> {
         if let Some(p) = &prefixes {
             // Use the active geometry for validation; final state slots come from placement.
@@ -582,7 +619,10 @@ impl Pipeline {
                 &layout,
                 &a,
                 mixer,
-                vision.as_ref().map(|tower| tower.weight_bytes),
+                vision
+                    .as_ref()
+                    .filter(|_| !cpu_vision)
+                    .map(|tower| tower.weight_bytes),
                 &input_memory,
                 limits,
             )
@@ -624,7 +664,7 @@ impl Pipeline {
                 layout.clone(),
                 stage,
                 load_limits,
-                vision.take(),
+                vision.take().map(|v| (v, cpu_vision)),
                 if stage.layers.end == layout.text.num_hidden_layers {
                     mixer
                 } else {
@@ -859,10 +899,18 @@ impl Pipeline {
                     .unwrap_or(u64::MAX)
                     .saturating_sub(current),
             );
-            stored.push(
-                site.encoder
-                    .store(&input.gpu, image, usize::try_from(available)?)?,
-            );
+            let value = if let Some(encoder) = &site.encoder {
+                encoder.store(&input.gpu, image, usize::try_from(available)?)?
+            } else {
+                StoredImage::from_host(
+                    &input.gpu,
+                    image,
+                    site.merge,
+                    site.width,
+                    available.try_into()?,
+                )?
+            };
+            stored.push(value);
         }
         if !stored.is_empty() {
             site.images.insert(slot, stored);
@@ -1355,6 +1403,14 @@ fn live_kv_pool(
         // The fixed arenas are already resident. Leave room within the budget
         // for CUDA's lazy kernels, short-lived buffers, and optional graphs.
         let mut late_bytes = 64 << 20;
+        if let Some(site) = &rank.vision {
+            // Account for deferred image encoding before filling VRAM with KV.
+            // The operator reserve remains unavailable to both allocations.
+            late_bytes += site.encoder.as_ref().map_or(
+                (site.max_image_tokens * site.width * limits.slots * 2) as u64,
+                |encoder| encoder.serving_bytes(limits.slots),
+            );
+        }
         if ranks.len() == 1
             && supports_qwen4_preset(layout, limits.vision)
             && rank.gpu.compute_capability().is_ok_and(|cc| cc == (8, 0))
@@ -1491,7 +1547,7 @@ impl Rank {
         layout: Arc<DecoderLayout>,
         stage: &Stage,
         limits: Limits,
-        vision: Option<VisionLayout>,
+        vision: Option<(VisionLayout, bool)>,
         draft_mixer: Option<&WeightArchive>,
     ) -> Result<Self> {
         let before = gpu.memory()?.0 as u64;
@@ -1536,10 +1592,17 @@ impl Rank {
             })
             .transpose()?;
         let vision = vision
-            .map(|tower| -> Result<_> {
+            .map(|(tower, cpu)| -> Result<_> {
                 let image_token = tower.special_ids[1];
                 Ok(VisionSite {
-                    encoder: Encoder::load(&gpu, a, tower)?,
+                    merge: tower.config.spatial_merge_size,
+                    width: tower.config.out_hidden_size,
+                    max_image_tokens: tower.processor.max_tokens(),
+                    encoder: if cpu {
+                        None
+                    } else {
+                        Some(Encoder::load(&gpu, a, tower)?)
+                    },
                     image_token,
                     images: HashMap::new(),
                 })

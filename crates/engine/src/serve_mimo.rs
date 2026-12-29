@@ -47,6 +47,11 @@ pub(super) struct Args {
     /// Load the checkpoint's original image tower.
     #[arg(long)]
     vision: bool,
+    /// Project images on the host by default; use CUDA to trade VRAM for latency.
+    #[arg(long, value_enum, default_value = "cpu", requires = "vision")]
+    vision_device: super::VisionDevice,
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
+    vision_threads: u8,
     #[arg(long, default_value = "127.0.0.1")]
     host: IpAddr,
     #[arg(long, default_value_t = 8080)]
@@ -75,14 +80,22 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         args.device
     };
     let pack = Checkpoint::open(&args.model_dir)?;
-    let vision = args
-        .vision
-        .then(|| Layout::inspect(&args.model_dir, &pack).map(Arc::new))
-        .transpose()?;
     let mut chat = ChatTokenizer::load_mimo(&args.model_dir)?;
-    if let Some(layout) = vision.as_deref() {
+    let vision = if args.vision {
+        let mut layout = Layout::inspect(&args.model_dir, &pack)?;
+        layout.host_encoder = args.vision_device == super::VisionDevice::Cpu;
         chat = chat.with_qwen_vision(layout.processor.clone(), layout.image_ids)?;
-    }
+        if layout.host_encoder {
+            let tower = ampweave_core::vision_cpu::Mimo::load(&pack.weights, &layout)?;
+            chat.cpu_vision = Some(ampweave_core::vision_cpu::Encoder::new(
+                tower,
+                args.vision_threads.into(),
+            )?);
+        }
+        Some(Arc::new(layout))
+    } else {
+        None
+    };
     let chat = Arc::new(chat);
     let end = super::serve_profile::read_end_tokens(&args.model_dir, pack.layout.vocab_size)?;
     let fingerprint = sha256(&serde_json::to_vec(&(

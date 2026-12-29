@@ -546,6 +546,7 @@ pub struct Runner {
     mixed_draft: bool,
     checkpoint_rewind: bool,
     vision: Option<vision::Encoder>,
+    host_vision_merge: Option<usize>,
     vision_limit: usize,
     images: BTreeMap<RequestId, Vec<vision::StoredImage>>,
 }
@@ -723,7 +724,10 @@ impl Runner {
             + states
             + rewind_bytes
             + draft_bytes
-            + vision.as_ref().map_or(0, |v| v.weight_bytes)
+            + vision
+                .as_ref()
+                .filter(|v| !v.host_encoder)
+                .map_or(0, |v| v.weight_bytes)
             + (2 * half_workspace + 4 * float_workspace + pending + mhc_bytes + head_bytes) as u64
             + (slots * context.div_ceil(PAGE) * size_of::<u32>()) as u64;
         // The packed and dense heads overlap only before other layers are loaded.
@@ -895,7 +899,12 @@ impl Runner {
             })
             .transpose()?;
         weights.finish()?;
+        let host_vision_merge = vision
+            .as_ref()
+            .filter(|v| v.host_encoder)
+            .map(|v| v.config.spatial_merge_size);
         let vision = vision
+            .filter(|v| !v.host_encoder)
             .map(|v| vision::Encoder::load(&gpu, &pack.weights, v))
             .transpose()?;
         let page_tables = (0..slots)
@@ -918,6 +927,7 @@ impl Runner {
             mixed_draft: false,
             checkpoint_rewind,
             vision,
+            host_vision_merge,
             vision_limit: usize::try_from(cap - needed)?,
             images: BTreeMap::new(),
             active: BTreeMap::new(),
@@ -1027,14 +1037,13 @@ impl Runner {
     }
 
     pub fn uses_image_positions(&self) -> bool {
-        self.vision.is_some()
+        self.vision.is_some() || self.host_vision_merge.is_some()
     }
 
     pub fn prepare_images(&mut self, id: RequestId, images: Vec<ImageInput>) -> Result<()> {
         if images.is_empty() {
             return Ok(());
         }
-        let encoder = self.vision.as_ref().ok_or(ImageRejection::Unsupported)?;
         let mut available = self.vision_limit.saturating_sub(
             self.images
                 .values()
@@ -1055,7 +1064,18 @@ impl Runner {
                 "invalid hybrid image span"
             );
             previous_end = input.first_token + input.tokens;
-            let image = match encoder.store(&self.gpu, input, available) {
+            let result = match (self.vision.as_ref(), self.host_vision_merge) {
+                (Some(encoder), _) => encoder.store(&self.gpu, input, available),
+                (_, Some(merge)) => vision::StoredImage::from_host(
+                    &self.gpu,
+                    input,
+                    merge,
+                    self.cfg.hidden_size,
+                    available.min(self.gpu.memory()?.0),
+                ),
+                _ => return Err(ImageRejection::Unsupported.into()),
+            };
+            let image = match result {
                 Err(error)
                     if error
                         .downcast_ref::<cudarc::driver::DriverError>()

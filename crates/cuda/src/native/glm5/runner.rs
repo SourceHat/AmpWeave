@@ -15,7 +15,8 @@ use ampweave_core::{
     },
     glm5::{Checkpoint, DRAFT_REWIND, draft, placement},
     scheduler::{
-        Batch, GenerationRow, InklingPrefixPolicy, PageIds, RequestId, ScoreRow, SnapshotKey, Work,
+        Batch, DraftLane, GenerationRow, InklingPrefixPolicy, PageIds, RequestId, SampledDraft,
+        ScoreRow, SnapshotKey, Work,
     },
     transport::{Link, Links, Route},
 };
@@ -509,6 +510,7 @@ impl Stage {
             _ => None,
         };
         let vision = vision_layout
+            .filter(|layout| !layout.host_encoder)
             .map(|layout| Encoder::load(gpu, pack, layout))
             .transpose()?;
         let residual = Arc::new(gpu.zeros(limits.batch_rows * width)?);
@@ -688,7 +690,6 @@ impl Stage {
     }
 
     fn images(&mut self, gpu: &Gpu, id: RequestId, images: Vec<ImageInput>) -> Result<()> {
-        let encoder = self.vision.as_ref().ok_or(ImageRejection::Unsupported)?;
         ensure!(
             !self.images.contains_key(&id),
             "duplicate GLM5 image request"
@@ -701,7 +702,25 @@ impl Stage {
             .sum::<usize>();
         let mut stored = Vec::with_capacity(images.len());
         for image in images {
-            let values = encoder.encode(gpu, &image, self.image_budget.saturating_sub(used))?;
+            let available = self.image_budget.saturating_sub(used);
+            let values = if let Some(encoder) = self.vision.as_ref() {
+                encoder.encode(gpu, &image, available)?
+            } else {
+                let host = image.embeddings.ok_or(ImageRejection::Unsupported)?;
+                let width = self
+                    .embedding
+                    .as_ref()
+                    .context("vision on a non-input stage")?
+                    .hidden_size();
+                ensure!(
+                    image.patches.is_empty() && host.len() == image.tokens * width,
+                    "invalid GLM5 host image span"
+                );
+                if host.len() * 2 > available.min(gpu.memory()?.0) {
+                    return Err(ImageRejection::DeviceMemory.into());
+                }
+                gpu.upload(&host)?
+            };
             used += 2 * values.len();
             stored.push(StoredImage {
                 positions: image.first_token..image.first_token + image.tokens,
@@ -844,7 +863,11 @@ impl Runner {
                 if i == 0
                     && let Some(vision) = &settings.vision
                 {
-                    fixed += vision.indexed_bytes;
+                    if !vision.host_encoder {
+                        fixed += vision.indexed_bytes;
+                    }
+                    fixed += (vision.processor.max_tokens() * text.hidden_size * settings.slots * 2)
+                        as u64;
                 }
                 if last {
                     fixed += draft_bytes;
@@ -1071,7 +1094,7 @@ impl Runner {
             "invalid GLM5 draft limits"
         );
         if batch.items.len() <= 1 || batch.items.iter().all(|item| !item.prefill) {
-            return self.score_turn(&batch.items, greedy, limits);
+            return self.score_turn(&batch.items, greedy, limits, None);
         }
         // Do not change the decode tile, or a request's prompt projections,
         // just because another request reaches prefill on this scheduler turn.
@@ -1083,10 +1106,33 @@ impl Runner {
         {
             let end = offset + items.len();
             let depths = limits.get(offset..end).unwrap_or(&[]);
-            answers.extend(self.score_turn(items, greedy, depths)?);
+            answers.extend(self.score_turn(items, greedy, depths, None)?);
             offset = end;
         }
         Ok(answers)
+    }
+
+    pub fn score_sampled(
+        &mut self,
+        batch: &Batch,
+        limits: &[usize],
+        sampling: SampledDraft<'_>,
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        if !limits.iter().any(|&limit| limit > 0) {
+            return self.score_draft(batch, false, &[]);
+        }
+        ensure!(
+            self.draft_depth() == 1
+                && limits.len() == batch.items.len()
+                && sampling.lanes.len() == limits.len()
+                && batch.items.iter().all(|w| !w.prefill)
+                && limits
+                    .iter()
+                    .zip(sampling.lanes)
+                    .all(|(&n, &lane)| n == 0 || (n == 1 && lane)),
+            "invalid sampled GLM5 draft limits"
+        );
+        self.score_turn(&batch.items, false, limits, Some(sampling))
     }
 
     fn score_turn(
@@ -1094,6 +1140,7 @@ impl Runner {
         items: &[Work],
         greedy: bool,
         limits: &[usize],
+        mut sampling: Option<SampledDraft<'_>>,
     ) -> Result<Vec<(RequestId, GenerationRow)>> {
         let mut proposal_segments = Vec::new();
         let mut proposal_inputs = Vec::new();
@@ -1206,7 +1253,9 @@ impl Runner {
         let mut teach_spans = Vec::new();
         let mut row = 0;
         let mut committed = Vec::with_capacity(items.len());
-        for ((item, seg), proposal) in items.iter().zip(&turn.segments).zip(proposals) {
+        for (index, ((item, seg), proposal)) in
+            items.iter().zip(&turn.segments).zip(proposals).enumerate()
+        {
             let mut count = item.tokens.len();
             if item.logits {
                 let target = scores.next().context("missing GLM5 score")?;
@@ -1219,8 +1268,22 @@ impl Runner {
                         }
                     };
                     let next = scores.next().context("missing GLM5 verification score")?;
-                    let (generation, used) =
-                        GenerationRow::verify_greedy(&[proposal], &[pick(target)?, pick(next)?])?;
+                    let (generation, used) = if let Some(sampling) = &mut sampling {
+                        let (ScoreRow::Logits(first), ScoreRow::Logits(bonus)) = (target, next)
+                        else {
+                            anyhow::bail!("missing GLM5 target distributions");
+                        };
+                        // The request sampler consumes the bonus row only on a match.
+                        (sampling.verify)(&[DraftLane {
+                            index,
+                            proposals: &[proposal],
+                            scores: &[&first, &bonus],
+                        }])?
+                        .pop()
+                        .context("missing GLM5 sample result")?
+                    } else {
+                        GenerationRow::verify_greedy(&[proposal], &[pick(target)?, pick(next)?])?
+                    };
                     count = used;
                     if count == 1 {
                         // Sparse KV is addressed by logical length and will overwrite

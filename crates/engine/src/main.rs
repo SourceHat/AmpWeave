@@ -35,6 +35,31 @@ mod serve_wan;
 #[cfg(feature = "native")]
 mod trace;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum VisionDevice {
+    Cpu,
+    Cuda,
+}
+
+#[cfg(feature = "native")]
+fn vision_reconstructor<'a>(
+    device: &'a str,
+    weights: &'a ampweave_core::model::WeightArchive,
+) -> impl FnMut(&str, usize, usize) -> Result<Vec<u16>> + 'a {
+    use ampweave_cuda::native::{Gpu, exl3::PackedLinear};
+    let mut staging = None;
+    move |name, input, output| {
+        if staging.is_none() {
+            staging = Some(Gpu::open_ampweave(device)?);
+        }
+        let gpu = staging.as_ref().expect("initialized vision staging device");
+        let packed = PackedLinear::load(gpu, weights, name, input, output)?;
+        let mut dense = gpu.zeros(input * output)?;
+        packed.reconstruct(gpu, &mut dense, 0..output)?;
+        gpu.download(&dense)
+    }
+}
+
 #[derive(Parser)]
 #[command(version, about = "AmpWeave native inference engine")]
 struct Cli {
@@ -409,6 +434,9 @@ enum Command {
         /// Capture pure two-request decode batches in a reusable GPU graph.
         #[arg(long)]
         pair_decode_replay: bool,
+        /// Verify up to this many matching prompt tokens during Inkling decode.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+        prompt_lookup_depth: Option<u8>,
         #[arg(long)]
         gpu_greedy: bool,
         #[arg(long)]
@@ -481,6 +509,14 @@ enum Command {
         fixed: bool,
     },
     Serve {
+        /// Device for the Inkling or hybrid image tower.
+        #[arg(long, value_enum, default_value = "cpu")]
+        vision_device: VisionDevice,
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
+        vision_threads: u8,
+        /// Verify up to this many matching prompt tokens during Inkling decode.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+        prompt_lookup_depth: Option<u8>,
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
@@ -1202,6 +1238,7 @@ async fn main() -> Result<()> {
             model_alias,
             int8_decode,
             pair_decode_replay,
+            prompt_lookup_depth,
             gpu_greedy,
             allow_unauthenticated,
             api_token_env,
@@ -1233,6 +1270,7 @@ async fn main() -> Result<()> {
                 gpu_greedy,
                 int8_decode,
                 pair_decode_replay,
+                prompt_lookup_depth,
             )
             .await;
         }
@@ -1462,6 +1500,9 @@ async fn main() -> Result<()> {
             }
         }
         Command::Serve {
+            vision_device,
+            vision_threads,
+            prompt_lookup_depth,
             model_dir,
             snapshot_lock,
             device,
@@ -1499,6 +1540,13 @@ async fn main() -> Result<()> {
                 )
             });
             let device = resolve_serve_device(device)?;
+            #[cfg(not(feature = "native"))]
+            let _ = (vision_device, vision_threads);
+            ensure!(
+                prompt_lookup_depth.is_none()
+                    || ampweave_core::ampweave::Checkpoint::is_inkling_dir(&model_dir),
+                "--prompt-lookup-depth for serve requires an Inkling checkpoint"
+            );
             let token = std::env::var(&api_token_env)
                 .or_else(|err| match err {
                     std::env::VarError::NotPresent if api_token_env == "AMPWEAVE_API_TOKEN" => {
@@ -1548,6 +1596,8 @@ async fn main() -> Result<()> {
                     hybrid_q8_prefill,
                     hybrid_q6_cache,
                     hybrid_vision,
+                    vision_device,
+                    vision_threads,
                     mtp_depth as usize,
                     mtp_rewind,
                     hybrid_mixed_draft,
@@ -1582,6 +1632,9 @@ async fn main() -> Result<()> {
                     mixed_prefill_target_ms,
                     options.gpu_greedy,
                     vram_limit_mib,
+                    prompt_lookup_depth,
+                    vision_device,
+                    vision_threads,
                     gpu_memory_utilization,
                     stream_weights,
                     bind,
@@ -1849,6 +1902,8 @@ async fn serve_hybrid_text(
     flash_prefill: bool,
     q6_cache: bool,
     with_vision: bool,
+    vision_device: VisionDevice,
+    vision_threads: u8,
     draft_depth: usize,
     mtp_rewind: bool,
     mixed_draft: bool,
@@ -1882,8 +1937,20 @@ async fn serve_hybrid_text(
             seal.sha256.contains_key("preprocessor_config.json"),
             "unsealed vision processor"
         );
-        let layout = ampweave_core::qwen_hybrid::vision::Layout::inspect(&checked, &model_dir)?;
+        let mut layout = ampweave_core::qwen_hybrid::vision::Layout::inspect(&checked, &model_dir)?;
         chat = chat.with_qwen_vision(layout.processor.clone(), layout.special_ids)?;
+        if vision_device == VisionDevice::Cpu {
+            layout.host_encoder = true;
+            let tower = ampweave_core::vision_cpu::Qwen::load(
+                &checked.weights,
+                &layout,
+                vision_reconstructor(&device, &checked.weights),
+            )?;
+            chat.cpu_vision = Some(ampweave_core::vision_cpu::Encoder::new(
+                tower,
+                vision_threads.into(),
+            )?);
+        }
         Some(layout)
     } else {
         None
@@ -1987,6 +2054,7 @@ async fn serve_gguf(
     gpu_greedy: bool,
     int8_decode: bool,
     pair_decode_replay: bool,
+    prompt_lookup_depth: Option<u8>,
 ) -> Result<()> {
     use ampweave::worker;
     use ampweave_core::{chat::ChatTokenizer, gguf::Archive};
@@ -2047,6 +2115,9 @@ async fn serve_gguf(
                 runner.enable_gpu_greedy()?;
             }
             runner.set_pair_decode_replay(pair_decode_replay)?;
+            if let Some(depth) = prompt_lookup_depth {
+                runner.enable_prompt_lookup(depth.into())?;
+            }
             metrics.report_startup(StartupStage::Warmup, None);
             runner.warmup(eos[0])?;
             eprintln!(
@@ -2073,6 +2144,9 @@ async fn serve_ampweave(
     mixed_prefill_target_ms: Option<u64>,
     gpu_greedy: bool,
     limit_mib: Option<u64>,
+    prompt_lookup_depth: Option<u8>,
+    vision_device: VisionDevice,
+    vision_threads: u8,
     gpu_memory_utilization: Option<f64>,
     stream_weights: bool,
     bind: SocketAddr,
@@ -2089,7 +2163,7 @@ async fn serve_ampweave(
     };
     use ampweave_cuda::native::{Gpu, inkling::InklingRunner};
     use std::sync::Arc;
-    let checked = if stream_weights
+    let mut checked = if stream_weights
         || model_dir
             .join(ampweave_core::ampweave::stock::FILE)
             .is_file()
@@ -2102,7 +2176,11 @@ async fn serve_ampweave(
     let (mut scheduler, max_rows) =
         inkling_schedule(pool, slots, context, model_limit, idle_chunk, mixed_chunk)?;
     let limit = vram_limit_bytes(limit_mib)?;
-    let chat = Arc::new(ChatTokenizer::load_inkling(&model_dir)?);
+    let mut chat = ChatTokenizer::load_inkling(&model_dir)?;
+    if chat.vision().is_some() && vision_device == VisionDevice::Cpu {
+        chat.cpu_vision = Some(checked.load_host_vision(vision_threads.into())?);
+    }
+    let chat = Arc::new(chat);
     let eos = vec![checked.config.eos_token_id];
     let pack = sha256(&serde_json::to_vec(&seal)?);
     let model = served_name.unwrap_or_else(|| {
@@ -2161,6 +2239,9 @@ async fn serve_ampweave(
                 InklingRunner::load(gpu, checked, context, pool, slots, max_rows, limit)?;
             if gpu_greedy {
                 model.enable_gpu_greedy()?;
+            }
+            if let Some(depth) = prompt_lookup_depth {
+                model.enable_prompt_lookup(depth.into())?;
             }
             metrics.report_startup(StartupStage::Warmup, None);
             model.warmup(eos[0])?;

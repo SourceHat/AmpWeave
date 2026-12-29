@@ -97,6 +97,8 @@ struct Metadata {
 
 #[derive(Serialize)]
 pub struct Layout {
+    #[serde(skip)]
+    pub host_encoder: bool,
     pub config: Config,
     pub processor: Processor,
     pub image_ids: [u32; 3],
@@ -151,18 +153,31 @@ impl Grid {
 
 impl Layout {
     pub fn inspect(dir: &Path, checkpoint: &Checkpoint) -> Result<Self> {
+        Self::inspect_weights(
+            dir,
+            &checkpoint.weights,
+            checkpoint.layout.hidden_size,
+            checkpoint.layout.vocab_size,
+        )
+    }
+
+    /// Validate the tower independently from the text trunk.
+    pub fn inspect_weights(
+        dir: &Path,
+        w: &crate::model::WeightArchive,
+        hidden: usize,
+        vocab: usize,
+    ) -> Result<Self> {
         let meta: Metadata = serde_json::from_reader(File::open(dir.join("config.json"))?)?;
         let cfg = meta.vision_config;
-        cfg.validate(checkpoint.layout.hidden_size)?;
+        cfg.validate(hidden)?;
         let image_ids = [
             meta.vision_start_token_id,
             meta.image_token_id,
             meta.vision_end_token_id,
         ];
         ensure!(
-            image_ids
-                .iter()
-                .all(|&id| (id as usize) < checkpoint.layout.vocab_size)
+            image_ids.iter().all(|&id| (id as usize) < vocab)
                 && image_ids.into_iter().collect::<BTreeSet<_>>().len() == image_ids.len(),
             "invalid MiMo image token IDs"
         );
@@ -174,7 +189,6 @@ impl Layout {
                 cfg.spatial_merge_size,
             ],
         )?;
-        let w = &checkpoint.weights;
         let h = cfg.hidden_size;
         let inner = cfg.intermediate_size;
         let merged = cfg.merged_width();
@@ -228,6 +242,7 @@ impl Layout {
             })
             .sum();
         Ok(Self {
+            host_encoder: false,
             config: cfg,
             processor,
             image_ids,

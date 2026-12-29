@@ -498,6 +498,22 @@ impl Pipeline {
         )
     }
 
+    pub(super) fn verify_decode(
+        &mut self,
+        segments: &[Segment<'_>],
+        accepted: impl FnOnce(&[Vec<f32>]) -> Result<Vec<usize>>,
+    ) -> Result<()> {
+        self.verify_output(
+            segments,
+            32,
+            true,
+            Head::score,
+            accepted,
+            |_, _, _, _, _, _| Ok(()),
+        )?;
+        Ok(())
+    }
+
     fn verify_output<T>(
         &mut self,
         segments: &[Segment<'_>],

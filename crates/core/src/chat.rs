@@ -153,6 +153,22 @@ struct TekkenTokenizer {
     special_count: u32,
 }
 
+// Tekken splits case boundaries and groups numbers from the right. First
+// isolate digit runs; a lookahead per digit would be quadratic on long inputs.
+fn tekken_split() -> Result<Split> {
+    let pattern = concat!(
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|",
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|",
+        r"\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    );
+    Split::new(
+        SplitPattern::Regex(pattern.to_owned()),
+        SplitDelimiterBehavior::Isolated,
+        false,
+    )
+    .map_err(|e| anyhow!("Mistral pre-tokenizer: {e}"))
+}
+
 impl TekkenTokenizer {
     fn piece(&self, encoded: &str) -> Vec<u32> {
         // The ByteLevel pre-tokenizer has already applied GPT-2 byte mapping.
@@ -189,8 +205,26 @@ impl TekkenTokenizer {
                 .map_err(|e| anyhow!("Mistral pre-tokenizer: {e}"))?;
         }
         let mut ids = Vec::new();
-        for (piece, _, _) in pre.get_splits(OffsetReferential::Original, OffsetType::None) {
-            ids.extend(self.piece(piece));
+        for (piece, (start, end), _) in
+            pre.get_splits(OffsetReferential::Original, OffsetType::Byte)
+        {
+            let original = &text[start..end];
+            if !original.starts_with(char::is_numeric) {
+                ids.extend(self.piece(piece));
+                continue;
+            }
+            // ByteLevel maps each UTF-8 byte to one symbol, including for
+            // non-ASCII numbers. Split only between complete code points.
+            let mut digits = original.chars();
+            let mut remaining = digits.clone().count();
+            let mut symbols = piece.chars();
+            while remaining > 0 {
+                let width = (remaining - 1) % 3 + 1;
+                let bytes: usize = digits.by_ref().take(width).map(char::len_utf8).sum();
+                let group = symbols.by_ref().take(bytes).collect::<String>();
+                ids.extend(self.piece(&group));
+                remaining -= width;
+            }
         }
         Ok(ids)
     }
@@ -243,6 +277,7 @@ pub struct ChatTokenizer {
     pub template_sha256: String,
     style: ChatStyle,
     vision: Option<Vision>,
+    pub cpu_vision: Option<crate::vision_cpu::Encoder>,
     reasoning_vision: Option<ReasoningVision>,
 }
 
@@ -358,7 +393,7 @@ impl ChatTokenizer {
             .build()
             .map_err(|e| anyhow!("Mistral BPE: {e}"))?;
         let mut tokenizer = Tokenizer::new(model);
-        let split = Split::new(SplitPattern::Regex(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+".to_owned()), SplitDelimiterBehavior::Isolated, false).map_err(|e| anyhow!("Mistral pre-tokenizer: {e}"))?;
+        let split = tekken_split()?;
         tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![
             split.into(),
             ByteLevel::new(false, false, false).into(),
@@ -416,6 +451,7 @@ impl ChatTokenizer {
             template_sha256: sha256(MISTRAL5_TEMPLATE.as_bytes()),
             style: ChatStyle::Mistral5,
             reasoning_vision: None,
+            cpu_vision: None,
             vision: None,
         })
     }
@@ -630,6 +666,7 @@ impl ChatTokenizer {
             ),
             style,
             reasoning_vision: None,
+            cpu_vision: None,
             vision: if style == ChatStyle::Inkling && gguf.is_none() {
                 Inkling::read(dir)?.vision_config
             } else {
@@ -853,7 +890,7 @@ const MISTRAL5_TEMPLATE: &str = r#"<s>
 {%- elif message.role == 'tool' %}[TOOL_RESULTS]{{ message.content }}[/TOOL_RESULTS]
 {%- endif -%}
 {%- endfor -%}
-{%- if add_generation_prompt and reasoning_effort != 'none' %}[THINK]{% endif -%}"#;
+{%- if add_generation_prompt %}[THINK]{% if reasoning_effort == 'none' %}[/THINK]{% endif %}{% endif -%}"#;
 
 fn structured_arguments(messages: &mut [Value]) {
     for m in messages {
@@ -960,10 +997,44 @@ mod reasoning_history_tests {
     use std::path::PathBuf;
 
     #[test]
+    fn tekken_groups_numbers_from_the_right_and_splits_case_boundaries() -> anyhow::Result<()> {
+        use super::*;
+        let mut tokenizer = Tokenizer::new(BPE::default());
+        tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![
+            tekken_split()?.into(),
+            ByteLevel::new(false, false, false).into(),
+        ])));
+        let vocab = [
+            "1", "2", "3", "4", "5", "6", "7", "12", "23", "45", "56", "67", "123", "234", "456",
+            "567", "1234", "A", "b", "C", "d", "Ab", "Cd", "AbCd",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| (t.to_owned(), 1000 + i as u32))
+        .collect();
+        let tekken = TekkenTokenizer {
+            vocab,
+            special_count: 1000,
+        };
+        let tokens = |s| tekken.plain(&tokenizer, s);
+        let id = |t: &str| tekken.vocab[t];
+        assert_eq!(tokens("1234")?, [id("1"), id("234")]);
+        assert_eq!(tokens("1234567")?, [id("1"), id("234"), id("567")]);
+        assert_eq!(tokens("AbCd")?, [id("Ab"), id("Cd")]);
+        Ok(())
+    }
+
+    #[test]
     fn mistral_formats_system_tools_and_continuation_in_tekken_order() -> anyhow::Result<()> {
         let mut env = minijinja::Environment::new();
         env.add_filter("tojson", super::python_json);
         let template = env.template_from_str(super::MISTRAL5_TEMPLATE)?;
+        // Omitting the span lets the model start thinking even in visible-only mode.
+        let visible = template.render(minijinja::context! {
+            messages => serde_json::json!([{"role":"user","content":"check"}]),
+            reasoning_effort => "none", add_generation_prompt => true,
+        })?;
+        assert_eq!(visible, "<s>[INST]check[/INST][THINK][/THINK]");
         let text = template.render(minijinja::context! {
             messages => serde_json::json!([
                 {"role":"system","content":"sys"},

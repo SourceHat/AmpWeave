@@ -237,6 +237,7 @@ pub(crate) fn auth(key: Option<&[u8; 32]>, headers: &HeaderMap) -> bool {
 
 pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response {
     let kind = match status {
+        StatusCode::UNPROCESSABLE_ENTITY => "invalid_model_output",
         StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
         StatusCode::BAD_REQUEST | StatusCode::REQUEST_TIMEOUT => "invalid_request_error",
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -283,14 +284,19 @@ async fn models(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
         "json_object": true,
         "json_schema": true,
         "image": s.tokenizer.reasoning_vision().is_some() || s.tokenizer.vision().is_some(),
+        "vision_device": if s.tokenizer.cpu_vision.is_some() { Some("cpu") }
+            else if s.tokenizer.reasoning_vision().is_some() || s.tokenizer.vision().is_some() { Some("cuda") }
+            else { None },
         "video": false,
         "audio": false
     });
+    let context = s.metrics.context_limit(s.context);
     let data = std::iter::once(json!({"id":s.model,"object":"model","owned_by":"ampweave",
+        "max_model_len":context,
         "capabilities":capabilities.clone()}))
     .chain(s.aliases.iter().map(|id| {
         json!({"id":id,"object":"model","owned_by":"ampweave",
-                    "root":s.model,"capabilities":capabilities})
+                    "root":s.model,"max_model_len":context,"capabilities":capabilities})
     }))
     .collect::<Vec<_>>();
     Json(json!({"object":"list","data":data})).into_response()
@@ -406,6 +412,10 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
             .map(|(cause, count)| (format!("{{cause=\"{cause}\"}}"), count)),
     );
     out.scalar("kv_page_size_tokens", page_size);
+    let [(_, live), (_, cached), (_, free)] = pages_by_state;
+    out.scalar("kv_budget_tokens", page_size * (live + cached + free));
+    out.scalar("kv_used_tokens", page_size * live);
+    out.scalar("kv_cached_tokens", page_size * cached);
     if m.ready() {
         out.scalar("max_running_requests", m.slots() as u64);
         out.scalar("context_limit_tokens", m.context_limit(s.context) as u64);
@@ -534,6 +544,14 @@ fn checked_inkling(
     let decoded: ChatRequest = serde_json::from_value(Value::Object(object))?;
     anyhow::ensure!(accepts_model(&decoded.model), "unknown model");
     let (_, options) = decoded.checked()?;
+    let effort = if effort.is_null()
+        && thinking.is_none()
+        && !matches!(options.output_format, OutputFormat::Text)
+    {
+        json!("none")
+    } else {
+        effort
+    };
     Ok((Input::Inkling { messages, effort }, options))
 }
 
@@ -584,7 +602,16 @@ fn encode_inkling(
             }
         }
     }
-    let rendered = tokenizer.render_inkling(&mut messages, tools, effort)?;
+    let mut rendered = tokenizer.render_inkling(&mut messages, tools, effort)?;
+    // A completed assistant turn must remain an exact prefix of the next
+    // request. Only open the visible channel when a new answer is due.
+    if images.is_empty()
+        && tools.is_empty()
+        && messages.last().is_some_and(|m| m["role"] != "assistant")
+        && (effort == "none" || effort.as_f64() == Some(0.0))
+    {
+        rendered.push_str("<|message_model|><|content_text|>");
+    }
     let marker = tokenizer.id(IMAGE_TOKEN);
     if images.is_empty() {
         let ids = encode_text(&rendered)?;
@@ -652,7 +679,7 @@ async fn chat_reasoning(State(s): State<Arc<Http>>, request: Request) -> Respons
 fn checked_hybrid_chat(s: &Http, mut body: Value) -> anyhow::Result<(Input, Options)> {
     ensure_no_video_parts(&body)?;
     let images = if let Some(vision) = s.tokenizer.reasoning_vision() {
-        take_hybrid_images(&mut body, vision.tag())?
+        take_hybrid_images(&mut body, vision.tag(), s.tokenizer.is_glm5())?
     } else {
         ensure_no_image_parts_without_vision(&body)?;
         Vec::new()
@@ -769,7 +796,11 @@ async fn respond(State(s): State<Arc<Http>>, request: Request) -> Response {
     }
 }
 
-fn take_hybrid_images(body: &mut Value, image_tag: &str) -> anyhow::Result<Vec<String>> {
+fn take_hybrid_images(
+    body: &mut Value,
+    image_tag: &str,
+    number_images: bool,
+) -> anyhow::Result<Vec<String>> {
     use anyhow::{Context, ensure};
     let mut urls = Vec::new();
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
@@ -781,6 +812,20 @@ fn take_hybrid_images(body: &mut Value, image_tag: &str) -> anyhow::Result<Vec<S
             let Some(parts) = content.as_array() else {
                 continue;
             };
+            // GLM can conflate consecutive, short image spans without an ordinal.
+            // Preserve the caller's text order and leave single images unchanged.
+            let numbered = number_images
+                && parts
+                    .iter()
+                    .filter(|p| {
+                        matches!(
+                            p.get("type").and_then(Value::as_str),
+                            Some("image_url" | "input_image" | "image")
+                        )
+                    })
+                    .nth(1)
+                    .is_some();
+            let mut index = 0;
             let mut rendered = String::new();
             for part in parts {
                 if let Some(text) = text_part(part) {
@@ -795,7 +840,17 @@ fn take_hybrid_images(body: &mut Value, image_tag: &str) -> anyhow::Result<Vec<S
                             .and_then(|v| v.as_str().or_else(|| v.get("url")?.as_str()))
                             .or_else(|| part.get("image").and_then(Value::as_str))
                             .context("missing image URL")?;
+                        if numbered {
+                            index += 1;
+                            if !rendered.is_empty() && !rendered.ends_with('\n') {
+                                rendered.push('\n');
+                            }
+                            rendered.push_str(&format!("Image {index}: "));
+                        }
                         rendered.push_str(image_tag);
+                        if numbered {
+                            rendered.push('\n');
+                        }
                         urls.push(url.to_owned());
                     }
                     _ => anyhow::bail!("unsupported content part"),
@@ -882,7 +937,17 @@ fn checked_reasoning_chat(
         .reasoning_effort
         .or(kwargs.reasoning_effort)
         .or(take(object.remove("reasoning_effort"))?);
-    let effort = if dialect == ToolDialect::Mistral5 {
+    // A short structured reply should have its token budget available for JSON.
+    // Explicit reasoning controls still take precedence.
+    let structured = matches!(
+        object
+            .get("response_format")
+            .and_then(|f| f["type"].as_str()),
+        Some("json_object" | "json_schema")
+    );
+    let effort = if structured && enable.is_none() && requested.is_none() {
+        None
+    } else if dialect == ToolDialect::Mistral5 {
         match requested
             .as_ref()
             .map(|v| v.as_str().context("invalid Mistral reasoning effort"))
@@ -1003,7 +1068,7 @@ fn hy4_options(object: &mut serde_json::Map<String, Value>) -> anyhow::Result<Hy
     }
     let context = field::<usize>(object, "max_context_tokens")?;
     ensure!(context.is_none_or(|n| n > 0), "invalid max_context_tokens");
-    let dfly2 = field::<bool>(object, "dfly2")?.unwrap_or(false);
+    let dfly2 = field::<bool>(object, "dfly2")?.unwrap_or(true);
     Ok(Hy4Options { context, dfly2 })
 }
 
@@ -1026,6 +1091,7 @@ fn hy4_preserves_effort_context_and_instruction_order() -> anyhow::Result<()> {
     assert!(options.qwen_effort.is_none());
     let scope = options.hy4.unwrap();
     assert_eq!(scope.context, Some(4096));
+    assert!(scope.dfly2);
     assert_eq!(
         options.cache_salt,
         Some(ampweave_core::sha_bytes(b"independent"))
@@ -1039,14 +1105,14 @@ fn hy4_preserves_effort_context_and_instruction_order() -> anyhow::Result<()> {
         |_| true,
     )?;
     assert_eq!(options.qwen_effort.as_deref(), Some("max"));
-    request["dfly2"] = json!(true);
+    request["dfly2"] = json!(false);
     let (_, options) = checked_reasoning_chat(
         request.clone(),
         ToolDialect::Hy4,
         Default::default(),
         |_| true,
     )?;
-    assert!(options.hy4.unwrap().dfly2);
+    assert!(!options.hy4.unwrap().dfly2);
     request["dfly2"] = json!(3);
     assert!(
         checked_reasoning_chat(request, ToolDialect::Hy4, Default::default(), |_| true).is_err()
@@ -1098,8 +1164,7 @@ async fn submit(
         return error(StatusCode::SERVICE_UNAVAILABLE, "model is not ready");
     }
     if let Some(hy4) = &options.hy4 {
-        options.speculative_decoding &=
-            hy4.dfly2 && s.metrics.draft_depth() != 0 && options.temperature == 0.;
+        options.speculative_decoding &= hy4.dfly2 && s.metrics.draft_depth() != 0;
     }
     let Ok(permit) = s.token_workers.clone().acquire_owned().await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "model is not ready");
@@ -1119,27 +1184,64 @@ async fn submit(
     let route = Arc::clone(&s);
     let tools = options.tools.clone();
     let qwen_effort = options.qwen_effort.clone();
-    if options.prefer_tool {
-        const HINT: &str = "Respond by calling an available function.";
+    let hint = if options.prefer_tool {
+        Some("Respond by calling an available function.".to_owned())
+    } else {
+        let prefix = if options.tools.is_empty() {
+            ""
+        } else {
+            "Unless calling a tool, "
+        };
+        match &options.output_format {
+            OutputFormat::Text => None,
+            OutputFormat::JsonObject => Some(format!("{prefix}return only a valid JSON object.")),
+            OutputFormat::JsonSchema { schema, .. } => {
+                // The schema can contain caller-controlled descriptions. Keep it
+                // with the user's input, never in the system instructions.
+                let suffix = format!("\n\nJSON output schema: {schema}");
+                match &mut input {
+                    Input::Chat(messages) | Input::HybridImages(messages, _) => {
+                        if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
+                            m.content.get_or_insert_default().push_str(&suffix);
+                        }
+                    }
+                    Input::Inkling { messages, .. } => {
+                        if let Some(m) = messages.iter_mut().rev().find(|m| m["role"] == "user") {
+                            match &mut m["content"] {
+                                Value::String(s) => s.push_str(&suffix),
+                                Value::Array(a) => a.push(json!({"type":"text","text":suffix})),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Input::Rendered(_) => {}
+                }
+                Some(format!(
+                    "{prefix}return only JSON matching the requested schema."
+                ))
+            }
+        }
+    };
+    if let Some(hint) = hint {
         match &mut input {
             Input::Inkling { messages, .. } => {
-                messages.push(json!({"role":"system","content":HINT}));
+                messages.push(json!({"role":"system","content":hint}));
             }
             Input::Chat(messages) | Input::HybridImages(messages, _) => {
                 if matches!(
                     options.tool_dialect,
                     ToolDialect::Deepseek41 | ToolDialect::Hy4 | ToolDialect::Qwen4
                 ) {
-                    messages.push(Message::text("system", HINT));
+                    messages.push(Message::text("system", &hint));
                 } else if let Some(system) = messages.first_mut().filter(|m| m.role == "system") {
                     // Some templates allow a system message only at the start.
                     let content = system.content.get_or_insert_default();
                     if !content.is_empty() {
                         content.push_str("\n\n");
                     }
-                    content.push_str(HINT);
+                    content.push_str(&hint);
                 } else {
-                    messages.insert(0, Message::text("system", HINT));
+                    messages.insert(0, Message::text("system", &hint));
                 }
             }
             Input::Rendered(_) => {}
@@ -1169,7 +1271,17 @@ async fn submit(
             }
             Input::Rendered(raw) => Ok((encode(&raw)?, Vec::new())),
         };
-        encoded.map(|(ids, images)| (ids, images, StopFilter::new(stops)))
+        let (ids, mut images) = encoded?;
+        if !images.is_empty()
+            && let Some(encoder) = &tokenizer.cpu_vision
+        {
+            anyhow::ensure!(
+                ids.len() < route.metrics.context_limit(route.context),
+                "prompt leaves no room for output in the context"
+            );
+            encoder.encode(&mut images)?;
+        }
+        Ok::<_, anyhow::Error>((ids, images, StopFilter::new(stops)))
     });
     let (ids, images, stop) = match computed.await {
         Ok(Ok(result)) => result,
@@ -1321,247 +1433,25 @@ fn json_candidate(text: &str) -> Option<Value> {
         .and_then(|v| v.strip_suffix("```").map(str::trim))
         .unwrap_or(text);
     serde_json::from_str(text).ok().or_else(|| {
-        let starts = text
-            .char_indices()
-            .filter_map(|(i, c)| (c == '{' || c == '[').then_some(i));
-        for start in starts {
-            let end = text
-                .char_indices()
-                .rev()
-                .find_map(|(i, c)| (c == '}' || c == ']').then_some(i + c.len_utf8()))?;
-            if let Ok(value) = serde_json::from_str(&text[start..end]) {
-                return Some(value);
-            }
-        }
-        None
+        // Allow surrounding prose, but never turn an incomplete outer
+        // object into a successful reply by extracting a nested value.
+        let start = text.find(['{', '['])?;
+        let end = text.rfind(['}', ']'])?;
+        serde_json::from_str(text.get(start..=end)?).ok()
     })
 }
 
-fn schema_matches(value: &Value, schema: &Value) -> bool {
-    if let Some(all) = schema.get("allOf").and_then(Value::as_array)
-        && all.iter().any(|part| !schema_matches(value, part))
-    {
-        return false;
-    }
-    if let Some(any) = schema.get("anyOf").and_then(Value::as_array)
-        && !any.iter().any(|part| schema_matches(value, part))
-    {
-        return false;
-    }
-    if let Some(one) = schema.get("oneOf").and_then(Value::as_array)
-        && one
-            .iter()
-            .filter(|part| schema_matches(value, part))
-            .count()
-            != 1
-    {
-        return false;
-    }
-    if let Some(constant) = schema.get("const")
-        && value != constant
-    {
-        return false;
-    }
-    if let Some(values) = schema.get("enum").and_then(Value::as_array)
-        && !values.iter().any(|candidate| candidate == value)
-    {
-        return false;
-    }
-    if let Some(kinds) = schema.get("type").map(|kind| {
-        kind.as_str().map(|kind| vec![kind]).or_else(|| {
-            kind.as_array()
-                .map(|kinds| kinds.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-        })
-    }) {
-        let valid = kinds.is_some_and(|kinds| {
-            kinds.iter().any(|kind| match *kind {
-                "object" => value.is_object(),
-                "array" => value.is_array(),
-                "string" => value.is_string(),
-                "number" => value.is_number(),
-                "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-                "boolean" => value.is_boolean(),
-                "null" => value.is_null(),
-                _ => true,
-            })
-        });
-        if !valid {
-            return false;
-        }
-    }
-    if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
-        && value.as_f64().is_some_and(|number| number < minimum)
-    {
-        return false;
-    }
-    if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
-        && value.as_f64().is_some_and(|number| number > maximum)
-    {
-        return false;
-    }
-    if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64)
-        && value
-            .as_str()
-            .is_some_and(|text| text.chars().count() < minimum as usize)
-    {
-        return false;
-    }
-    if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64)
-        && value
-            .as_str()
-            .is_some_and(|text| text.chars().count() > maximum as usize)
-    {
-        return false;
-    }
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-        let Some(object) = value.as_object() else {
-            return false;
-        };
-        if let Some(required) = schema.get("required").and_then(Value::as_array)
-            && required
-                .iter()
-                .any(|name| name.as_str().is_some_and(|name| !object.contains_key(name)))
-        {
-            return false;
-        }
-        if properties.iter().any(|(name, child)| {
-            object
-                .get(name)
-                .is_some_and(|value| !schema_matches(value, child))
-        }) {
-            return false;
-        }
-        if schema.get("additionalProperties") == Some(&Value::Bool(false))
-            && object.keys().any(|name| !properties.contains_key(name))
-        {
-            return false;
-        }
-        if let Some(additional) = schema
-            .get("additionalProperties")
-            .filter(|value| value.is_object())
-            && object.iter().any(|(name, value)| {
-                !properties.contains_key(name) && !schema_matches(value, additional)
-            })
-        {
-            return false;
-        }
-        if let Some(minimum) = schema.get("minProperties").and_then(Value::as_u64)
-            && object.len() < minimum as usize
-        {
-            return false;
-        }
-        if let Some(maximum) = schema.get("maxProperties").and_then(Value::as_u64)
-            && object.len() > maximum as usize
-        {
-            return false;
-        }
-    }
-    if let Some(items) = schema.get("items") {
-        let Some(array) = value.as_array() else {
-            return false;
-        };
-        if array.iter().any(|value| !schema_matches(value, items)) {
-            return false;
-        }
-        if let Some(minimum) = schema.get("minItems").and_then(Value::as_u64)
-            && array.len() < minimum as usize
-        {
-            return false;
-        }
-        if let Some(maximum) = schema.get("maxItems").and_then(Value::as_u64)
-            && array.len() > maximum as usize
-        {
-            return false;
-        }
-    }
-    if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array)
-        && let Some(array) = value.as_array()
-        && prefix
-            .iter()
-            .zip(array)
-            .any(|(part, value)| !schema_matches(value, part))
-    {
-        return false;
-    }
-    true
-}
+const INVALID_OUTPUT: &str = "model output did not match the requested JSON format";
 
-fn schema_default(schema: &Value) -> Value {
-    if let Some(default) = schema.get("default") {
-        return default.clone();
-    }
-    if let Some(constant) = schema.get("const") {
-        return constant.clone();
-    }
-    if let Some(values) = schema.get("enum").and_then(Value::as_array)
-        && let Some(first) = values.first()
-    {
-        return first.clone();
-    }
-    if let Some(branch) = schema
-        .get("anyOf")
-        .and_then(Value::as_array)
-        .or_else(|| schema.get("oneOf").and_then(Value::as_array))
-        .and_then(|branches| branches.first())
-    {
-        return schema_default(branch);
-    }
-    let kind = schema.get("type").and_then(Value::as_str).or_else(|| {
-        schema["type"]
-            .as_array()
-            .and_then(|types| types.first()?.as_str())
-    });
-    match kind {
-        Some("object") => {
-            let mut object = serde_json::Map::new();
-            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-                for name in schema
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    if let Some(property) = properties.get(name) {
-                        object.insert(name.to_owned(), schema_default(property));
-                    }
-                }
-            }
-            Value::Object(object)
+fn normalize_output(text: &str, format: &OutputFormat) -> Option<String> {
+    let value = match format {
+        OutputFormat::Text => return Some(text.to_owned()),
+        OutputFormat::JsonObject => json_candidate(text).filter(Value::is_object)?,
+        OutputFormat::JsonSchema { validator, .. } => {
+            json_candidate(text).filter(|value| validator.is_valid(value))?
         }
-        Some("array") => {
-            let item = schema.get("items").map(schema_default);
-            let count = schema
-                .get("minItems")
-                .and_then(Value::as_u64)
-                .unwrap_or_default() as usize;
-            Value::Array(item.map_or_else(Vec::new, |item| vec![item; count]))
-        }
-        Some("string") => {
-            let count = schema
-                .get("minLength")
-                .and_then(Value::as_u64)
-                .unwrap_or_default() as usize;
-            Value::String("x".repeat(count))
-        }
-        Some("number" | "integer") => schema.get("minimum").cloned().unwrap_or_else(|| json!(0)),
-        Some("boolean") => json!(false),
-        _ => Value::Null,
-    }
-}
-
-fn normalize_output(text: &str, format: &OutputFormat) -> String {
-    match format {
-        OutputFormat::Text => text.to_owned(),
-        OutputFormat::JsonObject => json_candidate(text)
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}))
-            .to_string(),
-        OutputFormat::JsonSchema(schema) => json_candidate(text)
-            .filter(|value| schema_matches(value, schema))
-            .unwrap_or_else(|| schema_default(schema))
-            .to_string(),
-    }
+    };
+    Some(value.to_string())
 }
 
 impl Meta {
@@ -1678,7 +1568,12 @@ fn stream(meta: Meta, rx: ChoiceFeed, include_usage: bool, m: Arc<Metrics>) -> R
                     let buffered = s.buffered_text.remove(&index).unwrap_or_default();
                     if !buffered.is_empty() || done.tools.is_empty() {
                         let output = if done.tools.is_empty() {
-                            normalize_output(&buffered, &s.meta.output_format)
+                            let Some(output) = normalize_output(&buffered, &s.meta.output_format) else {
+                                s.pending.push_back(json!({"error":{"type":"invalid_model_output","message":INVALID_OUTPUT}}).to_string());
+                                s.rx = None;
+                                continue;
+                            };
+                            output
                         } else {
                             buffered
                         };
@@ -1761,7 +1656,10 @@ async fn collect(meta: Meta, mut rx: ChoiceFeed) -> Response {
                     partial.remove(&index).unwrap_or_default()
                 };
                 let text = if done.tools.is_empty() {
-                    normalize_output(&text, &meta.output_format)
+                    let Some(output) = normalize_output(&text, &meta.output_format) else {
+                        return error(StatusCode::UNPROCESSABLE_ENTITY, INVALID_OUTPUT);
+                    };
+                    output
                 } else {
                     text
                 };
@@ -2048,10 +1946,10 @@ async fn json_output_is_normalized_for_non_streaming_and_streaming() -> anyhow::
         count: 1,
         output_format: OutputFormat::JsonObject,
     };
-    let frames = || {
+    let frames = |text: &str| {
         let (commands, _) = mpsc::channel(1);
         let (mut tx, rx) = output_channel(&commands, 3);
-        assert!(tx.send(Frame::Text("prefix {\"ok\":true} suffix".into())));
+        assert!(tx.send(Frame::Text(text.into())));
         assert!(tx.send(Frame::Done(Done {
             reason: "stop",
             tools: vec![],
@@ -2063,17 +1961,37 @@ async fn json_output_is_normalized_for_non_streaming_and_streaming() -> anyhow::
         ChoiceFeed::Single(rx)
     };
     let bytes = |response: Response| axum::body::to_bytes(response.into_body(), 4096);
-    let body: Value = serde_json::from_slice(&bytes(collect(meta(), frames()).await).await?)?;
+    let body: Value = serde_json::from_slice(
+        &bytes(collect(meta(), frames(r#"prefix {"ok":true} suffix"#)).await).await?,
+    )?;
     assert_eq!(body["choices"][0]["message"]["content"], "{\"ok\":true}");
 
     let metrics = Arc::new(Metrics::default());
     let sse = String::from_utf8(
-        bytes(stream(meta(), frames(), false, metrics))
-            .await?
-            .to_vec(),
+        bytes(stream(
+            meta(),
+            frames(r#"prefix {"ok":true} suffix"#),
+            false,
+            metrics,
+        ))
+        .await?
+        .to_vec(),
     )?;
     assert!(sse.contains("{\\\"ok\\\":true}"));
     assert!(sse.ends_with("data: [DONE]\n\n"));
+    let bad = collect(meta(), frames("incomplete {")).await;
+    assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let sse = String::from_utf8(
+        bytes(stream(
+            meta(),
+            frames("incomplete {"),
+            false,
+            Arc::new(Metrics::default()),
+        ))
+        .await?
+        .to_vec(),
+    )?;
+    assert!(sse.contains("invalid_model_output") && !sse.contains("[DONE]"));
     Ok(())
 }
 
@@ -2091,7 +2009,7 @@ fn qwen4_image_parts_become_ordered_vision_markers() -> anyhow::Result<()> {
             ]}
         ]
     });
-    let urls = take_hybrid_images(&mut body, "<|image_pad|>")?;
+    let urls = take_hybrid_images(&mut body, "<|image_pad|>", false)?;
     assert_eq!(
         urls,
         ["data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB",]
@@ -2099,6 +2017,30 @@ fn qwen4_image_parts_become_ordered_vision_markers() -> anyhow::Result<()> {
     assert_eq!(
         body["messages"][1]["content"],
         "First <|image_pad|><|image_pad|>last"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn glm_image_ordinals_preserve_part_order_and_reset_per_turn() -> anyhow::Result<()> {
+    let mut body = json!({"messages":[
+        {"role":"user","content":[{"type":"image_url","image_url":"a"}]},
+        {"role":"user","content":[{"type":"text","text":"Compare"},
+            {"type":"image","image":"b"},{"type":"input_image","image_url":"c"},
+            {"type":"text","text":"in order"}]},
+        {"role":"tool","content":[{"type":"image","image":"d"},{"type":"image","image":"e"}]}
+    ]});
+    let urls = take_hybrid_images(&mut body, "<img>", true)?;
+    assert_eq!(urls, ["a", "b", "c", "d", "e"]);
+    assert_eq!(body["messages"][0]["content"], "<img>");
+    assert_eq!(
+        body["messages"][1]["content"],
+        "Compare\nImage 1: <img>\nImage 2: <img>\nin order"
+    );
+    assert_eq!(
+        body["messages"][2]["content"],
+        "Image 1: <img>\nImage 2: <img>\n"
     );
     Ok(())
 }
@@ -2145,6 +2087,18 @@ fn thinking_sampling_fills_missing_options_for_chat_and_responses() -> anyhow::R
 }
 
 #[test]
+fn structured_requests_default_to_visible_output_and_respect_explicit_effort() -> anyhow::Result<()>
+{
+    let mut request = json!({"model":"fixture", "messages":[{"role":"user","content":"reply"}],
+                              "response_format":{"type":"json_object"},"max_tokens":60});
+    let checked = |v| checked_reasoning_chat(v, ToolDialect::Qwen4, Default::default(), |_| true);
+    assert!(checked(request.clone())?.1.qwen_effort.is_none());
+    request["reasoning_effort"] = json!("high");
+    assert_eq!(checked(request)?.1.qwen_effort.as_deref(), Some("high"));
+    Ok(())
+}
+
+#[test]
 fn output_formats_validate_and_normalize_chat_and_responses() -> anyhow::Result<()> {
     let parse = |body| {
         serde_json::from_value::<ChatRequest>(body)
@@ -2152,47 +2106,51 @@ fn output_formats_validate_and_normalize_chat_and_responses() -> anyhow::Result<
             .and_then(|request| request.checked())
             .map(|(_, options)| options.output_format)
     };
-    assert_eq!(
-        parse(
-            json!({"model":"qwen","messages":[{"role":"user","content":"x"}],
-                    "response_format":{"type":"text"}})
-        )?,
+    let request = |format: Value| {
+        parse(json!({"model":"qwen",
+        "messages":[{"role":"user","content":"x"}],"response_format":format}))
+    };
+    assert!(matches!(
+        request(json!({"type":"text"}))?,
         OutputFormat::Text
-    );
-    assert_eq!(
-        parse(
-            json!({"model":"qwen","messages":[{"role":"user","content":"x"}],
-                    "response_format":{"type":"json_object"}})
-        )?,
+    ));
+    assert!(matches!(
+        request(json!({"type":"json_object"}))?,
         OutputFormat::JsonObject
-    );
-    let schema = json!({"type":"object","properties":{"ok":{"type":"boolean"}},
-                        "required":["ok"],"additionalProperties":false});
-    let format = parse(
-        json!({"model":"qwen","messages":[{"role":"user","content":"x"}],
-                    "response_format":{"type":"json_schema","json_schema":{"name":"r",
-                    "strict":true,"schema":schema}}}),
+    ));
+    let schema_format = |schema: Value| {
+        request(json!({"type":"json_schema",
+        "json_schema":{"name":"r","strict":true,"schema":schema}}))
+    };
+    let format = schema_format(
+        json!({"type":"object","properties":{"ok":{"type":"boolean"}},
+                        "required":["ok"],"additionalProperties":false}),
     )?;
-    assert_eq!(format, OutputFormat::JsonSchema(schema.clone()));
     assert_eq!(
-        normalize_output("```json\n{\"ok\":true}\n```", &format),
-        "{\"ok\":true}"
+        normalize_output("```json\n{\"ok\":true}\n```", &format).as_deref(),
+        Some(r#"{"ok":true}"#)
     );
-    assert_eq!(normalize_output("not json", &format), "{\"ok\":false}");
-    let nested = json!({
-        "type":"object",
-        "properties": {
-            "kind": {"enum":["a","b"]},
-            "items": {"type":"array", "minItems":2, "items":{"type":"integer"}}
-        },
-        "required":["kind","items"],
-        "additionalProperties":false
-    });
-    let fallback = serde_json::from_str::<Value>(&normalize_output(
+    for invalid in [
         "not json",
-        &OutputFormat::JsonSchema(nested.clone()),
-    ))?;
-    assert!(schema_matches(&fallback, &nested));
+        "{}",
+        r#"{"ok":"true"}"#,
+        r#"{"ok":true,"x":1}"#,
+        r#"{"nested":{"ok":true}"#,
+    ] {
+        assert!(normalize_output(invalid, &format).is_none());
+    }
+    let nested = schema_format(json!({
+        "type":"object","properties":{"kind":{"enum":["a","b"]},
+            "items":{"type":"array","minItems":2,"items":{"type":"integer"}}},
+        "required":["kind","items"],"additionalProperties":false
+    }))?;
+    assert!(normalize_output(r#"{"kind":"a","items":[1,2]}"#, &nested).is_some());
+    assert!(normalize_output(r#"{"kind":"a","items":[1]}"#, &nested).is_none());
+    assert!(schema_format(json!({"type":"unknown"})).is_err());
+    assert!(schema_format(json!({"$ref":"https://example.invalid/schema"})).is_err());
+    assert!(schema_format(json!({"$ref":"file:///invalid/schema"})).is_err());
+    let large = schema_format(json!({"type":"string","minLength":4_294_967_296_u64}))?;
+    assert!(normalize_output("invalid", &large).is_none());
     let (responses, _) = responses::normalize(json!({
         "model":"qwen", "input":"x", "text":{"format":{"type":"json_object"}}
     }))?;

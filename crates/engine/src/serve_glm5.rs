@@ -37,12 +37,17 @@ pub(super) struct Args {
     idle_chunk: usize,
     #[arg(long, default_value_t = 256)]
     mixed_chunk: usize,
-    /// Enable the checkpoint's original one-token MTP head for greedy decode.
+    /// Verify the checkpoint's one-token MTP head during greedy or sampled decode.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
     mtp_depth: u8,
     /// Load the checkpoint's original image encoder.
     #[arg(long)]
     vision: bool,
+    /// Device for the image encoder. Packed visual projections are expanded once at load.
+    #[arg(long, value_enum, default_value = "cpu", requires = "vision")]
+    vision_device: super::VisionDevice,
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
+    vision_threads: u8,
     /// Optional residency ceiling per selected device, in MiB.
     #[arg(long)]
     vram_limit_mib: Option<u64>,
@@ -89,13 +94,13 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     let checked = Checkpoint::open(&args.model_dir)?;
     let mut chat = ChatTokenizer::load_glm5(&args.model_dir)?;
     let vision = if args.vision {
-        let layout = ampweave_core::glm5::vision::Layout::inspect(&args.model_dir, &checked)?;
+        let mut layout = ampweave_core::glm5::vision::Layout::inspect(&args.model_dir, &checked)?;
+        layout.host_encoder = args.vision_device == super::VisionDevice::Cpu;
         chat = chat.with_glm5_vision(layout.processor.clone(), layout.image_ids)?;
         Some(Arc::new(layout))
     } else {
         None
     };
-    let chat = Arc::new(chat);
     let draft_snapshot = (args.mtp_depth == 1).then(|| args.model_dir.clone());
     let draft_sidecar = draft_snapshot
         .as_ref()
@@ -136,6 +141,21 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             vision.as_deref().map(|layout| &layout.processor),
         ))?),
     };
+    if let Some(layout) = vision.as_ref().filter(|layout| layout.host_encoder) {
+        let tower = ampweave_core::vision_cpu::Glm::load(
+            &checked.weights,
+            layout,
+            super::vision_reconstructor(
+                devices.first().context("empty GLM5 device set")?,
+                &checked.weights,
+            ),
+        )?;
+        chat.cpu_vision = Some(ampweave_core::vision_cpu::Encoder::new(
+            tower,
+            args.vision_threads.into(),
+        )?);
+    }
+    let chat = Arc::new(chat);
     let mut scheduler = Scheduler::new_paged_recurrent(
         args.kv_tokens,
         args.max_running,

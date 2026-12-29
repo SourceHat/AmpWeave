@@ -373,6 +373,7 @@ struct Scratch {
 
 pub struct Encoder {
     config: Config,
+    max_image_tokens: usize,
     patch: Plane,
     patch_bias: Plane,
     position: Plane,
@@ -386,6 +387,47 @@ pub struct Encoder {
 pub(in crate::native) struct StoredImage {
     pub span: ImageSpan,
     pub values: Option<Plane>,
+}
+
+impl StoredImage {
+    pub(in crate::native) fn from_host(
+        gpu: &Gpu,
+        image: ImageInput,
+        merge: usize,
+        width: usize,
+        available: usize,
+    ) -> Result<Self> {
+        ensure!(
+            image.tokens > 0
+                && image.patches.is_empty()
+                && image.patch_rows.is_multiple_of(merge)
+                && image.patch_cols.is_multiple_of(merge),
+            "invalid host vision payload"
+        );
+        let span = ImageSpan {
+            first: image.first_token,
+            rows: image.patch_rows / merge,
+            cols: image.patch_cols / merge,
+        };
+        ensure!(
+            span.rows.checked_mul(span.cols) == Some(image.tokens),
+            "invalid host vision grid"
+        );
+        let values = image
+            .embeddings
+            .map(|host| -> Result<_> {
+                ensure!(
+                    image.tokens.checked_mul(width) == Some(host.len()),
+                    "invalid host vision width"
+                );
+                if host.len() * 2 > available {
+                    return Err(ImageRejection::DeviceMemory.into());
+                }
+                gpu.upload(&host)
+            })
+            .transpose()?;
+        Ok(Self { span, values })
+    }
 }
 
 impl Encoder {
@@ -427,11 +469,26 @@ impl Encoder {
             patch: gpu.upload(&weights.read_f16(&format!("{PREFIX}.patch_embed.proj.weight"))?)?,
             patch_bias: gpu
                 .upload(&weights.read_f16(&format!("{PREFIX}.patch_embed.proj.bias"))?)?,
-            position: gpu.upload(&weights.read_f16(&format!("{PREFIX}.pos_embed.weight"))?)?,
+            // The interpolation kernel consumes BF16, unlike the FP16 projections.
+            position: {
+                let name = format!("{PREFIX}.pos_embed.weight");
+                let mut values = weights.read_u16(&name)?;
+                if weights.tensor(&name)?.dtype == ampweave_core::model::Dtype::F16 {
+                    for word in &mut values {
+                        *word =
+                            half::bf16::from_f32(half::f16::from_bits(*word).to_f32()).to_bits();
+                    }
+                }
+                gpu.upload(&values)?
+            },
             merger_norm: Norm::load(gpu, weights, &format!("{PREFIX}.merger.norm"))?,
             merge_up: projection("merger.linear_fc1", m, m)?,
             merge_down: projection("merger.linear_fc2", m, cfg.out_hidden_size)?,
             dense_elements,
+            max_image_tokens: layout
+                .processor
+                .max_tokens()
+                .min(65536 / cfg.spatial_merge_size.pow(2)),
             config: layout.config,
         })
     }
@@ -479,6 +536,28 @@ impl Encoder {
         Ok(StoredImage { span, values })
     }
 
+    // Scratch is reused serially; embeddings stay live for each admitted lane.
+    pub(in crate::native) fn serving_bytes(&self, slots: usize) -> u64 {
+        let output = self.max_image_tokens * self.config.out_hidden_size * 2;
+        (self.encode_bytes(self.max_image_tokens) + slots.saturating_sub(1) * output) as u64
+    }
+
+    fn encode_bytes(&self, tokens: usize) -> usize {
+        let cfg = &self.config;
+        let rows = tokens * cfg.spatial_merge_size.pow(2);
+        let hidden = rows * cfg.hidden_size;
+        let mlp = (rows * cfg.padded_intermediate()).max(hidden);
+        let output = tokens * cfg.out_hidden_size;
+        let padded = rows * cfg.num_heads * ATTENTION_WIDTH;
+        4 * (hidden + mlp.max(output))
+            + 2 * (hidden
+                + mlp
+                + self.dense_elements
+                + 4 * padded
+                + rows * cfg.patch_width()
+                + output)
+    }
+
     fn encode_limited(&self, gpu: &Gpu, image: &Image, limit: usize) -> Result<Plane> {
         let cfg = &self.config;
         let [t, gh, gw] = image.grid;
@@ -500,13 +579,7 @@ impl Encoder {
         let output_elements = image.text_tokens * cfg.out_hidden_size;
         let tmp_elements = mlp_elements.max(output_elements);
         let padded = rows * cfg.num_heads * ATTENTION_WIDTH;
-        let bytes = 4 * (rows_hidden + tmp_elements)
-            + 2 * (rows_hidden
-                + mlp_elements
-                + self.dense_elements
-                + 4 * padded
-                + rows * patch_width
-                + output_elements);
+        let bytes = self.encode_bytes(image.text_tokens);
         if bytes > gpu.memory()?.0.min(limit) {
             return Err(ImageRejection::DeviceMemory.into());
         }

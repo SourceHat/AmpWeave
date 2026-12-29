@@ -318,6 +318,10 @@ pub(super) fn load(
     let mut columns = BTreeMap::new();
     let mut dense = BTreeMap::new();
     ckpt.stream_weights(|name, tensor, source| {
+        if ckpt.host_tensor(name) {
+            std::io::copy(source, &mut std::io::sink())?;
+            return Ok(());
+        }
         let bytes = tensor.byte_len().try_into()?;
         let unchecked = |_: &[u8]| Ok(());
         if let Some((_, kind)) = name.split_once(".mlp.experts.") {
@@ -380,6 +384,10 @@ pub(super) fn load_stock(
     let mut dense = BTreeMap::new();
     let mut stager = Stager::new(gpu)?;
     let load = |name: &str, tensor: &TensorMeta, source: &mut dyn Read| -> Result<()> {
+        if ckpt.host_tensor(name) {
+            std::io::copy(source, &mut std::io::sink())?;
+            return Ok(());
+        }
         if let Some((layer, expert)) = name.split_once(".mlp.experts.") {
             let layer = layer
                 .strip_prefix("model.llm.layers.")
@@ -418,7 +426,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires one Meshify-admitted CUDA GPU and a dense tensor fixture"]
+    #[ignore = "requires one admitted CUDA GPU and a dense tensor fixture"]
     fn cancelled_weight_read_drains_staging() -> Result<()> {
         use ampweave_core::model::{LoadCancel, WeightArchive};
         use std::{fs::OpenOptions, io::Write, path::PathBuf};
@@ -479,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires one Meshify-admitted CUDA GPU"]
+    #[ignore = "requires one admitted CUDA GPU"]
     fn weight_staging_overlaps_transfers_across_loaders() -> Result<()> {
         let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
         ensure!(uuid.starts_with("GPU-") && !uuid.contains(','));

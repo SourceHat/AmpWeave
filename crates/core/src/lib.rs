@@ -17,6 +17,7 @@ pub mod qwen_hybrid;
 pub mod qwen_image;
 pub mod scheduler;
 pub mod transport;
+pub mod vision_cpu;
 pub mod w4a8;
 pub mod wan;
 

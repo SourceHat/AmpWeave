@@ -183,6 +183,11 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
     assert_eq!(listed["data"].as_array().unwrap().len(), 2);
     assert_eq!(listed["data"][1]["id"], "fixture-legacy");
     assert_eq!(listed["data"][1]["root"], "fixture");
+    for model in listed["data"].as_array().unwrap() {
+        assert_eq!(model["max_model_len"], 160);
+        assert_eq!(model["capabilities"]["image"], false);
+        assert!(model["capabilities"]["vision_device"].is_null());
+    }
     let endpoint = format!("{base}/v1/chat/completions");
     let body = json!({
         "model":"fixture-legacy",
@@ -195,7 +200,7 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
         "top_k":20,
         "frequency_penalty":0.0,
         "metadata":{"source":"fixture"},
-        "litellm_params":{"model":"meshify/glm-5.3-flash"},
+        "litellm_params":{"model":"local/glm-5.3-flash"},
     });
     let make = |value: &Value| {
         client
@@ -393,7 +398,10 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
                 .parse::<usize>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(pages.into_iter().sum::<usize>(), 256 / 16);
+    assert_eq!(pages.iter().sum::<usize>(), 256 / 16);
+    assert!(metrics.contains("ampweave_kv_budget_tokens 256\n"));
+    assert!(metrics.contains(&format!("ampweave_kv_used_tokens {}\n", pages[0] * 16)));
+    assert!(metrics.contains(&format!("ampweave_kv_cached_tokens {}\n", pages[1] * 16)));
     assert_eq!(computed(&metrics)?, 1 + 101 + 129 + 2);
     assert!(metrics.contains("ampweave_ready 1\n"));
     assert!(!metrics.contains("ampweave_startup_"));
@@ -564,6 +572,7 @@ async fn responses_use_shared_admission_and_metrics() -> Result<()> {
         401
     );
     assert_eq!(send(&body).send().await?.status(), 503);
+    let observed = metrics.clone();
     let owner = std::thread::spawn(move || {
         worker::run(Fake::default(), &tokenizer, &[5], scheduler, rx, metrics)
     });
@@ -655,6 +664,15 @@ async fn responses_use_shared_admission_and_metrics() -> Result<()> {
         chat["usage"]["completion_tokens"]
     );
     let generated = 2 * chat["usage"]["completion_tokens"].as_u64().unwrap() + 1;
+    // The final frame can reach the client before the owner retires the slot.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while observed.completed.load(Relaxed) + observed.failed.load(Relaxed) < 3
+            || observed.active.load(Relaxed) != 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
     let stats = client
         .get(format!("{base}/metrics"))
         .bearer_auth("fixture-key")

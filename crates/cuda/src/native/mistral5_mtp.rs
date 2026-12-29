@@ -1,7 +1,9 @@
 //! One-token greedy predictions from the embedded Mistral auxiliary block.
 //! Its KV cursor is independent of the target's prompt and decode cursor.
 use super::{DeviceInput, Matrix, RequestState, Runner};
-use ampweave_core::scheduler::{Batch, GenerationRow, RequestId, ScoreRow};
+use ampweave_core::scheduler::{
+    Batch, DraftLane, GenerationRow, RequestId, SampledDraft, ScoreRow,
+};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
@@ -117,9 +119,28 @@ impl Runner {
         greedy: bool,
         limits: &[usize],
     ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        self.generate(batch, greedy, limits, None)
+    }
+
+    pub fn score_sampled(
+        &mut self,
+        batch: &Batch,
+        limits: &[usize],
+        sampling: SampledDraft<'_>,
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
+        self.generate(batch, false, limits, Some(sampling))
+    }
+
+    fn generate(
+        &mut self,
+        batch: &Batch,
+        greedy: bool,
+        limits: &[usize],
+        mut sampling: Option<SampledDraft<'_>>,
+    ) -> Result<Vec<(RequestId, GenerationRow)>> {
         let mut proposals = BTreeMap::new();
-        if self.mtp_enabled && greedy {
-            for (item, &limit) in batch.items.iter().zip(limits) {
+        if self.mtp_enabled && (greedy || sampling.is_some()) {
+            for (index, (item, &limit)) in batch.items.iter().zip(limits).enumerate() {
                 if limit == 0 || item.prefill || !item.logits || item.tokens.len() != 1 {
                     continue;
                 }
@@ -130,28 +151,61 @@ impl Runner {
                 ensure!(item.start_pos == dev.position);
                 dev.reserve(&self.gpu, dev.position + 2, self.context)?;
                 if let Some(next) = self.draft_step(&mut dev, item.tokens[0], true)? {
-                    proposals.insert(item.id, next);
+                    proposals.insert(item.id, (index, next));
                 }
                 self.device_states.insert(item.id, dev);
             }
         }
         let mut rows = Vec::new();
         for (id, row) in self.score(batch, greedy)? {
-            let (Some(&proposed), ScoreRow::Greedy(verified)) = (proposals.get(&id), &row) else {
+            let Some(&(index, proposed)) = proposals.get(&id) else {
                 rows.push((id, GenerationRow::Single(row)));
+                continue;
+            };
+            let mut pick = |row: ScoreRow| -> Result<Option<u32>> {
+                match row {
+                    ScoreRow::Greedy(token) => Ok(Some(token)),
+                    ScoreRow::Invalid => Ok(None),
+                    ScoreRow::Logits(scores) => {
+                        let sampler = sampling
+                            .as_mut()
+                            .context("missing Mistral target sampler")?;
+                        ensure!(sampler.lanes.get(index) == Some(&true));
+                        let lane = DraftLane {
+                            index,
+                            proposals: &[],
+                            scores: &[&scores],
+                        };
+                        match (sampler.verify)(&[lane])?.pop() {
+                            Some((GenerationRow::Sampled(token), 1)) => Ok(Some(token)),
+                            Some((GenerationRow::Single(ScoreRow::Invalid), 0)) => Ok(None),
+                            _ => anyhow::bail!("invalid Mistral target sample"),
+                        }
+                    }
+                }
+            };
+            let Some(verified) = pick(row)? else {
+                rows.push((id, GenerationRow::Single(ScoreRow::Invalid)));
                 continue;
             };
             // Commit after comparison. A miss never writes speculative GDP,
             // convolution or attention state, so there is nothing to rewind.
-            let mut tokens = vec![*verified];
-            if proposed == *verified {
+            let mut tokens = vec![verified];
+            if proposed == verified {
                 let mut dev = self
                     .device_states
                     .remove(&id)
                     .context("missing Mistral verification state")?;
                 self.draft_step(&mut dev, proposed, false)?;
                 self.device_token(&mut dev, proposed, true)?;
-                let bonus = self.greedy_pick(&mut dev)?;
+                let bonus = if greedy {
+                    self.greedy_pick(&mut dev)?
+                } else {
+                    pick(ScoreRow::Logits(
+                        self.gpu
+                            .download_prefix(&dev.projection, self.weights.vocab_size)?,
+                    ))?
+                };
                 self.device_states.insert(id, dev);
                 let Some(bonus) = bonus else {
                     rows.push((id, GenerationRow::Single(ScoreRow::Invalid)));

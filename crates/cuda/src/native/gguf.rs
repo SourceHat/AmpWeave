@@ -507,49 +507,48 @@ impl PackedLinear {
         int8_decode: bool,
     ) -> Result<CudaSlice<f32>> {
         ensure!(
-            (1..=4).contains(&rows) && rows <= input.len() / self.k,
+            rows > 0 && rows <= input.len() / self.k,
             "invalid GGUF output head spans"
         );
-        let mut out = gpu.zeros(rows * self.n)?;
-        if int8_decode {
-            let rows = rows.try_into()?;
-            let k = self.k.try_into()?;
-            let bytes = unsafe { ampweave_gguf_score_workspace(rows, k) };
-            let mut work = gpu.zeros::<u8>(bytes)?;
-            status(
-                unsafe {
+        let mut out = gpu.zeros(rows.checked_mul(self.n).context("GGUF score overflow")?)?;
+        let k = self.k.try_into()?;
+        let n = self.n.try_into()?;
+        // The CUDA head takes up to four rows, including the target row.
+        // Speculative verification may add more rows than a whole decode batch.
+        const TILE: usize = 4;
+        let mut scratch = if int8_decode {
+            let bytes = unsafe { ampweave_gguf_score_workspace(rows.min(TILE) as i32, k) };
+            ensure!(bytes > 0, "invalid GGUF output head workspace");
+            Some((gpu.zeros::<u8>(bytes)?, bytes))
+        } else {
+            None
+        };
+        for first in (0..rows).step_by(TILE) {
+            let end = rows.min(first + TILE);
+            let x = gpu.read_view(&input.slice(first * self.k..end * self.k));
+            let y = gpu.write(&mut out.slice_mut(first * self.n..end * self.n));
+            let count = (end - first) as i32;
+            let weight = gpu.read(&self.blocks);
+            let code = unsafe {
+                if let Some((work, bytes)) = &mut scratch {
                     ampweave_gguf_score_int8(
                         gpu.raw(),
-                        gpu.read(&self.blocks),
-                        gpu.read(input),
-                        gpu.write(&mut out),
-                        gpu.write(&mut work),
-                        bytes,
-                        rows,
+                        weight,
+                        x,
+                        y,
+                        gpu.write(work),
+                        *bytes,
+                        count,
                         k,
-                        self.n.try_into()?,
+                        n,
                         self.quant,
                     )
-                },
-                "GGUF INT8 output head",
-            )?;
-            return Ok(out);
+                } else {
+                    ampweave_gguf_score(gpu.raw(), weight, x, y, count, k, n, self.quant)
+                }
+            };
+            status(code, "GGUF packed output head")?;
         }
-        status(
-            unsafe {
-                ampweave_gguf_score(
-                    gpu.raw(),
-                    gpu.read(&self.blocks),
-                    gpu.read(input),
-                    gpu.write(&mut out),
-                    rows.try_into()?,
-                    self.k.try_into()?,
-                    self.n.try_into()?,
-                    self.quant,
-                )
-            },
-            "GGUF packed output head",
-        )?;
         Ok(out)
     }
 
@@ -602,4 +601,39 @@ impl PackedLinear {
         self.dequant(gpu, dense)?;
         gpu.gemm(x, dense, y, (rows, self.k, self.n), true, true)
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires one allocated CUDA device"]
+fn verifier_head_preserves_rows_across_four_row_tiles() -> Result<()> {
+    let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
+    ensure!(uuid.starts_with("GPU-") && !uuid.contains(','));
+    let gpu = Gpu::open_ampweave(&uuid)?;
+    let (k, n) = (256, 32);
+    let mut blocks = Vec::new();
+    for column in 0..n {
+        for _ in 0..k / 32 {
+            blocks.extend(half::f16::from_f32(0.125).to_le_bytes());
+            blocks.extend([column as u8 + 1; 32]);
+        }
+    }
+    let head = PackedLinear::upload(&gpu, WeightType::Q8_0, k, n, &blocks)?;
+    let x: Vec<u16> = (0..9 * k)
+        .map(|i| half::bf16::from_f32((i / k + 1) as f32).to_bits())
+        .collect();
+    let input = gpu.upload(&x)?;
+    for int8 in [false, true] {
+        let mut expected = Vec::new();
+        for row in x.chunks_exact(k) {
+            let one = head.score(&gpu, &gpu.upload(row)?, 1, int8)?;
+            expected.extend(gpu.download(&one)?);
+        }
+        ensure!(expected[0] > 0. && expected[0] != expected[8 * n]);
+        for rows in [4, 5, 6, 8, 9] {
+            let out = head.score(&gpu, &input, rows, int8)?;
+            assert_eq!(gpu.download(&out)?, expected[..rows * n]);
+        }
+    }
+    Ok(())
 }

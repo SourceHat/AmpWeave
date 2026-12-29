@@ -72,6 +72,8 @@ impl Vision {
 #[derive(Clone)]
 pub struct ImageInput {
     pub patches: Vec<u16>,
+    /// Projected tokens in the target model's embedding dtype, host mode only.
+    pub embeddings: Option<Vec<u16>>,
     pub patch_rows: usize,
     pub patch_cols: usize,
     pub first_token: usize,
@@ -139,6 +141,7 @@ impl ImageInput {
         }
         Ok(Self {
             patches,
+            embeddings: None,
             patch_rows: block_rows * merge,
             patch_cols: block_cols * merge,
             first_token: 0,

@@ -33,7 +33,7 @@ pub(super) struct Args {
     /// Manifest for the original storage-backed Engram tables.
     #[arg(long)]
     engram: PathBuf,
-    /// Original DFly2-B6 weights. Clients opt in per greedy request with dfly2=true.
+    /// Enable verified DFly2-B6 drafts by default; clients can set speculative_decoding=false.
     #[arg(long)]
     dfly2_b6: Option<PathBuf>,
     /// Ordered GPU UUIDs, defaulting to CUDA_VISIBLE_DEVICES.

@@ -633,7 +633,8 @@ impl Encoder {
                     .collect::<Result<Vec<_>>>()
             })
             .transpose();
-        let failed = done.is_none() || calls.is_err();
+        let mut failed = done.is_none() || calls.is_err();
+        let mut invalid_output = false;
         let has_tools = calls
             .as_ref()
             .is_ok_and(|calls| calls.as_ref().is_some_and(|calls| !calls.is_empty()));
@@ -643,7 +644,11 @@ impl Encoder {
                 let text = if has_tools {
                     raw
                 } else {
-                    super::normalize_output(&raw, &self.output_format)
+                    super::normalize_output(&raw, &self.output_format).unwrap_or_else(|| {
+                        invalid_output = true;
+                        failed = true;
+                        String::new()
+                    })
                 };
                 let format =
                     std::mem::replace(&mut self.output_format, crate::protocol::OutputFormat::Text);
@@ -668,7 +673,11 @@ impl Encoder {
             "input_tokens":d.prompt, "input_tokens_details":{"cached_tokens":d.cached},
             "output_tokens":d.completion, "total_tokens":d.prompt as u64 + u64::from(d.completion),
         }));
-        let response = self.body(status, usage);
+        let mut response = self.body(status, usage);
+        if invalid_output {
+            response["error"] =
+                json!({"code":"invalid_model_output","message":super::INVALID_OUTPUT});
+        }
         if self.streaming {
             self.emit(event, json!({"response":response}));
         }
@@ -697,7 +706,9 @@ pub(super) async fn reply(
             }
         };
         let (body, failed) = encoder.finish(done);
-        return if failed {
+        return if body["error"]["code"] == "invalid_model_output" {
+            error(StatusCode::UNPROCESSABLE_ENTITY, super::INVALID_OUTPUT)
+        } else if failed {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "request failed during execution",
@@ -883,6 +894,56 @@ mod tests {
         );
         request["tool_choice"] = json!({"type":"web_search"});
         assert!(normalize(request).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn structured_responses_reject_invalid_output_without_synthesizing_values() -> Result<()>
+    {
+        for streaming in [false, true] {
+            for (text, valid) in [(r#"{"ok":true}"#, true), ("truncated {", false)] {
+                let (_, format) = normalize(json!({"model":"fixture", "input":"reply"}))?;
+                let mut metadata = meta();
+                metadata.output_format = crate::protocol::OutputFormat::JsonObject;
+                let (commands, _owner) = tokio::sync::mpsc::channel(2);
+                let (mut output, reader) = crate::worker::output_channel(&commands, 2);
+                assert!(output.send(Frame::Text(text.into())));
+                assert!(output.send(Frame::Done(Done {
+                    reason: "stop",
+                    tools: vec![],
+                    prompt: 4,
+                    completion: 3,
+                    cached: 0,
+                    times: Default::default(),
+                })));
+                let response = reply(
+                    format,
+                    metadata,
+                    ChoiceFeed::Single(reader),
+                    streaming,
+                    Arc::new(Metrics::default()),
+                )
+                .await;
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 16384).await?;
+                if streaming {
+                    let sse = std::str::from_utf8(&bytes)?;
+                    assert_eq!(sse.contains("event: response.completed"), valid);
+                    assert_eq!(sse.contains("event: response.failed"), !valid);
+                    assert_eq!(sse.contains("invalid_model_output"), !valid);
+                    assert!(!sse.contains("truncated"));
+                } else {
+                    let body: Value = serde_json::from_slice(&bytes)?;
+                    if valid {
+                        assert_eq!(status, StatusCode::OK);
+                        assert_eq!(body["output"][0]["content"][0]["text"], text);
+                    } else {
+                        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                        assert_eq!(body["error"]["type"], "invalid_model_output");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
