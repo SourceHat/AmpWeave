@@ -26,13 +26,11 @@ impl Pipeline {
         );
         let mut pieces = Vec::new();
         let mut reads = Vec::new();
-        let history = s
-            .preceding
-            .iter()
-            .chain(s.tokens)
-            .copied()
-            .map(Some)
-            .collect::<Vec<_>>();
+        let mut history = self
+            .images
+            .history(s.slot, s.position - s.preceding.len(), s.preceding);
+        history.extend(self.images.history(s.slot, s.position, s.tokens));
+        let (vision, text) = images::masks(history[s.preceding.len()..].iter());
         for (i, part) in s.tokens.chunks(PAGE).enumerate() {
             let start = i * PAGE;
             let pos = s.position + start;
@@ -56,6 +54,9 @@ impl Pipeline {
             reads.push(gather);
         }
         let p = Prefill {
+            images: &self.images,
+            vision: &vision,
+            text: &text,
             attention: &self.attention,
             ranges: &self.ranges,
             links: &self.links,
@@ -137,6 +138,9 @@ struct Parcel {
 
 #[derive(Clone, Copy)]
 struct Prefill<'a> {
+    images: &'a images::Images,
+    vision: &'a [u8],
+    text: &'a [u8],
     attention: &'a AttentionLayout,
     ranges: &'a [Range<usize>],
     links: &'a Links,
@@ -200,10 +204,11 @@ impl Rank<'_> {
             let (mut residual, mut reads) = match &mut source {
                 Source::First(input, tokens, reads) => {
                     let at = i * PAGE;
-                    (
-                        input.forward(g, &tokens[at..at + window.rows])?,
-                        std::mem::take(&mut reads[i]),
-                    )
+                    let mut batch = input.forward(g, &tokens[at..at + window.rows])?;
+                    if !p.vision.is_empty() {
+                        p.images.stage(g, &mut batch, &[window])?;
+                    }
+                    (batch, std::mem::take(&mut reads[i]))
                 }
                 Source::Peer(rx) => {
                     let parcel = rx.recv().context("DeepSeek prefill producer left")?;
@@ -238,13 +243,20 @@ impl Rank<'_> {
             } else {
                 None
             };
+            let span = i * PAGE..i * PAGE + window.rows;
+            let vision = p
+                .vision
+                .get(span.clone())
+                .map(|rows| g.upload(rows))
+                .transpose()?;
+            let text = p.text.get(span).unwrap_or_default();
             link.advance_observed(
                 self.stage,
                 g,
                 self.work,
                 self.state,
                 &mut residual,
-                None,
+                vision.as_ref(),
                 |layer, block| {
                     if let Some((_, op, work)) = self.tables.get_mut(&layer) {
                         let values = reads
@@ -256,7 +268,7 @@ impl Rank<'_> {
                                 && window.rows <= work.rows,
                             "invalid Engram prompt slice"
                         );
-                        op.apply_embedding(g, work, &values, &[], block.stream_values_mut())?;
+                        op.apply_embedding(g, work, &values, text, block.stream_values_mut())?;
                     }
                     Ok(())
                 },

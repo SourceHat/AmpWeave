@@ -41,6 +41,7 @@ use choices::{Event as ChoiceEvent, Feed as ChoiceFeed};
 use text_tokens::TextTokenMemo;
 
 const TOKEN_WORKERS: usize = 4;
+const CPU_IMAGE_INTAKE: usize = 4;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Default)]
@@ -93,6 +94,8 @@ pub struct Http {
     text_tokens: TextTokenMemo,
     commands: mpsc::Sender<Command>,
     token_workers: Arc<Semaphore>,
+    image_intake: Arc<Semaphore>,
+    image_worker: Arc<Semaphore>,
     intake: Arc<Semaphore>,
     model: String,
     aliases: Vec<String>,
@@ -125,6 +128,8 @@ impl Http {
             text_tokens: TextTokenMemo::default(),
             commands,
             token_workers: Arc::new(Semaphore::new(TOKEN_WORKERS)),
+            image_intake: Arc::new(Semaphore::new(CPU_IMAGE_INTAKE)),
+            image_worker: Arc::new(Semaphore::new(1)),
             intake: Arc::new(Semaphore::new(MAX_QUEUE + TOKEN_WORKERS)),
             model,
             aliases: Vec::new(),
@@ -278,14 +283,16 @@ async fn models(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
     if !s.auth(&h) {
         return error(StatusCode::UNAUTHORIZED, "API token required");
     }
+    let supports_vision =
+        s.tokenizer.reasoning_vision().is_some() || s.tokenizer.vision().is_some();
     let capabilities = json!({
         "text": true,
         "tools": true,
         "json_object": true,
         "json_schema": true,
-        "image": s.tokenizer.reasoning_vision().is_some() || s.tokenizer.vision().is_some(),
+        "image": supports_vision,
         "vision_device": if s.tokenizer.cpu_vision.is_some() { Some("cpu") }
-            else if s.tokenizer.reasoning_vision().is_some() || s.tokenizer.vision().is_some() { Some("cuda") }
+            else if supports_vision { Some("cuda") }
             else { None },
         "video": false,
         "audio": false
@@ -293,10 +300,10 @@ async fn models(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
     let context = s.metrics.context_limit(s.context);
     let data = std::iter::once(json!({"id":s.model,"object":"model","owned_by":"ampweave",
         "max_model_len":context,
-        "capabilities":capabilities.clone()}))
+        "supports_vision":supports_vision, "capabilities":capabilities.clone()}))
     .chain(s.aliases.iter().map(|id| {
         json!({"id":id,"object":"model","owned_by":"ampweave",
-                    "root":s.model,"max_model_len":context,"capabilities":capabilities})
+                    "root":s.model,"max_model_len":context,"supports_vision":supports_vision,"capabilities":capabilities})
     }))
     .collect::<Vec<_>>();
     Json(json!({"object":"list","data":data})).into_response()
@@ -309,6 +316,10 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
     let m = &s.metrics;
     let lifecycle = s.lifecycle();
     let mut out = Prometheus::new(matches!(lifecycle, Lifecycle::Serving));
+    out.scalar(
+        "cpu_vision_inflight",
+        (CPU_IMAGE_INTAKE - s.image_intake.available_permits()) as u64,
+    );
     if let Lifecycle::Starting(startup) = lifecycle {
         out.family(
             "startup_stage",
@@ -345,6 +356,9 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
         ("computed_prompt_tokens_total", &m.computed),
         ("generated_tokens_total", &m.generated),
         ("encoded_images_total", &m.encoded_images),
+        ("cpu_vision_images_total", &m.cpu_vision_images),
+        ("cpu_vision_us_total", &m.cpu_vision_us),
+        ("cpu_vision_failures_total", &m.cpu_vision_failures),
         (
             "draft_proposal_budget_tokens_total",
             &m.draft_proposal_budget,
@@ -449,6 +463,25 @@ enum Input {
     HybridImages(Vec<Message>, Vec<String>),
     Inkling { messages: Vec<Value>, effort: Value },
     Rendered(String),
+}
+
+impl Input {
+    fn has_images(&self) -> bool {
+        match self {
+            Self::HybridImages(_, _) => true,
+            Self::Inkling { messages, .. } => messages.iter().any(|m| {
+                m["content"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        matches!(
+                            part["type"].as_str(),
+                            Some("image_url" | "input_image" | "image")
+                        )
+                    })
+                })
+            }),
+            Self::Chat(_) | Self::Rendered(_) => false,
+        }
+    }
 }
 
 async fn read_submission<T: DeserializeOwned>(
@@ -864,7 +897,7 @@ fn take_hybrid_images(
 
 fn encode_hybrid_images(
     tokenizer: &ChatTokenizer,
-    rendered: &str,
+    encoded: Vec<u32>,
     urls: Vec<String>,
 ) -> anyhow::Result<(Vec<u32>, Vec<ImageInput>)> {
     use anyhow::{Context, ensure};
@@ -872,7 +905,6 @@ fn encode_hybrid_images(
         .reasoning_vision()
         .context("model has no vision tower")?;
     let marker = processor.marker();
-    let encoded = tokenizer.encode(rendered)?;
     ensure!(
         encoded.iter().filter(|&&id| id == marker).count() == urls.len(),
         "image placeholders do not match the request"
@@ -887,7 +919,11 @@ fn encode_hybrid_images(
             let mut image = processor.inlined(&url, remaining)?;
             remaining -= image.tokens;
             image.first_token = ids.len();
-            ids.extend(std::iter::repeat_n(id, image.tokens));
+            if tokenizer.is_mistral5() {
+                ampweave_core::vision_cpu::mistral5::append_tokens(&mut ids, &image);
+            } else {
+                ids.extend(std::iter::repeat_n(id, image.tokens));
+            }
             images.push(image);
         } else {
             ids.push(id);
@@ -1166,9 +1202,26 @@ async fn submit(
     if let Some(hy4) = &options.hy4 {
         options.speculative_decoding &= hy4.dfly2 && s.metrics.draft_depth() != 0;
     }
-    let Ok(permit) = s.token_workers.clone().acquire_owned().await else {
+    // One CPU tower runs at a time. Wait asynchronously, before decoding
+    // pixels, without occupying the tokenizer pool or blocking a text request.
+    let cpu_images = s.tokenizer.cpu_vision.is_some() && input.has_images();
+    let (workers, ticket) = if cpu_images {
+        let Ok(ticket) = s.image_intake.clone().try_acquire_owned() else {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "image processing queue is full",
+            );
+        };
+        (&s.image_worker, Some(ticket))
+    } else {
+        (&s.token_workers, None)
+    };
+    let Ok(permit) = workers.clone().acquire_owned().await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "model is not ready");
     };
+    if !s.is_ready() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "model is not ready");
+    }
     let chat = matches!(
         &input,
         Input::Chat(_) | Input::HybridImages(..) | Input::Inkling { .. }
@@ -1248,8 +1301,15 @@ async fn submit(
         }
     }
     let stops = std::mem::take(&mut options.stops);
+    // Dropping the handler cannot abort a started spawn_blocking closure.
+    // Keep its permits until it observes the disconnect at a layer boundary.
+    let (cancel, observer) = oneshot::channel::<()>();
     let computed = tokio::task::spawn_blocking(move || {
-        let _keep = (intake, permit);
+        let _keep = (intake, permit, ticket);
+        if cancel.is_closed() {
+            return Ok(None);
+        }
+        let token_start = Instant::now();
         let tokenizer = &route.tokenizer;
         let encode = |rendered: &str| route.encode_text(scope, rendered);
         let qwen_effort = qwen_effort.as_deref();
@@ -1265,13 +1325,23 @@ async fn submit(
                 Vec::new(),
             )),
             Input::HybridImages(messages, urls) => {
-                let prompt = tokenizer.render_chat(&messages, &tools, qwen_effort)?;
-                encode_hybrid_images(tokenizer, &prompt, urls)
+                let encoded = if tokenizer.is_deepseek41_1214() {
+                    tokenizer
+                        .encode_deepseek41_parts(&messages, &tools, qwen_effort, true)?
+                        .1
+                } else {
+                    tokenizer.encode(&tokenizer.render_chat(&messages, &tools, qwen_effort)?)?
+                };
+                encode_hybrid_images(tokenizer, encoded, urls)
                     .map(|(ids, images)| (ids.into(), images))
             }
             Input::Rendered(raw) => Ok((encode(&raw)?, Vec::new())),
         };
         let (ids, mut images) = encoded?;
+        route
+            .metrics
+            .tokenization_us
+            .fetch_add(token_start.elapsed().as_micros() as u64, Relaxed);
         if !images.is_empty()
             && let Some(encoder) = &tokenizer.cpu_vision
         {
@@ -1279,29 +1349,53 @@ async fn submit(
                 ids.len() < route.metrics.context_limit(route.context),
                 "prompt leaves no room for output in the context"
             );
-            encoder.encode(&mut images)?;
+            let check = || {
+                anyhow::ensure!(
+                    !cancel.is_closed() && route.is_ready(),
+                    "image request abandoned"
+                );
+                Ok(())
+            };
+            for image in &mut images {
+                let started = Instant::now();
+                let result = encoder.encode_checked(std::slice::from_mut(image), &check);
+                route
+                    .metrics
+                    .cpu_vision_us
+                    .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+                if result.is_err() {
+                    if check().is_ok() {
+                        route.metrics.cpu_vision_failures.fetch_add(1, Relaxed);
+                    }
+                    return Ok(None);
+                }
+                route.metrics.cpu_vision_images.fetch_add(1, Relaxed);
+            }
         }
-        Ok::<_, anyhow::Error>((ids, images, StopFilter::new(stops)))
+        Ok::<_, anyhow::Error>(Some((ids, images, StopFilter::new(stops))))
     });
-    let (ids, images, stop) = match computed.await {
-        Ok(Ok(result)) => result,
+    let result = computed.await;
+    drop(observer);
+    let (ids, images, stop) = match result {
+        Ok(Ok(Some(result))) => result,
+        Ok(Ok(None)) => return error(StatusCode::SERVICE_UNAVAILABLE, "image encoder unavailable"),
         Ok(Err(cause)) => {
             return error(
                 StatusCode::BAD_REQUEST,
                 format!("prompt rendering or tokenization failed: {cause}"),
             );
         }
-        Err(cause) => {
+        Err(_) => {
+            if cpu_images {
+                s.metrics.cpu_vision_failures.fetch_add(1, Relaxed);
+            }
             return error(
-                StatusCode::BAD_REQUEST,
-                format!("prompt rendering or tokenization failed: {cause}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "prompt processing failed",
             );
         }
     };
     let (streaming, include_usage) = (options.stream, options.usage);
-    s.metrics
-        .tokenization_us
-        .fetch_add(received.elapsed().as_micros() as u64, Relaxed);
     let serving_context = s.metrics.context_limit(s.context);
     let context = options
         .hy4
@@ -1335,6 +1429,16 @@ async fn submit(
         key.update(scope);
         for image in &images {
             key.update(image.digest);
+            // Image placeholders repeat; a different insertion point or geometry
+            // must never restore position-dependent state from a previous request.
+            for value in [
+                image.first_token,
+                image.tokens,
+                image.patch_rows,
+                image.patch_cols,
+            ] {
+                key.update(value.to_le_bytes());
+            }
         }
         key.finalize().into()
     };

@@ -33,6 +33,9 @@ pub(super) struct Args {
     max_running: usize,
     #[arg(long)]
     kv_tokens: usize,
+    /// Treat --kv-tokens as a floor and maximize the pool across all selected GPUs.
+    #[arg(long)]
+    auto_kv: bool,
     #[arg(long, default_value_t = 512)]
     idle_chunk: usize,
     #[arg(long, default_value_t = 256)]
@@ -156,13 +159,14 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         )?);
     }
     let chat = Arc::new(chat);
-    let mut scheduler = Scheduler::new_paged_recurrent(
-        args.kv_tokens,
-        args.max_running,
-        args.max_context,
-        checked.text.max_position_embeddings,
-    )?;
-    scheduler.set_chunks(args.idle_chunk, args.mixed_chunk)?;
+    let model_limit = checked.text.max_position_embeddings;
+    let schedule = move |pool| -> Result<Scheduler> {
+        let mut scheduler =
+            Scheduler::new_paged_recurrent(pool, args.max_running, args.max_context, model_limit)?;
+        scheduler.set_chunks(args.idle_chunk, args.mixed_chunk)?;
+        Ok(scheduler)
+    };
+    let mut scheduler = schedule(args.kv_tokens)?;
     let rows = args
         .idle_chunk
         .max(args.mixed_chunk + args.max_running)
@@ -191,7 +195,11 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         chat,
         move |chat, rx, metrics| {
             metrics.report_startup(StartupStage::Weights, None);
-            let mut model = Runner::load(&devices, checked, settings)?;
+            let mut model =
+                Runner::load_with_pool_sizing(&devices, checked, settings, args.auto_kv)?;
+            if model.kv_tokens() != args.kv_tokens {
+                scheduler = schedule(model.kv_tokens())?;
+            }
             metrics.set_transport_links(model.transport_links());
             metrics.report_startup(StartupStage::Warmup, None);
             model.warmup(end[0])?;

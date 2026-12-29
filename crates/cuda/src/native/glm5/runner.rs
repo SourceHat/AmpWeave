@@ -786,12 +786,25 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn load(devices: &[String], pack: Checkpoint, mut settings: Settings) -> Result<Self> {
+    pub fn load(devices: &[String], pack: Checkpoint, settings: Settings) -> Result<Self> {
+        Self::load_with_pool_sizing(devices, pack, settings, false)
+    }
+
+    pub fn load_with_pool_sizing(
+        devices: &[String],
+        pack: Checkpoint,
+        mut settings: Settings,
+        auto_kv: bool,
+    ) -> Result<Self> {
         // Target-only decode and verification use the same tile at every
         // allowed decode batch size. Allow two rows per request.
         let width = if settings.slots <= 4 { 8 } else { 16 };
         settings.rows = settings.rows.max(width);
-        Self::load_with_small_matmul_width(devices, pack, settings, width)
+        Self::load_planned(devices, pack, settings, width, auto_kv)
+    }
+
+    pub fn kv_tokens(&self) -> usize {
+        self.settings.pool
     }
 
     /// Run a shape-parity comparison without altering the serving defaults.
@@ -800,6 +813,16 @@ impl Runner {
         pack: Checkpoint,
         settings: Settings,
         small_matmul_width: usize,
+    ) -> Result<Self> {
+        Self::load_planned(devices, pack, settings, small_matmul_width, false)
+    }
+
+    fn load_planned(
+        devices: &[String],
+        pack: Checkpoint,
+        mut settings: Settings,
+        small_matmul_width: usize,
+        auto_kv: bool,
     ) -> Result<Self> {
         let text = &pack.text;
         ensure!(
@@ -814,7 +837,7 @@ impl Runner {
                 && settings.context <= settings.pool,
             "invalid GLM5 serving limits"
         );
-        let limits = Limits {
+        let mut limits = Limits {
             batch_rows: settings.rows,
             page_tokens: settings.pool,
             recurrent_slots: settings.slots
@@ -823,19 +846,15 @@ impl Runner {
             cache_precision: Precision::Q8,
             packed_projections: false,
         };
-        let trunk = placement::estimate_trunk(&pack, settings.pool, limits.recurrent_slots, true)?;
         let draft_bytes = settings
             .draft_snapshot
             .as_ref()
             .map(|dir| -> Result<u64> {
                 let draft = draft::Pack::open(dir, &pack)?;
-                let pool = settings.pool as u64;
                 let index = text.index_head_dim as u64;
-                let rank = text.kv_lora_rank as u64;
                 let group = text.index_kpool as u64;
-                let cache = pool * (rank + rank / 16)
-                    + pool / group * 2 * index
-                    + limits.recurrent_slots as u64 * (group + DRAFT_REWIND as u64 - 1) * 4 * index;
+                let cache =
+                    limits.recurrent_slots as u64 * (group + DRAFT_REWIND as u64 - 1) * 4 * index;
                 Ok(draft.payload_bytes()
                     + cache
                     + (256 << 20)
@@ -875,7 +894,51 @@ impl Runner {
                 Ok(placement::Budget { available, fixed })
             })
             .collect::<Result<Vec<_>>>()?;
-        let plan = placement::partition(&trunk, &capacities)?;
+        let states = |slots: usize| {
+            PREFIX_SLOTS + slots * (1 + usize::from(settings.draft_snapshot.is_some()))
+        };
+        let trial = |pool: usize, slots: usize| -> Result<_> {
+            let trunk = placement::estimate_trunk(&pack, pool, states(slots), true)?;
+            let mut budgets = capacities.clone();
+            if let Some(vision) = &settings.vision {
+                budgets[0].fixed -= (vision.processor.max_tokens()
+                    * text.hidden_size
+                    * (settings.slots - slots)
+                    * 2) as u64;
+            }
+            if settings.draft_snapshot.is_some() {
+                // The MTP head owns its own sparse cache on the last rank.
+                let rank = text.kv_lora_rank as u64;
+                let cache = pool as u64 * (rank + rank / 16)
+                    + (pool / text.index_kpool) as u64 * 2 * text.index_head_dim as u64;
+                let unused = (limits.recurrent_slots - states(slots)) as u64
+                    * (text.index_kpool as u64 + DRAFT_REWIND as u64 - 1)
+                    * 4
+                    * text.index_head_dim as u64;
+                let last = budgets.last_mut().unwrap();
+                last.fixed = last.fixed - unused + cache;
+            }
+            placement::partition(&trunk, &budgets)
+        };
+        let (pool, slots, plan) = if auto_kv {
+            let tiers = ampweave_core::scheduler::kv_slot_thresholds()?;
+            ampweave_core::scheduler::size_slot_pool(
+                settings.slots,
+                settings.pool,
+                tiers.as_deref(),
+                |slots| placement::largest_pool(settings.pool, |pool| trial(pool, slots)),
+            )?
+        } else {
+            (
+                settings.pool,
+                settings.slots,
+                trial(settings.pool, settings.slots)?,
+            )
+        };
+        limits.recurrent_slots = states(slots);
+        settings.slots = slots;
+        settings.pool = pool;
+        limits.page_tokens = pool;
         let pack = Arc::new(pack);
         let completions = owners
             .iter()

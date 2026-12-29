@@ -418,6 +418,14 @@ enum Command {
         model_sha256: Option<String>,
         #[command(flatten)]
         allocation: ServingAllocation,
+        /// Grow the shared pool beyond --kv-tokens within this device memory fraction.
+        #[arg(long, value_parser = parse_gpu_memory_utilization)]
+        gpu_memory_utilization: Option<f64>,
+        /// Matching Inkling checkpoint supplying a host-only image encoder.
+        #[arg(long)]
+        vision_model_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
+        vision_threads: u8,
         #[arg(long)]
         device: Option<String>,
         #[arg(long)]
@@ -1231,6 +1239,9 @@ async fn main() -> Result<()> {
             tokenizer_dir,
             model_sha256,
             allocation,
+            gpu_memory_utilization,
+            vision_model_dir,
+            vision_threads,
             device,
             host,
             port,
@@ -1262,6 +1273,9 @@ async fn main() -> Result<()> {
                 tokenizer_dir,
                 model_sha256,
                 allocation,
+                gpu_memory_utilization,
+                vision_model_dir,
+                vision_threads,
                 resolve_serve_device(device)?,
                 bind,
                 token,
@@ -2046,6 +2060,9 @@ async fn serve_gguf(
     tokenizer_dir: PathBuf,
     expected: Option<String>,
     allocation: ServingAllocation,
+    gpu_memory_utilization: Option<f64>,
+    vision_source: Option<PathBuf>,
+    vision_threads: u8,
     device: String,
     bind: SocketAddr,
     token: Option<String>,
@@ -2061,13 +2078,22 @@ async fn serve_gguf(
     use ampweave_cuda::native::{Gpu, inkling::InklingRunner};
     use std::sync::Arc;
     let archive = Archive::open(&file)?;
-    let config = archive.inkling_config()?;
+    let mut config = archive.inkling_config()?;
     ensure!(
         !pair_decode_replay || allocation.max_running >= 2,
         "pair decode replay requires two request slots"
     );
-    let chat = Arc::new(ChatTokenizer::load_inkling_gguf(&tokenizer_dir, &archive)?);
-    let (scheduler, rows) = allocation.schedule(config.text_config.model_max_length)?;
+    let mut chat = ChatTokenizer::load_inkling_gguf(&tokenizer_dir, &archive)?;
+    if let Some(dir) = vision_source {
+        let (vision, tower) =
+            ampweave_core::vision_cpu::Inkling::load_gguf_companion(&dir, &config, &chat)?;
+        let encoder = ampweave_core::vision_cpu::Encoder::new(tower, vision_threads.into())?;
+        chat = chat.with_inkling_vision(vision.clone(), encoder)?;
+        config.vision_config = Some(vision);
+    }
+    let chat = Arc::new(chat);
+    let model_limit = config.text_config.model_max_length;
+    let (mut scheduler, rows) = allocation.schedule(model_limit)?;
     let limit = vram_limit_bytes(allocation.vram_limit_mib)?;
     let pack = archive.digest()?;
     ensure!(
@@ -2100,6 +2126,46 @@ async fn serve_gguf(
         move |chat, rx, metrics| {
             let gpu = Gpu::open_ampweave(&device)?;
             metrics.report_startup(StartupStage::Weights, None);
+            let (kv_tokens, max_running, limit) = if let Some(fraction) = gpu_memory_utilization {
+                let tiers = ampweave_core::scheduler::kv_slot_thresholds()?;
+                let memory = gpu.memory()?;
+                let (sized, max_running, budget) = ampweave_core::scheduler::size_slot_pool(
+                    max_running,
+                    kv_tokens,
+                    tiers.as_deref(),
+                    |max_running| {
+                        let plan = InklingRunner::gguf_memory_plan(
+                            &archive,
+                            &config,
+                            max_context,
+                            kv_tokens,
+                            max_running,
+                            rows,
+                        )?;
+                        size_inkling_kv(
+                            &plan.budget,
+                            kv_tokens,
+                            (model_limit * max_running)
+                                .min(ampweave_core::scheduler::MAX_PAGED_KV_TOKENS),
+                            memory,
+                            fraction,
+                            limit,
+                        )
+                    },
+                )?;
+                scheduler = inkling_schedule(
+                    sized,
+                    max_running,
+                    max_context,
+                    model_limit,
+                    allocation.idle_chunk(),
+                    allocation.mixed_chunk,
+                )?
+                .0;
+                (sized, max_running, Some(budget))
+            } else {
+                (kv_tokens, max_running, limit)
+            };
             let mut runner = InklingRunner::load_gguf(
                 gpu,
                 archive,
@@ -2114,7 +2180,7 @@ async fn serve_gguf(
             if gpu_greedy {
                 runner.enable_gpu_greedy()?;
             }
-            runner.set_pair_decode_replay(pair_decode_replay)?;
+            runner.set_pair_decode_replay(pair_decode_replay && max_running >= 2)?;
             if let Some(depth) = prompt_lookup_depth {
                 runner.enable_prompt_lookup(depth.into())?;
             }
@@ -2156,9 +2222,9 @@ async fn serve_ampweave(
 ) -> Result<()> {
     use ampweave::worker;
     use ampweave_core::{
-        ampweave::{Checkpoint, PAGE},
+        ampweave::Checkpoint,
         chat::ChatTokenizer,
-        scheduler::InklingPrefixPolicy,
+        scheduler::{InklingPrefixPolicy, MAX_PAGED_KV_TOKENS},
         sha256,
     };
     use ampweave_cuda::native::{Gpu, inkling::InklingRunner};
@@ -2200,38 +2266,39 @@ async fn serve_ampweave(
         chat,
         move |chat, rx, metrics| {
             let gpu = Gpu::open_ampweave(&device)?;
-            let (pool, limit) = if let Some(fraction) = gpu_memory_utilization {
-                let plan = InklingRunner::memory_plan(
-                    &checked,
-                    context,
-                    pool,
+            let (pool, slots, limit) = if let Some(fraction) = gpu_memory_utilization {
+                let tiers = ampweave_core::scheduler::kv_slot_thresholds()?;
+                let memory = gpu.memory()?;
+                let (sized, slots, budget) = ampweave_core::scheduler::size_slot_pool(
                     slots,
-                    max_rows,
-                    InklingPrefixPolicy::Exact,
-                )?;
-                let (sized, budget) = size_inkling_kv(
-                    &plan.budget,
                     pool,
-                    (model_limit * slots).min(u16::MAX as usize * PAGE),
-                    gpu.memory()?,
-                    fraction,
-                    limit,
+                    tiers.as_deref(),
+                    |slots| {
+                        let plan = InklingRunner::memory_plan(
+                            &checked,
+                            context,
+                            pool,
+                            slots,
+                            max_rows,
+                            InklingPrefixPolicy::Exact,
+                        )?;
+                        size_inkling_kv(
+                            &plan.budget,
+                            pool,
+                            (model_limit * slots).min(MAX_PAGED_KV_TOKENS),
+                            memory,
+                            fraction,
+                            limit,
+                        )
+                    },
                 )?;
-                if sized != pool {
-                    scheduler = inkling_schedule(
-                        sized,
-                        slots,
-                        context,
-                        model_limit,
-                        idle_chunk,
-                        mixed_chunk,
-                    )?
-                    .0;
-                }
+                scheduler =
+                    inkling_schedule(sized, slots, context, model_limit, idle_chunk, mixed_chunk)?
+                        .0;
                 eprintln!("AmpWeave automatic KV: {sized} tokens within {budget} bytes");
-                (sized, Some(budget))
+                (sized, slots, Some(budget))
             } else {
-                (pool, limit)
+                (pool, slots, limit)
             };
             scheduler.set_mixed_prefill_target_ms(mixed_prefill_target_ms)?;
             metrics.report_startup(StartupStage::Weights, None);

@@ -30,6 +30,63 @@ pub struct Stage {
     pub estimated_bytes: u64,
 }
 
+/// A larger pool may require different layer boundaries. Keep the placement
+/// from the largest successful trial, not the one computed for the floor.
+pub fn largest_pool<T>(
+    floor: usize,
+    mut plan: impl FnMut(usize) -> Result<T>,
+) -> Result<(usize, T)> {
+    let limit = crate::scheduler::MAX_PAGED_KV_TOKENS;
+    ensure!(
+        (PAGE..=limit).contains(&floor) && floor.is_multiple_of(PAGE),
+        "invalid KV floor"
+    );
+    let mut best = plan(floor)?;
+    let (mut low, mut high) = (floor / PAGE, limit / PAGE);
+    while low < high {
+        let pages = (low + high).div_ceil(2);
+        match plan(pages * PAGE) {
+            Ok(candidate) => {
+                best = candidate;
+                low = pages;
+            }
+            Err(e) if e.is::<InsufficientBudget>() => high = pages - 1,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((low * PAGE, best))
+}
+
+#[cfg(test)]
+#[test]
+fn pool_growth_is_limited_by_each_rank_and_propagates_non_capacity_errors() -> Result<()> {
+    let devices = [
+        Budget {
+            available: 10 * PAGE as u64,
+            fixed: 0,
+        },
+        Budget {
+            available: 7 * PAGE as u64,
+            fixed: PAGE as u64,
+        },
+    ];
+    let fit = |tokens: usize| partition(&[tokens as u64, tokens as u64], &devices);
+    let (tokens, plan) = largest_pool(PAGE, fit)?;
+    assert_eq!(tokens, 6 * PAGE);
+    assert_eq!(plan[1].estimated_bytes, 7 * PAGE as u64);
+    assert!(
+        largest_pool(7 * PAGE, fit)
+            .unwrap_err()
+            .is::<InsufficientBudget>()
+    );
+    let bad = largest_pool(PAGE, |n| {
+        ensure!(n == PAGE, "bad layout");
+        Ok(())
+    });
+    assert_eq!(bad.unwrap_err().to_string(), "bad layout");
+    Ok(())
+}
+
 /// Original text trunk payload plus allocated cache/state. Working buffers,
 /// runtime rounding, and tensors outside the trunk are separate costs.
 pub fn estimate_trunk(

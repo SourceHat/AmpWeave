@@ -50,22 +50,26 @@ pub struct StageState {
 }
 
 impl StageState {
-    pub(super) fn single_page_bytes(&self) -> Result<u64> {
+    fn check_seed(&self) -> Result<()> {
         ensure!(
             self.pool.tokens() == self.pool.tokens_per_page(),
             "DeepSeek automatic KV sizing requires empty one-page caches"
         );
-        Ok(self
-            .shared
-            .values()
-            .map(|shared| {
-                shared.latent.layout().bytes() as u64
-                    + shared
-                        .keys
-                        .as_ref()
-                        .map_or(0, |keys| keys.layout().bytes() as u64)
-            })
-            .sum())
+        Ok(())
+    }
+
+    pub(super) fn page_limit(&self, room: u64, ceiling: u64) -> Result<u64> {
+        self.check_seed()?;
+        let mut strides = Vec::with_capacity(2 * self.shared.len());
+        for shared in self.shared.values() {
+            strides.push(shared.latent.layout().bytes() as u64);
+            if let Some(keys) = &shared.keys {
+                strides.push(keys.layout().bytes() as u64);
+            }
+        }
+        Ok(ampweave_core::deepseek::placement::cache_page_limit(
+            room, &strides, ceiling,
+        ))
     }
 }
 
@@ -625,7 +629,7 @@ impl Stage {
         state: &mut StageState,
         pool: CachePool,
     ) -> Result<()> {
-        state.single_page_bytes()?;
+        state.check_seed()?;
         ensure!(
             state.range == self.range && state.pool.tokens_per_page() == pool.tokens_per_page(),
             "DeepSeek automatic cache does not match the loaded rank"

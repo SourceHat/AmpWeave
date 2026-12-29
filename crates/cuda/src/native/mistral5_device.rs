@@ -4,7 +4,7 @@
 //! their original owner and copy only the recurrent state which changes in place.
 
 use super::{Gpu, mistral5::Weights};
-use ampweave_core::gguf::mistral5::CacheMode;
+use ampweave_core::gguf::mistral5::{CacheMode, next_capacity};
 use anyhow::{Result, ensure};
 use cudarc::driver::{CudaGraph, CudaSlice};
 
@@ -266,15 +266,10 @@ impl RequestState {
     // Attention is outside the static mixer graphs. Grow its history without
     // changing any pointers captured by the GDP/MoE segments.
     pub fn reserve(&mut self, gpu: &Gpu, needed: usize, limit: usize) -> Result<()> {
-        ensure!(needed <= limit, "Mistral context exhausted");
-        if needed <= self.capacity {
+        let capacity = next_capacity(self.capacity, needed, limit)?;
+        if capacity == self.capacity {
             return Ok(());
         }
-        // Keep aggregate allocation close to the scheduler's page budget when
-        // several long sessions grow past a power-of-two boundary together.
-        let capacity = needed
-            .max(self.capacity + self.capacity.min(16384))
-            .min(limit);
         for attn in self.attention.iter_mut().flatten() {
             for store in [&mut attn.cache_k, &mut attn.cache_v, &mut attn.idx_key] {
                 let stride = store.len() / self.capacity;

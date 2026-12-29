@@ -1,4 +1,5 @@
 //! Resident stages for the original DeepSeek text trunk.
+mod images;
 mod prefill;
 #[cfg(test)]
 pub(super) mod verification_trace;
@@ -13,7 +14,8 @@ use ampweave_core::{
     deepseek::{
         AttentionLayout, CacheBatch, CachePool, CacheSequence, DraftLayout, EngramHash,
         EngramQuery, EngramTable, ExpertLayout, ResidualLayout, Rotary, WindowPlan, WindowSequence,
-        WindowShape, placement::Rank,
+        WindowShape,
+        placement::{Rank, cache_room},
     },
     glm5::placement::Budget,
     model::{LoadCancel, WeightArchive},
@@ -43,6 +45,27 @@ pub struct Settings {
 pub enum LoadProgress {
     Trunk { staged: usize, expected: usize },
     Runtime,
+}
+
+fn fitted_pool(minimum: usize, limit: Option<usize>, pages: u64) -> Result<CachePool> {
+    let ceiling = limit.unwrap_or(i32::MAX as usize) / PAGE;
+    let tokens = pages.min(ceiling as u64) as usize * PAGE;
+    ensure!(
+        tokens >= minimum,
+        "DeepSeek automatic KV fits {tokens} tokens, below the {minimum}-token floor"
+    );
+    CachePool::new(tokens, PAGE)
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_pool_grows_beyond_the_floor_and_respects_whole_pages() -> Result<()> {
+    let limit = Some(ampweave_core::scheduler::MAX_PAGED_KV_TOKENS);
+    assert_eq!(fitted_pool(524288, limit, 6144)?.tokens(), 1572864);
+    assert_eq!(fitted_pool(PAGE, Some(2 * PAGE - 1), 8)?.tokens(), PAGE);
+    assert_eq!(fitted_pool(PAGE, limit, u64::MAX)?.tokens(), limit.unwrap());
+    assert!(fitted_pool(524288, limit, 2047).is_err());
+    Ok(())
 }
 
 /// Host metadata shared by serving setup and CUDA rank loading.
@@ -155,6 +178,7 @@ struct DraftState {
 }
 
 pub struct Pipeline {
+    images: images::Images,
     host_relays: HostRelays,
     input: Input,
     output: Output,
@@ -463,33 +487,24 @@ impl Pipeline {
                 rank.gpu.ctx.bind_to_thread()?;
                 rank.gpu.synchronize()?;
                 let free = rank.gpu.memory()?.0 as u64;
-                let used = initial_free[i].saturating_sub(free);
-                let room = free
-                    .min(budgets[i].available.saturating_sub(used))
-                    .saturating_sub(settings.workspace_bytes);
-                if let Some(fit) = room.checked_div(rank.state.single_page_bytes()?) {
-                    pages = pages.min(fit);
-                }
+                let room = cache_room(budgets[i], initial_free[i], free)
+                    .with_context(|| format!("size DeepSeek KV on rank {i}"))?;
+                pages = rank.state.page_limit(room, pages)?;
             }
-            let fitted = pages as usize * PAGE;
-            let tokens = auto_kv_cap
-                .map(|cap| fitted.min(cap.next_multiple_of(PAGE)))
-                .unwrap_or(fitted);
-            ensure!(
-                tokens >= settings.kv_tokens,
-                "DeepSeek automatic KV is below its token floor"
-            );
-            pool = CachePool::new(tokens, PAGE)?;
-            for rank in &mut ranks {
+            pool = fitted_pool(settings.kv_tokens, auto_kv_cap, pages)?;
+            for (i, rank) in ranks.iter_mut().enumerate() {
                 weights.check_load()?;
                 rank.gpu.ctx.bind_to_thread()?;
                 rank.stage
                     .grow_empty_cache(&rank.gpu, &mut rank.state, pool)?;
                 rank.gpu.synchronize()?;
+                cache_room(budgets[i], initial_free[i], rank.gpu.memory()?.0 as u64)
+                    .with_context(|| format!("verify DeepSeek KV allocation on rank {i}"))?;
             }
         }
         Ok(Self {
             host_relays,
+            images: images::Images::default(),
             pipelined_prefill: false,
             input,
             output,
@@ -590,6 +605,7 @@ impl Pipeline {
     }
 
     pub fn reset(&mut self, slot: usize) -> Result<()> {
+        self.images.clear(slot);
         for rank in &mut self.ranks {
             rank.gpu.ctx.bind_to_thread()?;
             rank.stage.reset_slot(&rank.gpu, &mut rank.state, slot)?;
@@ -953,12 +969,16 @@ impl Pipeline {
         }
         let history = segments
             .iter()
-            .map(|s| s.preceding.iter().copied().map(Some).collect::<Vec<_>>())
+            .map(|s| {
+                self.images
+                    .history(s.slot, s.position - s.preceding.len(), s.preceding)
+            })
             .collect::<Vec<_>>();
         let current = segments
             .iter()
-            .map(|s| s.tokens.iter().copied().map(Some).collect::<Vec<_>>())
+            .map(|s| self.images.history(s.slot, s.position, s.tokens))
             .collect::<Vec<_>>();
+        let (vision, text) = images::masks(current.iter().flatten());
         // Every table address depends only on token history, not hidden states.
         // Start both gathers before the first projection, in consumption order.
         let mut reads = BTreeMap::new();
@@ -978,6 +998,10 @@ impl Pipeline {
         let first = &self.ranks[0].gpu;
         first.ctx.bind_to_thread()?;
         let mut residual = self.input.forward(first, &ids)?;
+        if !vision.is_empty() {
+            let spans = segments.iter().map(segment_span).collect::<Vec<_>>();
+            self.images.stage(first, &mut residual, &spans)?;
+        }
         let mut link = StageLink::new_routed(
             &cache,
             &self.attention,
@@ -995,13 +1019,16 @@ impl Pipeline {
             }
             g.ctx.bind_to_thread()?;
             let rank_started = trace.then(Instant::now);
+            let mask = (!vision.is_empty())
+                .then(|| g.upload(&vision))
+                .transpose()?;
             link.advance_observed(
                 &rank.stage,
                 g,
                 &mut rank.work,
                 &mut rank.state,
                 &mut residual,
-                None,
+                mask.as_ref(),
                 |layer, block| {
                     if let Some((_, op, work)) = rank.engrams.get_mut(&layer) {
                         let rows = reads
@@ -1012,7 +1039,7 @@ impl Pipeline {
                             rows.len() == ids.len() * op.layout.wkv.input && ids.len() <= work.rows,
                             "invalid DeepSeek gathered embedding shape"
                         );
-                        op.apply_embedding(g, work, &rows, &[], block.stream_values_mut())?;
+                        op.apply_embedding(g, work, &rows, &text, block.stream_values_mut())?;
                     }
                     Ok(())
                 },

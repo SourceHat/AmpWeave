@@ -55,7 +55,7 @@ pub struct Inkling {
     pub vision_config: Option<vision::Vision>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct LoopConfig {
     pub core_start: usize,
     pub core_end: usize,
@@ -63,7 +63,7 @@ pub struct LoopConfig {
     pub gate_rank: usize,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TextConfig {
     pub model_max_length: usize,
     pub num_hidden_layers: usize,
@@ -444,7 +444,7 @@ impl Budget {
     ) -> Result<Self> {
         t.validate_serving()?;
         ensure!(
-            (1..=4).contains(&slots)
+            (1..=8).contains(&slots)
                 && (1..=t.model_max_length).contains(&context)
                 && pool.is_multiple_of(PAGE)
                 && pool >= context

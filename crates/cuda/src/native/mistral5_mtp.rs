@@ -197,7 +197,7 @@ impl Runner {
                     .remove(&id)
                     .context("missing Mistral verification state")?;
                 self.draft_step(&mut dev, proposed, false)?;
-                self.device_token(&mut dev, proposed, true)?;
+                self.device_token(&mut dev, proposed, true, None)?;
                 let bonus = if greedy {
                     self.greedy_pick(&mut dev)?
                 } else {

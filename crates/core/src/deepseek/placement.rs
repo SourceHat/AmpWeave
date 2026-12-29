@@ -34,6 +34,49 @@ pub struct Rank {
     pub dependencies: Dependencies,
 }
 
+/// The load-time sample includes windows, the draft, and all fixed arenas.
+/// Even a rank with no compressed layers must retain its workspace.
+pub fn cache_room(budget: Budget, initial_free: u64, free: u64) -> Result<u64> {
+    let used = initial_free.saturating_sub(free);
+    budget
+        .available
+        .checked_sub(used)
+        .and_then(|left| left.min(free).checked_sub(budget.fixed))
+        .context("DeepSeek resident state exceeds the rank budget after reserving workspace")
+}
+
+/// Bound replacement allocations while their one-page seeds are still live.
+/// Latent and index planes allocate separately; allow for CUDA pool rounding
+/// on each, then verify the actual free memory once the stream is synchronized.
+pub fn cache_page_limit(room: u64, strides: &[u64], ceiling: u64) -> u64 {
+    const GRANULE: u64 = 2 << 20;
+    let mut low = 0;
+    let mut high = ceiling;
+    while low < high {
+        let pages = low + (high - low).div_ceil(2);
+        let fits = strides.iter().try_fold(room, |left, stride| {
+            left.checked_sub(
+                stride
+                    .checked_mul(pages)?
+                    .checked_next_multiple_of(GRANULE)?,
+            )
+        });
+        if fits.is_some() {
+            low = pages;
+        } else {
+            high = pages - 1;
+        }
+    }
+    low
+}
+
+fn gpu_weight(name: &str, draft: bool) -> bool {
+    !name.starts_with("vision.")
+        && !name.starts_with("aligner.")
+        && !name.contains(".engram.embed.")
+        && (draft || !name.starts_with("mtp."))
+}
+
 impl AttentionLayout {
     pub fn dependencies(&self, range: Range<usize>) -> Result<Dependencies> {
         ensure!(
@@ -116,6 +159,11 @@ impl AttentionLayout {
         let mut first = 0u64;
         let mut last = 0u64;
         for (name, tensor) in &weights.tensors {
+            // The tower and aligner run on the host, and Engram rows are
+            // gathered from disk. Only load the MTP head when DSpark is on.
+            if !gpu_weight(name, first_capture_layer.is_some()) {
+                continue;
+            }
             let bin = if let Some(suffix) = name.strip_prefix("layers.") {
                 let (layer, _) = suffix
                     .split_once('.')
@@ -285,6 +333,40 @@ impl AttentionLayout {
 mod tests {
     use super::*;
     use crate::deepseek::{CandidateBlocks, LayerAttention, SharedAttention};
+
+    #[test]
+    fn host_weights_and_disabled_draft_do_not_shrink_gpu_placement() {
+        for name in [
+            "vision.norm.weight",
+            "aligner.w2.weight",
+            "layers.4.engram.embed.weight",
+            "layers.4.engram.embed.scale",
+        ] {
+            assert!(!gpu_weight(name, true));
+        }
+        assert!(gpu_weight("layers.4.engram.wkv.weight", false));
+        assert!(gpu_weight("embed.weight", false));
+        assert!(!gpu_weight("mtp.0.attn.weight", false));
+        assert!(gpu_weight("mtp.0.attn.weight", true));
+    }
+
+    #[test]
+    fn live_rank_budget_charges_fixed_only_ranks_and_individual_mirrors() -> Result<()> {
+        const MIB: u64 = 1 << 20;
+        let budget = Budget {
+            available: 80 * MIB,
+            fixed: 8 * MIB,
+        };
+        let room = |free| cache_room(budget, 100 * MIB, free * MIB);
+        assert!(room(27).is_err());
+        assert_eq!(cache_page_limit(room(28)?, &[], 500), 500);
+        assert_eq!(cache_page_limit(room(28)?, &[1], 500), 0);
+        assert_eq!(cache_page_limit(room(38)?, &[MIB, MIB / 4], 500), 8);
+        assert_eq!(cache_page_limit(room(38)?, &[MIB], 500), 10);
+        assert_eq!(cache_page_limit(room(38)?, &[MIB], 4), 4);
+        assert_eq!(cache_page_limit(room(38)?, &[u64::MAX], 500), 0);
+        Ok(())
+    }
 
     #[test]
     fn downstream_ranks_import_only_the_state_they_use() -> Result<()> {

@@ -10,6 +10,25 @@ use serde::Serialize;
 
 const ARCH: &str = "mistral5";
 
+/// Maximum slack of each privately growing contiguous KV history.
+pub const GROWTH_TOKENS: usize = 16_384;
+
+/// A new plane is allocated and its committed prefix copied before the
+/// previous plane can be released. Other histories stay in place.
+pub fn next_capacity(current: usize, needed: usize, limit: usize) -> Result<usize> {
+    ensure!(
+        current > 0 && current <= limit && needed <= limit,
+        "Mistral context exhausted"
+    );
+    Ok(if needed <= current {
+        current
+    } else {
+        needed
+            .max(current.saturating_add(current.min(GROWTH_TOKENS)))
+            .min(limit)
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CacheMode {
     F32,
@@ -90,6 +109,46 @@ pub struct Config {
 }
 
 impl Archive {
+    /// Nano distributions append a second, independently aligned GGUF.
+    pub(crate) fn mistral5_vision(&self) -> Result<Archive> {
+        use std::io::Cursor;
+        use std::os::unix::fs::FileExt;
+        let end = self
+            .tensors()
+            .values()
+            .map(|t| t.offset + t.bytes)
+            .max()
+            .context("empty Mistral text archive")?;
+        let base = end
+            .checked_next_multiple_of(65536)
+            .context("vision offset overflow")?;
+        let len = self
+            .file
+            .metadata()?
+            .len()
+            .checked_sub(base)
+            .context("no embedded Mistral vision archive")?;
+        // This encoder has a small tensor directory; never buffer its weight payload.
+        let mut header = vec![0; len.min(1 << 20) as usize];
+        self.file.read_exact_at(&mut header, base)?;
+        let mut index = super::Index::read(Cursor::new(header), len)?;
+        for entry in index.metadata.values_mut() {
+            entry.offset += base;
+        }
+        for tensor in index.tensors.values_mut() {
+            tensor.offset += base;
+        }
+        let vision = Archive {
+            file: self.file.try_clone()?,
+            index,
+        };
+        ensure!(
+            vision.string("general.architecture")?.as_deref() == Some("mistral5-vision"),
+            "expected an embedded Mistral 5 vision encoder"
+        );
+        Ok(vision)
+    }
+
     /// Read and validate the Mistral 5 GGUF metadata without mapping weights.
     pub fn mistral5_config(&self) -> Result<Config> {
         ensure!(
@@ -328,6 +387,48 @@ impl Archive {
 }
 
 impl Config {
+    /// Budget after loading weights, adapter and prefill workspace. Each
+    /// request retains its private history; only the GDP snapshot is copied
+    /// when caching a prefix. A fork is charged for a separate full history.
+    pub fn shared_pool_tokens(
+        &self,
+        free: u64,
+        reserve: u64,
+        context: usize,
+        slots: usize,
+        mode: CacheMode,
+        state_bytes: u64,
+    ) -> Result<usize> {
+        use crate::{
+            ampweave::PAGE,
+            scheduler::{InklingPrefixPolicy, MAX_PAGED_KV_TOKENS},
+        };
+        ensure!(
+            (1..=8).contains(&slots) && (1..=self.context_length).contains(&context),
+            "invalid Mistral cache geometry"
+        );
+        let plan = self.memory_plan(context, 512, mode, false)?;
+        let kv = (self.num_key_value_heads * self.head_dim) as u64 * mode.kv_bytes()
+            + if mode == CacheMode::Fp8KvFp16Dsa {
+                2
+            } else {
+                0
+            };
+        let index = self.dsa_head_dim.max(1) as u64 * mode.dsa_bytes();
+        let stride = plan.attention_blocks as u64 * (2 * kv + index + 4);
+        let recurrent = plan.dsa_and_recurrent_bytes
+            - plan.attention_blocks as u64
+                * context as u64
+                * if self.dsa_head_count > 0 { index } else { 0 };
+        let states = (slots + InklingPrefixPolicy::EXACT_LIMIT) as u64;
+        let fixed = states * state_bytes.max(recurrent)
+            + InklingPrefixPolicy::Exact.rings() as u64 * recurrent
+            + states * context.min(GROWTH_TOKENS) as u64 * stride
+            + context as u64 * kv.max(index).max(4);
+        let pages = free.saturating_sub(reserve).saturating_sub(fixed) / (stride * PAGE as u64);
+        Ok((pages as usize * PAGE).min(MAX_PAGED_KV_TOKENS))
+    }
+
     /// Estimate runtime memory for the selected cache representation.
     ///
     /// This mirrors the model-geometry accounting and deliberately excludes
@@ -393,7 +494,7 @@ impl Config {
         };
         let conv_tail = self.gdp_conv_kernel.saturating_sub(1).max(1) as u64;
         let gdp_state = gdp_blocks as u64
-            * (self.gdp_v_heads as u64 * self.gdp_qk_head_dim as u64 * v_dim
+            * (self.gdp_qk_head_dim as u64 * v_dim
                 + conv_tail * (qk_dim + householder * qk_dim + householder * v_dim))
             * 4;
         let mut row_f32 = 1
@@ -414,7 +515,7 @@ impl Config {
                 + self.dsa_head_count as u64
                 + self.dsa_top_k as u64;
         }
-        let score_count = (ctx * prefill_cap as u64).min((128u64 << 20) / 4);
+        let score_count = (ctx * prefill_cap as u64).min(1 << 28).max(ctx);
         let mut scratch_bytes = (prefill_cap as u64 * row_f32 + 3 * self.hidden_size as u64) * 4;
         if self.dsa_head_count > 0 {
             scratch_bytes += score_count * 4;
@@ -439,7 +540,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheMode, Config};
+    use super::{CacheMode, Config, Result};
 
     fn mini() -> Config {
         Config {
@@ -481,6 +582,48 @@ mod tests {
     fn module_keeps_mistral_geometry_explicit() {
         // Execution still has to opt into this geometry separately.
         assert_eq!(super::ARCH, "mistral5");
+    }
+
+    #[test]
+    fn recurrent_history_counts_each_value_head_once() -> Result<()> {
+        let mut c = mini();
+        c.hybrid_layer_pattern = "M*".repeat(32);
+        c.gdp_qk_heads = 24;
+        c.gdp_v_heads = 24;
+        c.gdp_qk_head_dim = 128;
+        c.gdp_v_head_dim = 64;
+        let plan = c.memory_plan(4096, 512, CacheMode::F16, false)?;
+        let index = plan.attention_blocks as u64 * 4096 * c.dsa_head_dim as u64 * 2;
+        // 32 matrices [24,128,64], plus the Q/K/V convolution histories.
+        assert_eq!(plan.dsa_and_recurrent_bytes - index, 31_653_888);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_growth_respects_slack_and_context() -> Result<()> {
+        let mut capacity = 4096;
+        let limit = 500_000;
+        for needed in [4097, 8193, 16385, 32769, 320_000, 499_999, limit] {
+            capacity = super::next_capacity(capacity, needed, limit)?;
+            assert!((needed..=limit).contains(&capacity));
+            assert!(capacity - needed < super::GROWTH_TOKENS);
+        }
+        assert!(super::next_capacity(capacity, limit + 1, limit).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pool_reserves_workspace_growth_and_fp8_scales() -> Result<()> {
+        let c = mini();
+        let fit =
+            |slots, mode, reserve| c.shared_pool_tokens(1 << 30, reserve, 4096, slots, mode, 0);
+        let f16 = fit(3, CacheMode::F16, 0)?;
+        let fp8 = fit(3, CacheMode::Fp8KvFp16Dsa, 0)?;
+        assert!(fp8 > f16 && fp8 < 2 * f16);
+        assert!(f16.is_multiple_of(256));
+        assert!(fit(5, CacheMode::F16, 0)? < f16);
+        assert_eq!(fit(3, CacheMode::F16, 1 << 30)?, 0);
+        Ok(())
     }
 
     #[test]

@@ -285,6 +285,8 @@ const QWEN_IMAGE: [&str; 3] = ["<|vision_start|>", "<|image_pad|>", "<|vision_en
 const GLM5_IMAGE: [&str; 3] = ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"];
 
 pub enum ReasoningVision {
+    DeepSeek1214,
+    Mistral5,
     Qwen(crate::qwen_hybrid::vision::Processor, u32),
     Glm5(crate::glm5::vision::Processor, u32),
 }
@@ -292,6 +294,8 @@ pub enum ReasoningVision {
 impl ReasoningVision {
     pub fn tag(&self) -> &'static str {
         match self {
+            Self::DeepSeek1214 => crate::vision_cpu::deepseek::IMAGE_TAG,
+            Self::Mistral5 => "[IMG]",
             Self::Qwen(..) => "<|vision_start|><|image_pad|><|vision_end|>",
             Self::Glm5(..) => "<|begin_of_image|><|image|><|end_of_image|>",
         }
@@ -299,12 +303,16 @@ impl ReasoningVision {
 
     pub fn marker(&self) -> u32 {
         match self {
+            Self::DeepSeek1214 => crate::vision_cpu::deepseek::IMAGE_ID,
+            Self::Mistral5 => crate::vision_cpu::mistral5::IMAGE,
             Self::Qwen(_, marker) | Self::Glm5(_, marker) => *marker,
         }
     }
 
     pub fn max_tokens(&self) -> usize {
         match self {
+            Self::DeepSeek1214 => 2048,
+            Self::Mistral5 => 4096,
             Self::Qwen(processor, _) => processor.max_tokens(),
             Self::Glm5(processor, _) => processor.max_tokens(),
         }
@@ -316,6 +324,8 @@ impl ReasoningVision {
         remaining: usize,
     ) -> Result<crate::ampweave::vision::ImageInput> {
         match self {
+            Self::DeepSeek1214 => crate::vision_cpu::deepseek::inlined(url, remaining),
+            Self::Mistral5 => crate::vision_cpu::mistral5::inlined(url, remaining),
             Self::Qwen(processor, _) => processor.inlined(url, remaining),
             Self::Glm5(processor, _) => processor.inlined(url, remaining),
         }
@@ -460,6 +470,21 @@ impl ChatTokenizer {
         Self::load_inner(dir, ChatStyle::Inkling, Some(archive))
     }
 
+    pub fn with_inkling_vision(
+        mut self,
+        vision: Vision,
+        encoder: crate::vision_cpu::Encoder,
+    ) -> Result<Self> {
+        ensure!(
+            self.style == ChatStyle::Inkling
+                && self.id(crate::ampweave::vision::IMAGE_TOKEN).is_some(),
+            "expected the Inkling image placeholder"
+        );
+        self.vision = Some(vision);
+        self.cpu_vision = Some(encoder);
+        Ok(self)
+    }
+
     pub fn is_qwen_hybrid(&self) -> bool {
         matches!(self.style, ChatStyle::QwenHybrid | ChatStyle::Qwen4)
     }
@@ -503,6 +528,28 @@ impl ChatTokenizer {
                 | ChatStyle::Hy4
                 | ChatStyle::Mistral5
         )
+    }
+
+    pub fn with_mistral5_vision(mut self, encoder: crate::vision_cpu::Encoder) -> Result<Self> {
+        use crate::vision_cpu::mistral5::{BREAK, END, IMAGE};
+        ensure!(
+            self.is_mistral5() && self.encode("[IMG][IMG_BREAK][IMG_END]")? == [IMAGE, BREAK, END],
+            "expected Mistral 5 image control tokens"
+        );
+        self.reasoning_vision = Some(ReasoningVision::Mistral5);
+        self.cpu_vision = Some(encoder);
+        Ok(self)
+    }
+
+    pub fn with_deepseek_vision(mut self, encoder: crate::vision_cpu::Encoder) -> Result<Self> {
+        let processor = ReasoningVision::DeepSeek1214;
+        ensure!(
+            self.is_deepseek41_1214() && self.id(processor.tag()) == Some(processor.marker()),
+            "DeepSeek vision requires the 1214 image token"
+        );
+        self.reasoning_vision = Some(processor);
+        self.cpu_vision = Some(encoder);
+        Ok(self)
     }
 
     pub fn with_qwen_vision(
@@ -829,6 +876,16 @@ impl ChatTokenizer {
         tools: &[Value],
         effort: Option<&str>,
     ) -> Result<(String, Vec<u32>)> {
+        self.encode_deepseek41_parts(messages, tools, effort, false)
+    }
+
+    pub fn encode_deepseek41_parts(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        effort: Option<&str>,
+        images: bool,
+    ) -> Result<(String, Vec<u32>)> {
         let literal = self
             .literal_tokenizer
             .as_ref()
@@ -847,15 +904,30 @@ impl ChatTokenizer {
             }
             Ok(())
         };
+        let append = |ids: &mut Vec<_>, text: &str| -> Result<()> {
+            if !images {
+                return append_literal(ids, text);
+            }
+            let vision = self
+                .reasoning_vision()
+                .context("missing DeepSeek vision processor")?;
+            for (index, part) in text.split(vision.tag()).enumerate() {
+                if index > 0 {
+                    ids.push(vision.marker());
+                }
+                append_literal(ids, part)?;
+            }
+            Ok(())
+        };
         for (start, token) in prompt.controls {
-            append_literal(&mut ids, &prompt.text[cursor..start])?;
+            append(&mut ids, &prompt.text[cursor..start])?;
             ids.push(
                 self.id(token)
                     .context("missing DeepSeek 1214 control token")?,
             );
             cursor = start + token.len();
         }
-        append_literal(&mut ids, &prompt.text[cursor..])?;
+        append(&mut ids, &prompt.text[cursor..])?;
         Ok((prompt.text, ids))
     }
 

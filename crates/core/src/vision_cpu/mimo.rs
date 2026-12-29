@@ -165,6 +165,14 @@ fn grouped_attention(
 
 impl Tower for Mimo {
     fn project(&self, image: &ImageInput) -> Result<Vec<u16>> {
+        self.project_checked(image, &|| Ok(()))
+    }
+
+    fn project_checked(
+        &self,
+        image: &ImageInput,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<Vec<u16>> {
         let c = &self.cfg;
         let grid = Grid::new(image.patch_rows, image.patch_cols, c.spatial_merge_size)?;
         let rows = grid.row_positions.len();
@@ -190,6 +198,7 @@ impl Tower for Mimo {
             })
             .collect();
         for (i, b) in self.blocks.iter().enumerate() {
+            check()?;
             let next = b.axis == 1;
             if next != columns {
                 x = reorder(

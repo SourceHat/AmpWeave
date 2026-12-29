@@ -673,6 +673,7 @@ impl Pipeline {
             )?);
         }
         if auto_kv.is_some() {
+            limits.context = requested_context;
             limits.pool = live_kv_pool(&layout, &ranks, &input_memory, limits)?;
             ensure!(
                 limits.pool >= minimum_pool,
@@ -1323,7 +1324,10 @@ fn plan_auto_serving(
         context: limits.context.min(pool),
         ..limits
     };
-    let min_active = if auto.tokens_per_slot.is_some() {
+    let tiers = ampweave_core::scheduler::kv_slot_thresholds()?;
+    let min_active = if let Some(levels) = tiers.as_deref() {
+        ampweave_core::scheduler::slots_for_pool(limits.pool, levels).min(prefixes.active)
+    } else if auto.tokens_per_slot.is_some() {
         prefixes.active.min(2)
     } else {
         prefixes.active
@@ -1332,7 +1336,19 @@ fn plan_auto_serving(
     for active in (min_active..=prefixes.active).rev() {
         let slots = PrefixLaunch { active, ..prefixes };
         let target = auto.tokens_per_slot.unwrap_or(0).min(limits.context);
-        let floor = limits.pool.max((target * active).next_multiple_of(PAGE));
+        let tier_floor = if active > 1
+            && let Some(levels) = tiers.as_deref()
+        {
+            let Some(&minimum) = levels.get(active - 2) else {
+                continue;
+            };
+            minimum
+        } else {
+            0
+        };
+        let floor = limits
+            .pool
+            .max((target * active).max(tier_floor).next_multiple_of(PAGE));
         let mut trial = |pool| {
             let mut candidate = at_pool(pool);
             if let Some(draft) = &mut candidate.draft {
@@ -1387,8 +1403,6 @@ fn live_kv_pool(
     input_memory: &[u64],
     limits: Limits,
 ) -> Result<usize> {
-    let bytes_per_visit =
-        layout.text.q8_bytes_per_attention_visit() + layout.index.pooled_bytes_per_token();
     let mut pool = MAX_PAGED_KV_TOKENS;
     for (rank, &free_before) in ranks.iter().zip(input_memory) {
         let visits = rank
@@ -1397,9 +1411,6 @@ fn live_kv_pool(
             .filter(|(i, _, _)| layout.text.layer_types[*i] == LayerKind::FullAttention)
             .count()
             + usize::from(rank.draft.is_some());
-        if visits == 0 {
-            continue;
-        }
         // The fixed arenas are already resident. Leave room within the budget
         // for CUDA's lazy kernels, short-lived buffers, and optional graphs.
         let mut late_bytes = 64 << 20;
@@ -1420,8 +1431,14 @@ fn live_kv_pool(
         let min_free = free_before.saturating_sub(limits.budget(free_before));
         let free = rank.gpu.memory()?.0 as u64;
         let extra = free.saturating_sub(min_free.saturating_add(late_bytes));
-        let per_page = (visits * bytes_per_visit * PAGE) as u64;
-        pool = pool.min((1 + (extra / per_page) as usize) * PAGE);
+        pool = pool.min(layout.index.live_kv_tokens(
+            extra,
+            visits,
+            layout.text.q8_bytes_per_attention_visit(),
+            limits.slots,
+            limits.rewind,
+            limits.context,
+        ));
     }
     Ok(pool)
 }

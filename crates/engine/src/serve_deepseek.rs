@@ -32,6 +32,14 @@ pub(super) struct Args {
     /// Use the December 14 prompt encoding with literal user and tool text.
     #[arg(long)]
     prompt_1214: bool,
+    /// Encode images on the CPU using the 1214 BF16 tower and aligner.
+    #[arg(long, requires = "prompt_1214")]
+    vision: bool,
+    /// Matching 1214 checkpoint containing dense vision weights (required for FITQ).
+    #[arg(long, requires = "vision")]
+    vision_model_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
+    vision_threads: u8,
     /// Ordered GPU UUIDs, defaulting to CUDA_VISIBLE_DEVICES.
     #[arg(long)]
     device: Vec<String>,
@@ -41,7 +49,8 @@ pub(super) struct Args {
     model_alias: Vec<String>,
     #[command(flatten)]
     allocation: super::ServingAllocation,
-    /// Size the KV pool at load time. Slots are ceil(budget / allocated KV tokens).
+    /// Grow --kv-tokens to fill the limiting GPU after the workspace reserve.
+    /// For multiple active slots set this to the same floor as --kv-tokens.
     #[arg(long)]
     auto_kv_slot_budget: Option<usize>,
     /// Keep EXL3 projections in spare rank memory after sizing the full KV pool.
@@ -104,7 +113,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
     }
     let config = fs::read(args.model_dir.join("config.json"))?;
     let special: Special = serde_json::from_slice(&config)?;
-    let chat = if args.prompt_1214 {
+    let mut chat = if args.prompt_1214 {
         ChatTokenizer::load_deepseek41_1214(&args.model_dir)?
     } else {
         ChatTokenizer::load_deepseek41(&args.model_dir)?
@@ -114,6 +123,14 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             && chat.id(deepseek41::EOS) == Some(special.eos_token_id),
         "DeepSeek checkpoint token IDs do not match the tokenizer"
     );
+    if args.vision {
+        let source = args.vision_model_dir.as_deref().unwrap_or(&args.model_dir);
+        let tower = ampweave_core::vision_cpu::deepseek::DeepSeek::load(&args.model_dir, source)?;
+        chat = chat.with_deepseek_vision(ampweave_core::vision_cpu::Encoder::new(
+            tower,
+            args.vision_threads.into(),
+        )?)?;
+    }
     let checkpoint = Checkpoint::open_with_draft(
         &args.model_dir,
         args.dspark,
@@ -191,6 +208,7 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         &chat.template_sha256,
         d,
         args.prompt_1214,
+        args.vision,
     ))?);
     super::serve_http(
         SocketAddr::new(args.host, args.port),
@@ -210,10 +228,9 @@ pub(super) async fn serve(args: Args) -> Result<()> {
                 transport,
                 args.dspark.then_some(a.max_running),
                 auto_kv.is_some(),
-                // Keep the automatic pool at the requested physical floor even
-                // when projection residency is disabled, leaving that memory
-                // available for larger prefill batches.
-                auto_kv.is_some().then_some(a.kv_tokens),
+                // The scheduler uses 16-bit page counts. The requested pool is
+                // a minimum, not an upper bound on spare device memory.
+                Some(ampweave_core::scheduler::MAX_PAGED_KV_TOKENS),
                 &mut |update| match update {
                     LoadProgress::Trunk { staged, expected } => {
                         metrics.report_startup(StartupStage::Weights, Some((staged, expected)));

@@ -8,7 +8,9 @@ use half::{bf16, f16};
 use rayon::prelude::*;
 use std::sync::Mutex;
 
+pub mod deepseek;
 mod glm;
+pub mod mistral5;
 pub use glm::Glm;
 mod mimo;
 pub use mimo::Mimo;
@@ -19,6 +21,17 @@ pub use qwen::Qwen;
 
 pub trait Tower: Send + Sync {
     fn project(&self, image: &ImageInput) -> Result<Vec<u16>>;
+
+    /// Built-in towers poll between layers; external implementations may
+    /// still implement just `project` and cancel between images.
+    fn project_checked(
+        &self,
+        image: &ImageInput,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<Vec<u16>> {
+        check()?;
+        self.project(image)
+    }
 }
 
 pub struct Encoder {
@@ -46,12 +59,26 @@ impl Encoder {
     }
 
     pub fn encode(&self, images: &mut [ImageInput]) -> Result<()> {
+        self.encode_checked(images, &|| Ok(()))
+    }
+
+    pub fn encode_checked(
+        &self,
+        images: &mut [ImageInput],
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        check()?;
         let _guard = self
             .gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("vision worker failed"))?;
+            // The mutex only limits scratch use, it protects no mutable state.
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for image in images {
-            image.embeddings = Some(self.pool.install(|| self.tower.project(image))?);
+            check()?;
+            image.embeddings = Some(
+                self.pool
+                    .install(|| self.tower.project_checked(image, check))?,
+            );
             image.patches = Vec::new();
         }
         Ok(())

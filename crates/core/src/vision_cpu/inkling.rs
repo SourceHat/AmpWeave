@@ -1,6 +1,31 @@
 use super::*;
 use crate::ampweave::vision::Vision;
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires Inkling GGUF, its tokenizer and a matching vision companion"]
+fn gguf_companion_matches_geometry_tokenizer_and_template() -> Result<()> {
+    use std::path::PathBuf;
+    let model = PathBuf::from(std::env::var("AMPWEAVE_INKLING_GGUF")?);
+    let tokenizer = PathBuf::from(std::env::var("AMPWEAVE_INKLING_TOKENIZER_DIR")?);
+    let donor = PathBuf::from(std::env::var("AMPWEAVE_INKLING_VISION_DIR")?);
+    let archive = crate::gguf::Archive::open(&model)?;
+    let target = archive.inkling_config()?;
+    let mut chat = crate::chat::ChatTokenizer::load_inkling_gguf(&tokenizer, &archive)?;
+    let mut different = target.clone();
+    different.text_config.loop_config.num_passes += 1;
+    assert!(Inkling::load_gguf_companion(&donor, &different, &chat).is_err());
+    let tokenizer = std::mem::take(&mut chat.tokenizer_sha256);
+    assert!(Inkling::load_gguf_companion(&donor, &target, &chat).is_err());
+    chat.tokenizer_sha256 = tokenizer;
+    let template = std::mem::take(&mut chat.template_sha256);
+    assert!(Inkling::load_gguf_companion(&donor, &target, &chat).is_err());
+    chat.template_sha256 = template;
+    let (vision, encoder) = Inkling::load_gguf_companion(&donor, &target, &chat)?;
+    chat.with_inkling_vision(vision, Encoder::new(encoder, 1)?)?;
+    Ok(())
+}
+
 pub struct Inkling {
     cfg: Vision,
     patch: Linear,
@@ -31,6 +56,31 @@ fn activate(x: &mut [f32]) {
 }
 
 impl Inkling {
+    /// A text-only GGUF needs the original tower, tokenizer and prompt layout.
+    pub fn load_gguf_companion(
+        dir: &std::path::Path,
+        target: &crate::ampweave::Inkling,
+        chat: &crate::chat::ChatTokenizer,
+    ) -> Result<(Vision, Self)> {
+        let donor = crate::ampweave::Inkling::read(dir)?;
+        ensure!(
+            donor.text_config == target.text_config && donor.eos_token_id == target.eos_token_id,
+            "Inkling vision companion does not match GGUF text geometry or EOS"
+        );
+        let source = crate::chat::ChatTokenizer::load_inkling(dir)?;
+        ensure!(
+            source.tokenizer_sha256 == chat.tokenizer_sha256
+                && source.template_sha256 == chat.template_sha256,
+            "Inkling vision companion must match the GGUF tokenizer and chat template"
+        );
+        let vision = donor
+            .vision_config
+            .context("missing Inkling vision tower")?;
+        vision.validate(target.text_config.hidden_size)?;
+        let encoder = Self::load(&WeightArchive::open(dir)?, &vision)?;
+        Ok((vision, encoder))
+    }
+
     pub fn load(w: &WeightArchive, cfg: &Vision) -> Result<Self> {
         cfg.validate(cfg.text_hidden_size)?;
         let h = cfg.hidden_size;
@@ -112,6 +162,14 @@ impl Inkling {
 
 impl Tower for Inkling {
     fn project(&self, image: &ImageInput) -> Result<Vec<u16>> {
+        self.project_checked(image, &|| Ok(()))
+    }
+
+    fn project_checked(
+        &self,
+        image: &ImageInput,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<Vec<u16>> {
         let (r, c) = (image.patch_rows, image.patch_cols);
         let n = r.checked_mul(c).context("invalid Inkling patch grid")?;
         let cfg = &self.cfg;
@@ -170,6 +228,7 @@ impl Tower for Inkling {
                 });
         };
         for b in &self.blocks {
+            check()?;
             let mut qkv = b.qkv.run(&b.norm[0].apply(&x, bf));
             qkv.par_chunks_mut(h * 3).enumerate().for_each(|(i, row)| {
                 for v in &mut *row {

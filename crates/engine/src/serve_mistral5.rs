@@ -14,6 +14,11 @@ pub(super) struct Args {
     model_file: PathBuf,
     #[arg(long)]
     tokenizer_dir: Option<PathBuf>,
+    /// Enable the CPU Pixtral encoder embedded after the language GGUF.
+    #[arg(long)]
+    vision: bool,
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
+    vision_threads: u8,
     #[arg(long)]
     device: Option<String>,
     #[arg(long)]
@@ -23,6 +28,9 @@ pub(super) struct Args {
     request_context: Option<usize>,
     #[arg(long)]
     kv_tokens: usize,
+    /// Size KV after model loading, reserving this additional device headroom in MiB.
+    #[arg(long)]
+    auto_kv_reserve_mib: Option<u64>,
     #[arg(long)]
     max_running: usize,
     #[arg(long, value_enum, default_value = "f16")]
@@ -101,15 +109,24 @@ pub(super) async fn serve(args: Args) -> Result<()> {
         "--max-context exceeds the model context length"
     );
     let fingerprint = sha256(&serde_json::to_vec(&(archive.digest()?, &config))?);
-    let chat = Arc::new(match args.tokenizer_dir {
+    let mut chat = match args.tokenizer_dir {
         Some(dir) => ChatTokenizer::load_mistral5(&dir)?,
         None => ChatTokenizer::load_mistral5_gguf(&archive)?,
-    });
+    };
+    if args.vision {
+        let tower =
+            ampweave_core::vision_cpu::mistral5::Pixtral::load(&archive, config.hidden_size)?;
+        chat = chat.with_mistral5_vision(ampweave_core::vision_cpu::Encoder::new(
+            tower,
+            args.vision_threads.into(),
+        )?)?;
+    }
+    let chat = Arc::new(chat);
     let eos = archive
         .unsigned("tokenizer.ggml.eos_token_id")?
         .or_else(|| chat.id("</s>"))
         .context("missing Mistral EOS token")?;
-    let mut scheduler = Scheduler::new_paged_recurrent(
+    let mut scheduler = Scheduler::new_mistral5(
         args.kv_tokens,
         args.max_running,
         request_context,
@@ -179,6 +196,16 @@ pub(super) async fn serve(args: Args) -> Result<()> {
             )?;
             if args.mtp {
                 model.enable_mtp()?;
+            }
+            if let Some(reserve) = super::vram_limit_bytes(args.auto_kv_reserve_mib)? {
+                let pool = model.shared_pool_tokens(reserve)?;
+                ensure!(
+                    pool >= args.kv_tokens,
+                    "Mistral KV fits {pool} tokens, below the requested floor"
+                );
+                scheduler =
+                    Scheduler::new_mistral5(pool, slots, request_context, config.context_length)?;
+                scheduler.set_chunks(args.idle_chunk, args.mixed_chunk)?;
             }
             metrics.report_startup(StartupStage::Warmup, None);
             worker::run(model, &chat, &[eos], scheduler, rx, metrics)

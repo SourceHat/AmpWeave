@@ -327,7 +327,7 @@ impl InklingRunner {
             InklingPrefixPolicy::Exact,
             gguf_weights::Layer::workspace_bytes(max_rows, t.experts())?,
             layout.upload_workspace,
-            false,
+            config.vision_config.is_some(),
         )
     }
 
@@ -485,7 +485,7 @@ impl InklingRunner {
             prefix_policy,
             gguf_weights::Layer::workspace_bytes(max_rows, t.experts())?,
             layout.upload_workspace,
-            false,
+            config.vision_config.is_some(),
         )?;
         plan.budget.fit(gpu.memory()?.0 as u64, limit_bytes)?;
         gpu.full_precision_reduction(true)?;

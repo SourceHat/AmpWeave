@@ -137,6 +137,14 @@ pub(super) fn normalized(x: &[f32], gain: &[f32], eps: f32) -> Vec<f32> {
 
 impl Tower for Glm {
     fn project(&self, image: &ImageInput) -> Result<Vec<u16>> {
+        self.project_checked(image, &|| Ok(()))
+    }
+
+    fn project_checked(
+        &self,
+        image: &ImageInput,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<Vec<u16>> {
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
         let eps = cfg.rms_norm_eps;
@@ -166,6 +174,7 @@ impl Tower for Glm {
             })
             .collect();
         for b in &self.blocks {
+            check()?;
             let mut qkv = b.qkv.run(&normalized(&x, &b.norm[0], eps));
             qkv.par_chunks_exact_mut(3 * h)
                 .enumerate()

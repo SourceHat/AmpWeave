@@ -216,6 +216,19 @@ pub(super) struct Workspace {
     selected: CudaSlice<i32>,
 }
 impl Workspace {
+    pub(super) fn reserve_scores(
+        &mut self,
+        g: &Gpu,
+        config: &Config,
+        context: usize,
+    ) -> Result<()> {
+        if config.dsa_head_count != 0 && context > config.dsa_top_k {
+            let count = self.rows.saturating_mul(context).min(1 << 28).max(context);
+            self.scores = g.zeros(count)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn new(g: &Gpu, weights: &Weights, rows: usize) -> Result<Self> {
         let c = &weights.config;
         let hidden = c.hidden_size;
@@ -651,6 +664,7 @@ impl Workspace {
         runner: &Runner,
         dev: &mut RequestState,
         tokens: &[u32],
+        id: super::RequestId,
     ) -> Result<()> {
         let g = &runner.gpu;
         let c = &runner.weights.config;
@@ -661,6 +675,7 @@ impl Workspace {
             anyhow::bail!("invalid embedding")
         };
         embedding.gather_q8_exact(g, &ids, &mut self.x)?;
+        runner.scatter_images(id, dev.position, rows, &mut self.x)?;
         status(
             unsafe {
                 ampweave_m5_batch_embed(

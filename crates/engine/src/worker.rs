@@ -430,6 +430,15 @@ impl Forward for ampweave_cuda::native::hy4::serving::Serving {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::deepseek::serving::Serving {
+    fn prepare_images(&mut self, id: RequestId, images: Vec<ImageInput>) -> Result<()> {
+        self.prepare_images(id, images)
+    }
+
+    fn uses_image_positions(&self) -> bool {
+        // Engram lookback must also mask image rows in a restored prefix.
+        true
+    }
+
     fn prepare_prompt(&mut self, id: RequestId, prompt: &PromptTokens) {
         self.prepare_prompt(id, prompt);
     }
@@ -527,6 +536,10 @@ impl Forward for ampweave_cuda::native::glm5::runner::Runner {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::mistral5::Runner {
+    fn prepare_images(&mut self, id: RequestId, images: Vec<ImageInput>) -> Result<()> {
+        self.prepare_images(id, images)
+    }
+
     fn sampled_score(&self) -> Option<SampledScore<Self>> {
         (self.draft_depth() != 0).then_some(Self::score_sampled)
     }
@@ -808,6 +821,9 @@ pub struct Metrics {
     pub computed: AtomicU64,
     pub generated: AtomicU64,
     pub encoded_images: AtomicU64,
+    pub(crate) cpu_vision_images: AtomicU64,
+    pub(crate) cpu_vision_us: AtomicU64,
+    pub(crate) cpu_vision_failures: AtomicU64,
     pub draft_proposal_budget: AtomicU64,
     pub draft_proposed: AtomicU64,
     pub prompt_lookup_proposed: AtomicU64,
@@ -819,7 +835,7 @@ pub struct Metrics {
     kv_pages: AtomicU64,
     pub(crate) wide_prefill_batches: AtomicU64,
     pub(crate) resident_prefill_batches: AtomicU64,
-    pub(crate) forward: [[ForwardMetrics; 5]; 2],
+    pub(crate) forward: [[ForwardMetrics; 9]; 2],
 }
 
 #[repr(u8)]
@@ -1349,6 +1365,9 @@ pub fn run(
     mut commands: mpsc::Receiver<Command>,
     metrics: Arc<Metrics>,
 ) -> Result<()> {
+    if let Some(thresholds) = ampweave_core::scheduler::kv_slot_thresholds()? {
+        scheduler.apply_slot_thresholds(&thresholds);
+    }
     metrics
         .draft_depth
         .store(backend.draft_depth() as u64, Release);
@@ -1957,6 +1976,35 @@ mod tests {
             scope: [0; 32],
             received: Instant::now(),
         }
+    }
+
+    #[test]
+    fn mixed_and_decode_forward_metrics_include_full_width() {
+        let metrics = Metrics::default();
+        let mut batch = Batch {
+            epoch: 0,
+            items: vec![],
+        };
+        for id in 1..=8 {
+            batch.items.push(ampweave_core::scheduler::Work {
+                id,
+                start_pos: 1,
+                tokens: vec![42],
+                pages: vec![0].into(),
+                logits: true,
+                prefill: false,
+                save_state: false,
+            });
+            metrics.record_forward(&batch, id * 100);
+            batch.items.last_mut().unwrap().prefill = true;
+            metrics.record_forward(&batch, id * 200);
+            batch.items.last_mut().unwrap().prefill = false;
+        }
+        for n in 1..=8 {
+            assert_eq!(metrics.forward[0][n].us.load(Relaxed), n as u64 * 100);
+            assert_eq!(metrics.forward[1][n - 1].us.load(Relaxed), n as u64 * 200);
+        }
+        assert_eq!(metrics.computed.load(Relaxed), 8);
     }
 
     async fn enqueue(

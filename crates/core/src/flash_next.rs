@@ -322,6 +322,40 @@ impl IndexLayout {
     pub fn pooled_bytes_per_token(self) -> usize {
         2 * self.width / self.group
     }
+
+    /// Size a loaded rank from the bytes remaining after fixed arenas and
+    /// deferred work. Each visit replaces its own one-page seed before the
+    /// resident page tables are replaced, including on recurrent-only ranks.
+    pub fn live_kv_tokens(
+        self,
+        room: u64,
+        visits: usize,
+        q8_bytes_per_token: usize,
+        slots: usize,
+        rewind: usize,
+        context: usize,
+    ) -> usize {
+        use crate::{ampweave::PAGE, scheduler::MAX_PAGED_KV_TOKENS};
+        let page = (q8_bytes_per_token + self.pooled_bytes_per_token()) * PAGE;
+        let duplicate = if visits == 0 {
+            0
+        } else {
+            page + slots * (self.group - 1 + rewind) * self.width * 2
+        };
+        let mut low = 0;
+        let mut high = MAX_PAGED_KV_TOKENS / PAGE;
+        while low < high {
+            let pages = (low + high).div_ceil(2);
+            let grown = (pages - 1) * visits * page;
+            let tables = pages.min(context.div_ceil(PAGE)) * slots * size_of::<u32>();
+            if (grown + duplicate.max(tables)) as u64 <= room {
+                low = pages;
+            } else {
+                high = pages - 1;
+            }
+        }
+        low * PAGE
+    }
 }
 
 pub struct NgramTable {
@@ -786,8 +820,36 @@ impl NgramTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ampweave::PAGE, scheduler::MAX_PAGED_KV_TOKENS};
     use serde_json::{Value, json};
     use std::{cell::Cell, collections::BTreeMap, fs, io::Write};
+
+    #[test]
+    fn live_kv_accounts_for_seed_overlap_draft_and_recurrent_only_page_tables() {
+        let index = IndexLayout {
+            hidden: 2048,
+            heads: 8,
+            width: 128,
+            group: 4,
+            blocks: 64,
+            rotary: 64,
+            theta: 10000.,
+            eps: 1e-6,
+        };
+        let page = (544 + 64) * PAGE as u64;
+        let seed = page + 8 * (3 + 2) * 128 * 2;
+        let fit = |room, visits| index.live_kv_tokens(room, visits, 544, 8, 2, 8192);
+        assert_eq!(fit(seed - 1, 1), 0);
+        assert_eq!(fit(seed + 6 * page, 1), 7 * PAGE);
+        assert_eq!(fit(seed + 6 * page, 2), 4 * PAGE);
+        assert_eq!(fit(32 * 32 - 1, 0), 31 * PAGE);
+        assert_eq!(fit(32 * 32, 0), MAX_PAGED_KV_TOKENS);
+        let tables = 8192 * 8 * 4;
+        let room = (8192 - 1) * page + tables;
+        let long = |room| index.live_kv_tokens(room, 1, 544, 8, 2, 8192 * PAGE);
+        assert_eq!(long(room), 8192 * PAGE);
+        assert_eq!(long(room - 1), 8191 * PAGE);
+    }
 
     #[test]
     fn parallel_ple_reads_keep_file_order_and_inverse_indices() -> Result<()> {

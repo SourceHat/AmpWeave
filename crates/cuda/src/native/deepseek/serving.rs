@@ -2,7 +2,7 @@
 mod copy;
 use super::pipeline::{Pipeline, Segment, segment_span};
 use ampweave_core::{
-    ampweave::PAGE,
+    ampweave::{PAGE, vision::ImageInput},
     scheduler::{
         Batch, GenerationRow, InklingPrefixPolicy, PromptTokens, RequestId, SampledDraft,
         Scheduler, ScoreRow, SnapshotKey, Work,
@@ -106,6 +106,12 @@ impl Serving {
             "DeepSeek warmup returned invalid logits"
         );
         Ok(())
+    }
+
+    pub fn prepare_images(&mut self, id: RequestId, images: Vec<ImageInput>) -> Result<()> {
+        let request = self.live.get(&id).context("missing DeepSeek image slot")?;
+        self.pipeline
+            .set_images(request.slot, request.history.position, images)
     }
 
     pub fn schedule(

@@ -15,6 +15,7 @@ use super::{
     mistral5_device::RequestState,
 };
 use ampweave_core::{
+    ampweave::vision::ImageInput,
     chat::ChatTokenizer,
     gguf::{
         Archive, WeightType,
@@ -479,6 +480,7 @@ pub struct Runner {
     sand_recipient_tokenizer: Option<Arc<ChatTokenizer>>,
     sand_donor_tokenizer: Option<Arc<ChatTokenizer>>,
     device_states: BTreeMap<RequestId, RequestState>,
+    image_rows: BTreeMap<RequestId, Vec<(usize, Vec<f32>)>>,
     saved_device: BTreeMap<SnapshotKey, super::mistral5_device::Checkpoint>,
     scratch: RefCell<CudaSlice<u16>>,
     graphs: bool,
@@ -517,6 +519,47 @@ fn conv_silu(history: &mut [f32], raw: &[f32], weights: &[f32], taps: usize) -> 
 }
 
 impl Runner {
+    pub fn shared_pool_tokens(&mut self, reserve_bytes: u64) -> Result<usize> {
+        let config = &self.weights.config;
+        if self.chunked
+            && self.sand.is_none()
+            && config.gdp_qk_head_dim == 128
+            && config.gdp_conv_kernel == 4
+            && self.context >= 8
+        {
+            // Allocate the maximum prefill arena before measuring. In
+            // particular, the DSA score tile used to grow after admission.
+            let mut workspace =
+                prefill::Workspace::new(&self.gpu, &self.weights, self.context.min(512))?;
+            workspace.reserve_scores(&self.gpu, config, self.context)?;
+            self.prefill = Some(workspace);
+        }
+        self.gpu.synchronize()?;
+        let before = self.gpu.memory()?.0 as u64;
+        // Measure a one-token state so dense controls, per-request scores
+        // and scratch are charged in addition to recurrent history.
+        let sample = RequestState::new(&self.gpu, &self.weights, 1, self.cache_mode)?;
+        self.gpu.synchronize()?;
+        let state_bytes = before.saturating_sub(self.gpu.memory()?.0 as u64);
+        drop(sample);
+        self.gpu.synchronize()?;
+        let free = before.min(self.gpu.memory()?.0 as u64);
+        let tiers = ampweave_core::scheduler::kv_slot_thresholds()?;
+        let (pool, _, _) =
+            ampweave_core::scheduler::size_slot_pool(self.slots, 0, tiers.as_deref(), |slots| {
+                let pool = self.weights.config.shared_pool_tokens(
+                    free,
+                    reserve_bytes,
+                    self.context,
+                    slots,
+                    self.cache_mode,
+                    state_bytes,
+                )?;
+                Ok((pool, ()))
+            })?;
+        Ok(pool)
+    }
+
     pub fn load(
         gpu: Gpu,
         archive: &Archive,
@@ -557,6 +600,7 @@ impl Runner {
             sand_recipient_tokenizer,
             sand_donor_tokenizer,
             device_states: BTreeMap::new(),
+            image_rows: BTreeMap::new(),
             saved_device: BTreeMap::new(),
             scratch: RefCell::new(scratch),
             graphs: std::env::var("AMPWEAVE_MISTRAL_MOE_GRAPHS").as_deref() != Ok("0"),
@@ -1230,11 +1274,60 @@ impl Runner {
         self.device_write(device, b, None, false)
     }
 
+    pub fn prepare_images(&mut self, id: RequestId, images: Vec<ImageInput>) -> Result<()> {
+        let hidden = self.weights.config.hidden_size;
+        let mut rows = Vec::new();
+        for image in images {
+            let (height, width) = (image.patch_rows / 2, image.patch_cols / 2);
+            let values = image
+                .embeddings
+                .context("missing Mistral CPU image projection")?;
+            ensure!(
+                width > 0
+                    && height > 0
+                    && image.tokens == (width + 1) * height
+                    && values.len() == width * height * hidden,
+                "invalid Mistral image projection"
+            );
+            for (row, data) in values.chunks_exact(width * hidden).enumerate() {
+                // Leave the row break / end token in the normal language embedding.
+                rows.push((
+                    image.first_token + row * (width + 1),
+                    data.iter().map(|&v| bf16::from_bits(v).to_f32()).collect(),
+                ));
+            }
+        }
+        self.image_rows.insert(id, rows);
+        Ok(())
+    }
+
+    fn scatter_images(
+        &self,
+        id: RequestId,
+        start: usize,
+        count: usize,
+        target: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let hidden = self.weights.config.hidden_size;
+        for (first, data) in self.image_rows.get(&id).into_iter().flatten() {
+            let lo = start.max(*first);
+            let hi = (start + count).min(*first + data.len() / hidden);
+            if lo < hi {
+                self.gpu.upload_view(
+                    &data[(lo - first) * hidden..(hi - first) * hidden],
+                    &mut target.slice_mut((lo - start) * hidden..(hi - start) * hidden),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn device_token(
         &mut self,
         device: &mut RequestState,
         token: u32,
         need_logits: bool,
+        prompt: Option<RequestId>,
     ) -> Result<()> {
         let hidden = self.weights.config.hidden_size;
         let streams = self.weights.config.wide_residual_count;
@@ -1244,6 +1337,9 @@ impl Runner {
         self.gpu
             .upload_view(&[token as i32], &mut device.token_ids)?;
         weight.gather_q8_exact(&self.gpu, &device.token_ids, &mut device.normalized)?;
+        if let Some(id) = prompt {
+            self.scatter_images(id, device.position, 1, &mut device.normalized)?;
+        }
         for stream in 0..streams {
             self.gpu.copy_view(
                 &device.normalized.slice(..hidden),
@@ -1348,6 +1444,7 @@ impl Runner {
         restore: &[(RequestId, SnapshotKey)],
         retained: &[SnapshotKey],
     ) -> Result<()> {
+        self.image_rows.retain(|id, _| live.contains(id));
         // Attention history is append-only: checkpoints of one request share
         // its allocation. Only a fork needs its own writable copy of the prefix.
         self.device_states.retain(|id, _| {
@@ -1430,7 +1527,7 @@ impl Runner {
                     }
                 };
                 for chunk in item.tokens.chunks(rows) {
-                    workspace.run(self, &mut device, chunk)?;
+                    workspace.run(self, &mut device, chunk, item.id)?;
                 }
                 self.prefill = Some(workspace);
                 if item.logits {
@@ -1442,6 +1539,7 @@ impl Runner {
                         &mut device,
                         token,
                         item.logits && i + 1 == item.tokens.len(),
+                        item.prefill.then_some(item.id),
                     )?;
                 }
             }

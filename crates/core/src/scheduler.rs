@@ -8,6 +8,54 @@ use std::{
 
 pub type RequestId = u64;
 
+/// Addressable shared capacity of the 256-token paged schedulers.
+pub const MAX_PAGED_KV_TOKENS: usize = u16::MAX as usize * crate::ampweave::PAGE;
+
+/// Shared by the pre-allocation planners and the post-load admission gate.
+pub fn kv_slot_thresholds() -> Result<Option<Vec<usize>>> {
+    let Some(raw) = std::env::var_os("AMPWEAVE_KV_SLOT_THRESHOLDS") else {
+        return Ok(None);
+    };
+    let values = raw
+        .to_str()
+        .context("non-UTF8 KV thresholds")?
+        .split(',')
+        .map(|x| x.trim().parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(
+        values.windows(2).all(|w| w[0] <= w[1]) && values.iter().all(|&n| n <= MAX_PAGED_KV_TOKENS),
+        "invalid KV slot thresholds"
+    );
+    Ok(Some(values))
+}
+
+pub fn slots_for_pool(tokens: usize, thresholds: &[usize]) -> usize {
+    1 + thresholds.partition_point(|&min| tokens >= min)
+}
+
+/// Reserve only as many independent states as the resulting pool can admit.
+/// Extra states can shrink a pool below a tier boundary, so try in ascending
+/// order and retain enough storage for every slot of the final pool.
+pub fn size_slot_pool<T>(
+    max_slots: usize,
+    minimum: usize,
+    thresholds: Option<&[usize]>,
+    mut plan: impl FnMut(usize) -> Result<(usize, T)>,
+) -> Result<(usize, usize, T)> {
+    ensure!(max_slots > 0, "empty request slot budget");
+    let start = thresholds.map_or(max_slots, |tiers| {
+        slots_for_pool(minimum, tiers).min(max_slots)
+    });
+    for slots in start..=max_slots {
+        let (pool, detail) = plan(slots)?;
+        if slots == max_slots || thresholds.is_none_or(|tiers| slots_for_pool(pool, tiers) <= slots)
+        {
+            return Ok((pool, slots, detail));
+        }
+    }
+    unreachable!()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SnapshotKey {
     pub request: RequestId,
@@ -577,6 +625,9 @@ pub struct Scheduler {
     parallel_prefill: bool,
     mixed_timing: Option<MixedTiming>,
     pool: Pool,
+    // Contiguous histories cannot alias another request's KV. An idle
+    // checkpoint pins its source allocation, including the decoded tail.
+    private_histories: Option<BTreeMap<RequestId, Vec<Page>>>,
     waiting: VecDeque<Queued>,
     live: BTreeMap<RequestId, Slot>,
     prefixes: VecDeque<Prefix>,
@@ -592,7 +643,7 @@ pub struct Scheduler {
 
 struct MixedTiming {
     target_us: u64,
-    decode_us: [u64; 5],
+    decode_us: [u64; 9],
 }
 
 impl MixedTiming {
@@ -636,7 +687,7 @@ impl Scheduler {
         model_limit: usize,
         policy: InklingPrefixPolicy,
     ) -> Result<Self> {
-        let mut out = Self::with_limits(256, kv_tokens, slots, context, model_limit, 4, true)?;
+        let mut out = Self::with_limits(256, kv_tokens, slots, context, model_limit, 8, true)?;
         out.prefix_retention = policy.retention();
         Ok(out)
     }
@@ -684,6 +735,17 @@ impl Scheduler {
         prefix_entries: usize,
     ) -> Result<Self> {
         Self::paged_recurrent(kv_tokens, slots, context, model_limit, prefix_entries, 8)
+    }
+
+    pub fn new_mistral5(
+        kv_tokens: usize,
+        slots: usize,
+        context: usize,
+        model_limit: usize,
+    ) -> Result<Self> {
+        let mut out = Self::new_paged_recurrent(kv_tokens, slots, context, model_limit)?;
+        out.private_histories = Some(BTreeMap::new());
+        Ok(out)
     }
 
     pub fn new_qwen4(
@@ -758,6 +820,7 @@ impl Scheduler {
             parallel_prefill: false,
             mixed_timing: None,
             pool: Pool::new(kv_tokens / page_size),
+            private_histories: None,
             live: BTreeMap::new(),
             waiting: VecDeque::new(),
             prefixes: VecDeque::new(),
@@ -829,7 +892,7 @@ impl Scheduler {
                     .context("mixed prefill target overflow")?;
                 Ok(MixedTiming {
                     target_us,
-                    decode_us: [0; 5],
+                    decode_us: [0; 9],
                 })
             })
             .transpose()?;
@@ -924,6 +987,14 @@ impl Scheduler {
         self.slots
     }
 
+    /// Each threshold admits one additional request, up to the number of
+    /// resident state slots. Apply before accepting work, after sizing KV.
+    pub fn apply_slot_thresholds(&mut self, thresholds: &[usize]) {
+        let tokens = self.pool.free.len() * self.page_size;
+        let allowed = slots_for_pool(tokens, thresholds);
+        self.slots = self.slots.min(allowed);
+    }
+
     pub fn context(&self) -> usize {
         self.context
     }
@@ -1000,8 +1071,17 @@ impl Scheduler {
     }
 
     fn remove_prefix(&mut self, index: usize) {
-        for page in self.prefixes.remove(index).expect("prefix exists").pages {
+        let prefix = self.prefixes.remove(index).expect("prefix exists");
+        for page in prefix.pages {
             self.pool.release(page, true);
+        }
+        if let Some(histories) = &mut self.private_histories
+            && !self.prefixes.iter().any(|p| p.request == prefix.request)
+            && let Some(pages) = histories.remove(&prefix.request)
+        {
+            for page in pages {
+                self.pool.release(page, true);
+            }
         }
         self.prefix_revision = self.prefix_revision.wrapping_add(1);
     }
@@ -1244,6 +1324,10 @@ impl Scheduler {
         let total = (req.prompt.len() + output_reserve).div_ceil(self.page_size);
         let available = (self.pool.pages.len() - self.pool.live_pages).saturating_sub(held_pages);
         let shared_needed = total.saturating_sub(available);
+        let private = self.private_histories.is_some();
+        if private && shared_needed != 0 {
+            return Err(AdmissionWait::Kv);
+        }
         // The last prompt token must run to produce the first output logits.
         let prompt = &req.prompt[..req.prompt.len() - 1];
         let first = req.prompt[0];
@@ -1299,8 +1383,9 @@ impl Scheduler {
             candidates.filter(fits).max()
         };
         let cached = hit.map_or(0, |(n, _)| n * self.page_size);
-        if let Some(checkpoint) =
-            self.preparing_prefix(queue_index, cached, shared_needed, paused, checkpoints)
+        if !private
+            && let Some(checkpoint) =
+                self.preparing_prefix(queue_index, cached, shared_needed, paused, checkpoints)
         {
             return Err(AdmissionWait::Prefix {
                 checkpoint,
@@ -1311,7 +1396,9 @@ impl Scheduler {
             return Err(AdmissionWait::Kv);
         }
         let restore_state = hit.and_then(|(_, index)| self.prefixes[index].state);
-        let reused = hit.map_or(&[][..], |(n, index)| &self.prefixes[index].pages[..n]);
+        let reused = hit
+            .filter(|_| !private)
+            .map_or(&[][..], |(n, index)| &self.prefixes[index].pages[..n]);
         let mut pages = reused.to_vec();
         for &page in &pages {
             self.pool.retain(page, false);
@@ -1331,7 +1418,7 @@ impl Scheduler {
             }
             return Err(AdmissionWait::Kv);
         }
-        let cached_tokens = pages.len() * self.page_size;
+        let cached_tokens = cached;
         pages.extend((0..needed).map(|_| self.pool.take()));
         let page_ids = pages.iter().map(|page| page.index).collect();
         let request = self
@@ -1405,6 +1492,20 @@ impl Scheduler {
                 break;
             };
             admitted.push(admission);
+        }
+        if self.private_histories.is_some() {
+            // Another reservation in this same turn can evict a fork's
+            // source before the backend runs. Refill into its private pages
+            // rather than retaining an uncharged source during the copy.
+            for admission in &mut admitted {
+                if let Some(key) = admission.restore_state
+                    && !self.prefixes.iter().any(|p| p.state == Some(key))
+                {
+                    admission.cached_tokens = 0;
+                    admission.restore_state = None;
+                    self.live.get_mut(&admission.id).unwrap().cursor = 0;
+                }
+            }
         }
         (admitted, checkpoints)
     }
@@ -1581,6 +1682,10 @@ impl Scheduler {
                 .context("unknown completed request")?;
             ensure!(slot.cursor == item.start_pos, "completion cursor mismatch");
             if slot.cancelled {
+                // A dispatched tile can already have grown the backing.
+                if self.private_histories.is_some() {
+                    slot.cursor += item.tokens.len();
+                }
                 retire.push(item.id);
                 continue;
             }
@@ -1699,6 +1804,15 @@ impl Scheduler {
             return;
         }
         if let Some(slot) = self.live.remove(&id) {
+            if let Some(histories) = &mut self.private_histories
+                && self.prefixes.iter().any(|p| p.request == id)
+            {
+                let used = &slot.pages[..slot.cursor.div_ceil(self.page_size)];
+                for &page in used {
+                    self.pool.retain(page, true);
+                }
+                histories.insert(id, used.to_vec());
+            }
             for page in slot.pages {
                 self.pool.release(page, false);
             }
@@ -1715,6 +1829,46 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn measured_capacity_selects_states_before_admission() -> anyhow::Result<()> {
+        const BLOCK: usize = 524_288;
+        let tiers = [
+            BLOCK,
+            2 * BLOCK,
+            3 * BLOCK,
+            4 * BLOCK + 1,
+            5 * BLOCK + 1,
+            6 * BLOCK + 1,
+            7 * BLOCK + 1,
+        ];
+        for n in 1..=7 {
+            let boundary = n * BLOCK;
+            for (pool, expected) in [
+                (boundary - 256, n),
+                (boundary, if n <= 3 { n + 1 } else { n }),
+                (boundary + 256, n + 1),
+            ] {
+                let mut scheduler = Scheduler::new_inkling(pool, 8, 393_216, 1_048_576)?;
+                scheduler.apply_slot_thresholds(&tiers);
+                assert_eq!(scheduler.slots(), expected, "pool={pool}");
+            }
+            assert_eq!(slots_for_pool(tiers[n - 1] - 1, &tiers), n);
+            assert_eq!(slots_for_pool(tiers[n - 1], &tiers), n + 1);
+        }
+        let mut limited = Scheduler::new_inkling(4 * BLOCK, 2, BLOCK, BLOCK)?;
+        limited.apply_slot_thresholds(&tiers);
+        assert_eq!(limited.slots(), 2);
+        let fit = |slots| Ok((1_900_000 - 100_000 * slots, ()));
+        // The 3-slot pool could admit four; four states leave room for three.
+        let (pool, states, _) = super::size_slot_pool(5, 500_000, Some(&tiers), fit)?;
+        assert_eq!(
+            (pool, states, super::slots_for_pool(pool, &tiers)),
+            (1_500_000, 4, 3)
+        );
+        assert_eq!(super::size_slot_pool(5, 500_000, None, fit)?.1, 5);
+        Ok(())
+    }
+
     use super::*;
     use std::time::Duration;
 
@@ -2018,6 +2172,77 @@ mod tests {
 
     fn snapshot(request: RequestId, tokens: usize) -> SnapshotKey {
         SnapshotKey { request, tokens }
+    }
+
+    #[test]
+    fn mistral5_forks_charge_private_pages_and_can_queue() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Scheduler::new_mistral5(1536, 3, 1024, 1024)?;
+        s.submit(request(1, 513, 1, 1, now)).unwrap();
+        let first = s.next_turn()?.batch.unwrap();
+        assert!(first.items[0].save_state);
+        s.completed(first)?;
+        for id in [2, 3] {
+            s.submit(request(id, 513, 1, 1, now)).unwrap();
+        }
+        let turn = s.next_turn()?;
+        assert_eq!(turn.admitted.len(), 1);
+        assert_eq!(turn.admitted[0].restore_state, Some(snapshot(1, 512)));
+        assert_eq!(s.count(), (1, 2, 0));
+        let a = &s.live[&1].pages;
+        assert!(s.live[&2].pages.iter().all(|p| !a.contains(p)));
+        s.completed(turn.batch.unwrap())?;
+        s.finish(2);
+        let turn = s.next_turn()?;
+        assert_eq!(turn.admitted[0].id, 3);
+        assert_eq!(turn.admitted[0].restore_state, Some(snapshot(1, 512)));
+        Ok(())
+    }
+
+    #[test]
+    fn mistral5_eviction_in_same_turn_recomputes_without_stale_restore() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Scheduler::new_mistral5(1536, 2, 1536, 1536)?;
+        s.submit(request(1, 513, 1023, 1, now)).unwrap();
+        finish_prefill(&mut s, 1)?;
+        // Keep the committed partial tail, but free unconsumed output reservations.
+        assert_eq!(s.kv_page_counts().idle_cached, 3);
+        for id in [2, 3] {
+            s.submit(request(id, 513, 1, 1, now)).unwrap();
+        }
+        let turn = s.next_turn()?;
+        assert_eq!(turn.admitted.len(), 2);
+        assert!(
+            turn.admitted
+                .iter()
+                .all(|a| a.restore_state.is_none() && a.cached_tokens == 0)
+        );
+        assert_eq!(turn.batch.unwrap().items[0].start_pos, 0);
+        assert_eq!(s.kv_page_counts().idle_cached, 0);
+        assert_eq!(s.count(), (0, 2, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn mistral5_cancelled_growth_keeps_tail_until_last_snapshot_eviction() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Scheduler::new_mistral5(32_768, 2, 32_768, 32_768)?;
+        s.set_chunks(4096, 256)?;
+        s.submit(request(1, 16_385, 4096, 1, now)).unwrap();
+        for _ in 0..4 {
+            let batch = s.next_turn()?.batch.unwrap();
+            s.completed(batch)?;
+        }
+        assert_eq!(s.state_owners().1.len(), 2);
+        let batch = s.next_turn()?.batch.unwrap();
+        s.finish(1);
+        s.completed(batch)?;
+        assert_eq!(s.kv_page_counts().idle_cached, 65);
+        s.remove_prefix(1);
+        assert_eq!(s.kv_page_counts().idle_cached, 65);
+        s.remove_prefix(0);
+        assert_eq!(s.count(), (0, 0, 128));
+        Ok(())
     }
 
     #[test]
@@ -2548,6 +2773,33 @@ mod tests {
         assert_eq!(prefill.iter().map(|w| w.id).collect::<Vec<_>>(), [2, 3, 4]);
         assert!(prefill.iter().all(|w| w.prefill && !w.tokens.is_empty()));
         assert_eq!(prefill.iter().map(|w| w.tokens.len()).sum::<usize>(), 128);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_timing_learns_all_advertised_decode_widths() -> Result<()> {
+        let mut scheduler = Scheduler::new_inkling(65_536, 8, 65_536, 65_536)?;
+        scheduler.set_mixed_prefill_target_ms(Some(100))?;
+        let mut batch = Batch {
+            epoch: 1,
+            items: Vec::new(),
+        };
+        for id in 1..=8 {
+            batch.items.push(Work {
+                id,
+                start_pos: 1,
+                tokens: vec![42],
+                pages: vec![0].into(),
+                logits: true,
+                prefill: false,
+                save_state: false,
+            });
+            scheduler.observe_forward(&batch, 1000 * id);
+        }
+        let timing = scheduler.mixed_timing.unwrap();
+        for width in 1..=8 {
+            assert_eq!(timing.decode_estimate(width), 1000 * width as u64);
+        }
         Ok(())
     }
 

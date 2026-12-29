@@ -139,6 +139,210 @@ fn fixture_tokenizer() -> Result<Arc<ChatTokenizer>> {
     Ok(Arc::new(ChatTokenizer::load(dir.path())?))
 }
 
+fn image_tokenizer(
+    tower: impl ampweave_core::vision_cpu::Tower + 'static,
+) -> Result<Arc<ChatTokenizer>> {
+    let dir = tempfile::tempdir()?;
+    let controls = ["[IMG]", "[IMG_BREAK]", "[IMG_END]"];
+    let ids = [10, 12, 13];
+    let specials = controls
+        .iter()
+        .zip(ids)
+        .map(|(name, id)| {
+            json!({
+                "id":id,"content":name,"single_word":false,"lstrip":false,
+                "rstrip":false,"normalized":false,"special":true
+            })
+        })
+        .collect::<Vec<_>>();
+    fs::write(
+        dir.path().join("tokenizer.json"),
+        serde_json::to_vec(&json!({
+            "version":"1.0","truncation":null,"padding":null,"added_tokens":specials,
+            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,
+            "model":{"type":"WordLevel","vocab":{"[UNK]":0,"hello":1,"answer":2,"end":3,"other":4,"eos":5,
+              "6":6,"7":7,"8":8,"9":9,"[IMG]":10,"11":11,"[IMG_BREAK]":12,"[IMG_END]":13},"unk_token":"[UNK]"}
+        }))?,
+    )?;
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::to_vec(&json!({
+            "chat_template":"{{ messages[-1].content }}"
+        }))?,
+    )?;
+    Ok(Arc::new(
+        ChatTokenizer::load_mistral5(dir.path())?
+            .with_mistral5_vision(ampweave_core::vision_cpu::Encoder::new(tower, 1)?)?,
+    ))
+}
+
+#[tokio::test]
+async fn cpu_images_queue_separately_cancel_and_recover() -> Result<()> {
+    use ampweave_core::{ampweave::vision::ImageInput, vision_cpu::Tower};
+    use std::sync::atomic::AtomicBool;
+    use tokio::time::timeout;
+    struct Paused(Arc<AtomicBool>);
+    impl Tower for Paused {
+        fn project(&self, image: &ImageInput) -> Result<Vec<u16>> {
+            Ok(vec![image.patches[0]])
+        }
+        fn project_checked(
+            &self,
+            image: &ImageInput,
+            check: &(dyn Fn() -> Result<()> + Sync),
+        ) -> Result<Vec<u16>> {
+            if self.0.load(Relaxed) {
+                let until = std::time::Instant::now() + Duration::from_secs(8);
+                loop {
+                    check()?;
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "encoder did not see a disconnect"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            if image.patches[0] > 0x8000 {
+                anyhow::bail!("synthetic private encoder detail")
+            }
+            self.project(image)
+        }
+    }
+    struct VisionFake(Fake);
+    impl Forward for VisionFake {
+        fn forward(&mut self, batch: &Batch) -> Result<Vec<(RequestId, Vec<f32>)>> {
+            self.0.forward(batch)
+        }
+        fn prepare_images(&mut self, _: RequestId, images: Vec<ImageInput>) -> Result<()> {
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].embeddings.as_ref().unwrap().len(), 1);
+            assert!(images[0].patches.is_empty());
+            Ok(())
+        }
+    }
+    let paused = Arc::new(AtomicBool::new(true));
+    let tokenizer = image_tokenizer(Paused(paused.clone()))?;
+    let (tx, rx) = mpsc::channel(32);
+    let metrics = Arc::new(Metrics::default());
+    let router = Http::new(
+        tokenizer.clone(),
+        tx.clone(),
+        "test".into(),
+        160,
+        "fixture",
+        None,
+        metrics.clone(),
+    )
+    .with_model_aliases(vec!["alias".into()])
+    .router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let scheduler = Scheduler::new(16, 256, 2, 160)?;
+    let owner = std::thread::spawn(move || {
+        worker::run(
+            VisionFake(Fake::default()),
+            &tokenizer,
+            &[5],
+            scheduler,
+            rx,
+            metrics,
+        )
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let stats = || client.get(format!("{base}/metrics"));
+    let wait_for = |expected: &'static str| async move {
+        timeout(Duration::from_secs(3), async {
+            while !stats().send().await?.text().await?.contains(expected) {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, reqwest::Error>(())
+        })
+        .await??;
+        Ok::<_, anyhow::Error>(())
+    };
+    wait_for("ampweave_ready 1\n").await?;
+    let listed: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 2);
+    for m in listed["data"].as_array().unwrap() {
+        assert_eq!(m["supports_vision"], true);
+        assert_eq!(m["capabilities"]["image"], true);
+        assert_eq!(m["capabilities"]["vision_device"], "cpu");
+    }
+    // One-pixel test fixtures. Blue simulates an encoder fault.
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const BLUE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+    const YELLOW: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4/58BAAT/Af9dfQKHAAAAAElFTkSuQmCC";
+    let chat = |content: Value| {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model":"alias", "messages":[{"role":"user","content":content}],
+                "temperature":0, "max_tokens":4
+            }))
+    };
+    let image = |png: &str| {
+        chat(
+            json!([{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{png}")}}]),
+        )
+    };
+    let mut pending = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        pending.spawn(image(RED).send());
+    }
+    wait_for("ampweave_cpu_vision_inflight 4\n").await?;
+    assert_eq!(image(RED).send().await?.status(), 429);
+    assert_eq!(chat(json!("hello")).send().await?.status(), 200);
+    pending.shutdown().await;
+    wait_for("ampweave_cpu_vision_inflight 0\n").await?;
+    paused.store(false, Relaxed);
+    assert_eq!(image("AAAA").send().await?.status(), 400);
+    let fault = image(BLUE).send().await?;
+    assert_eq!(fault.status(), 503);
+    assert!(!fault.text().await?.contains("private"));
+    assert_eq!(image(RED).send().await?.status(), 200);
+    let report = stats().send().await?.text().await?;
+    assert!(report.contains("ampweave_cpu_vision_failures_total 1\n"));
+    assert!(report.contains("ampweave_cpu_vision_images_total 1\n"));
+    // Keep text and placeholder IDs identical. Only matching image bytes
+    // may reuse the prefetched pages.
+    for (png, hit) in [(RED, false), (RED, true), (YELLOW, false)] {
+        let body = json!({
+            "model":"alias","cache_salt":"vision-prefix","input":[{"role":"user","content":[
+                {"type":"input_image","image_url":format!("data:image/png;base64,{png}")},
+                {"type":"input_text","text":" hello".repeat(40)}
+            ]}],"temperature":0,"max_output_tokens":4
+        });
+        let response: Value = client
+            .post(format!("{base}/v1/responses"))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let cached = response["usage"]["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(cached > 0, hit, "red={} cached={cached}", png == RED);
+    }
+    let report = stats().send().await?.text().await?;
+    assert!(report.contains("ampweave_cpu_vision_images_total 4\n"));
+    assert!(report.contains("ampweave_encoded_images_total 3\n"));
+    tx.send(worker::Command::Shutdown).await?;
+    owner.join().expect("fixture worker panicked")?;
+    server.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
     let tokenizer = fixture_tokenizer()?;
@@ -186,6 +390,7 @@ async fn serves_json_sse_usage_stops_and_http_errors() -> Result<()> {
     for model in listed["data"].as_array().unwrap() {
         assert_eq!(model["max_model_len"], 160);
         assert_eq!(model["capabilities"]["image"], false);
+        assert_eq!(model["supports_vision"], false);
         assert!(model["capabilities"]["vision_device"].is_null());
     }
     let endpoint = format!("{base}/v1/chat/completions");

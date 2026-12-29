@@ -114,6 +114,14 @@ impl Qwen {
 
 impl Tower for Qwen {
     fn project(&self, image: &ImageInput) -> Result<Vec<u16>> {
+        self.project_checked(image, &|| Ok(()))
+    }
+
+    fn project_checked(
+        &self,
+        image: &ImageInput,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<Vec<u16>> {
         let (rows, cols) = (image.patch_rows, image.patch_cols);
         let n = rows.checked_mul(cols).context("invalid patch grid")?;
         let (h, merge) = (self.hidden, self.merge);
@@ -144,6 +152,7 @@ impl Tower for Qwen {
             })
             .collect();
         for block in &self.blocks {
+            check()?;
             let mut qkv = block.qkv.run(&block.norm1.apply(&x, fp16));
             qkv.par_chunks_exact_mut(3 * h)
                 .enumerate()
