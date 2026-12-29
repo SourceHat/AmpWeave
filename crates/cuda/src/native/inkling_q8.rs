@@ -1388,7 +1388,7 @@ mod tests {
     use half::{bf16, f16};
 
     #[test]
-    #[ignore = "requires one Meshify-admitted CUDA device"]
+    #[ignore = "requires one admitted CUDA device"]
     fn sensenova_q6_paged_attention_preserves_causal_restore() -> Result<()> {
         let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
         ensure!(uuid.starts_with("GPU-") && !uuid.contains(','));
@@ -1498,7 +1498,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires one Meshify-admitted CUDA device"]
+    #[ignore = "requires one admitted CUDA device"]
     fn fixed_paged_decode_matches_single_rows_at_split_edges() -> Result<()> {
         use std::{fs::OpenOptions, io::Write};
 

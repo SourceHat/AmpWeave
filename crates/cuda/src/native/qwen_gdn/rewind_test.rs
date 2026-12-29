@@ -8,9 +8,7 @@ use std::{env, fs::OpenOptions, io::Write};
 
 fn run() -> Result<usize> {
     let uuid = env::var("CUDA_VISIBLE_DEVICES")?;
-    ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some() && uuid.starts_with("GPU-") && !uuid.contains(',')
-    );
+    ensure!(crate::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','));
     let gpu = Gpu::open_ampweave(&uuid)?;
     let shape = Shape {
         key_heads: 16,
@@ -125,7 +123,7 @@ fn run() -> Result<usize> {
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU"]
+#[ignore = "requires one admitted GPU"]
 fn wide_copy_rejection_keeps_the_next_recurrent_rows_exact() -> Result<()> {
     let path = env::var_os("AMPWEAVE_REWIND_TEST_REPORT").context("report path")?;
     let words = run()?;

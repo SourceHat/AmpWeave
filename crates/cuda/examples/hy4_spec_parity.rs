@@ -51,10 +51,10 @@ fn main() -> Result<()> {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some()
+        ampweave_cuda::gpu_job_id().is_ok()
             && devices.len() == 3
             && devices.iter().all(|d| d.starts_with("GPU-")),
-        "expected three Meshify-admitted GPU UUIDs"
+        "expected three admitted GPU UUIDs"
     );
     let pack = Checkpoint::open(
         Path::new(&args[0]),

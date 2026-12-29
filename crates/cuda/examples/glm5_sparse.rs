@@ -97,7 +97,7 @@ fn main() -> Result<()> {
         "q8" => Precision::Q8,
         _ => anyhow::bail!("expected fp16 or q8 cache"),
     };
-    let uuid = env::var("CUDA_VISIBLE_DEVICES").context("Meshify-admitted GPU UUID is required")?;
+    let uuid = env::var("CUDA_VISIBLE_DEVICES").context("admitted GPU UUID is required")?;
     ensure!(
         uuid.starts_with("GPU-") && !uuid.contains(','),
         "expected one GPU UUID"

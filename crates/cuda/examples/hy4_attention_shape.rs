@@ -403,8 +403,8 @@ fn main() -> Result<()> {
     let text: Text = serde_json::from_value(cfg["text_config"].clone())?;
     let uuid = env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some() && uuid.starts_with("GPU-") && !uuid.contains(','),
-        "expected one Meshify-admitted GPU UUID"
+        ampweave_cuda::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','),
+        "expected one admitted GPU UUID"
     );
     let trace = args
         .iter()

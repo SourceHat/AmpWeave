@@ -18,10 +18,7 @@ fn main() -> Result<()> {
     let [dit, video, audio] = args.as_slice() else {
         anyhow::bail!("expected DENOISER VIDEO_VAE AUDIO_VAE");
     };
-    ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some(),
-        "use a managed GPU job"
-    );
+    ensure!(ampweave_cuda::gpu_job_id().is_ok(), "use a managed GPU job");
     let uuid = env::var("CUDA_VISIBLE_DEVICES").context("select the admitted device")?;
     ensure!(
         uuid.starts_with("GPU-") && !uuid.contains(','),

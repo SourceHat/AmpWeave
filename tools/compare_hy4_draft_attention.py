@@ -102,7 +102,8 @@ def main():
     start = time.monotonic()
     try:
         uuid = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-        if not (os.environ.get("MESHIFY_JOB_ID") and uuid.startswith("GPU-") and "," not in uuid):
+        job = os.environ.get("AMPWEAVE_JOB_ID", os.environ.get("MESHIFY_JOB_ID", "")).strip()
+        if not (job and uuid.startswith("GPU-") and "," not in uuid):
             raise ValueError("expected one managed GPU")
         proc = subprocess.run([args.binary, args.target, args.draft], capture_output=True,
                               check=False, timeout=180)

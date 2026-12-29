@@ -35,9 +35,7 @@ fn main() -> Result<()> {
     };
     let device = env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some()
-            && device.starts_with("GPU-")
-            && !device.contains(','),
+        ampweave_cuda::gpu_job_id().is_ok() && device.starts_with("GPU-") && !device.contains(','),
         "use a managed single GPU job"
     );
     let fixed = Path::new(fixed);

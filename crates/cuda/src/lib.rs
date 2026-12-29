@@ -14,6 +14,19 @@ pub const INKLING_ARCHS: &str = env!("AMPWEAVE_INKLING_CUDA_ARCHS");
 #[cfg(not(feature = "native"))]
 pub const INKLING_ARCHS: &str = "";
 
+/// Explicit allocation marker for opt-in GPU tests and examples.
+/// The caller must reserve the devices before setting it.
+pub fn gpu_job_id() -> Result<String> {
+    let job = std::env::var("AMPWEAVE_JOB_ID")
+        .or_else(|err| match err {
+            std::env::VarError::NotPresent => std::env::var("MESHIFY_JOB_ID"),
+            err => Err(err),
+        })
+        .context("set AMPWEAVE_JOB_ID for an allocated GPU job")?;
+    ensure!(!job.trim().is_empty(), "empty GPU job ID");
+    Ok(job)
+}
+
 #[derive(Debug, Serialize)]
 pub struct DeviceInfo {
     pub uuid: String,

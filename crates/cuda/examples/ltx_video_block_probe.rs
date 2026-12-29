@@ -13,10 +13,7 @@ fn main() -> Result<()> {
     let [vae, stage, t, h, w] = args.as_slice() else {
         anyhow::bail!("expected VIDEO_VAE STAGE T H W");
     };
-    ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some(),
-        "use a managed GPU job"
-    );
+    ensure!(ampweave_cuda::gpu_job_id().is_ok(), "use a managed GPU job");
     let device = env::var("CUDA_VISIBLE_DEVICES").context("select the admitted GPU")?;
     ensure!(
         device.starts_with("GPU-") && !device.contains(','),

@@ -385,9 +385,7 @@ fn prefill(
 
 fn run(dir: &Path, draft: usize, trial: Trial) -> Result<Value> {
     let gpu = env::var("CUDA_VISIBLE_DEVICES")?;
-    ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some() && gpu.starts_with("GPU-") && !gpu.contains(',')
-    );
+    ensure!(ampweave_cuda::gpu_job_id().is_ok() && gpu.starts_with("GPU-") && !gpu.contains(','));
     let layout = DecoderLayout::read(dir)?;
     ensure!(layout.is_qwen4_moe(), "expected a native Qwen4 MoE pack");
     let chat = ChatTokenizer::load_qwen4(dir)?;

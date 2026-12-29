@@ -97,7 +97,7 @@ fn run(fixture: &Path, site: &mut &'static str) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "requires two Meshify-admitted GPUs"]
+#[ignore = "requires two admitted GPUs"]
 fn queued_host_relay_matches_blocking_both_planes() -> Result<()> {
     let path = std::env::var_os("AMPWEAVE_HOST_RELAY_REPORT").context("report")?;
     let path = Path::new(&path);

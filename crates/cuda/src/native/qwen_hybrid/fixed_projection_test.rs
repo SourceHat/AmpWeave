@@ -74,7 +74,7 @@ fn run() -> Result<serde_json::Value> {
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and the original Qwen pack"]
+#[ignore = "requires one admitted GPU and the original Qwen pack"]
 fn fused_four_to_eight_bit_qwen_projections_match_fixed_dense() -> Result<()> {
     let result = run().unwrap_or_else(|error| {
         json!({

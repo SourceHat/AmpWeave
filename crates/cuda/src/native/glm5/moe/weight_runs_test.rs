@@ -59,7 +59,7 @@ fn probe(site: &mut &'static str) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and an installed DeepSeek EXL3 checkpoint"]
+#[ignore = "requires one admitted GPU and an installed DeepSeek EXL3 checkpoint"]
 fn coalesced_bank_reads_keep_packed_weights_and_scales_exact() -> Result<()> {
     let mut site = "open_fixture";
     let result = probe(&mut site).unwrap_or_else(|error| json!({

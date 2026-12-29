@@ -5,11 +5,7 @@ use std::{fs::OpenOptions, io::Write, path::Path};
 
 fn fixture() -> Result<(Gpu, WeightArchive, DecoderLayout)> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
-    ensure!(
-        std::env::var_os("MESHIFY_JOB_ID").is_some()
-            && uuid.starts_with("GPU-")
-            && !uuid.contains(',')
-    );
+    ensure!(crate::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','));
     let dir = std::env::var_os("AMPWEAVE_QWEN4_WIDE_MODEL").context("model directory")?;
     let dir = Path::new(&dir);
     let layout = DecoderLayout::read(dir)?;

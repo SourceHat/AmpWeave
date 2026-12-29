@@ -2,7 +2,7 @@ use super::*;
 use std::{fs::OpenOptions, io::Write};
 
 #[test]
-#[ignore = "requires one Meshify-admitted CUDA GPU"]
+#[ignore = "requires one admitted CUDA GPU"]
 fn mixed_greedy_rows_preserve_picks_and_ties() -> Result<()> {
     const ROWS: usize = 8;
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;

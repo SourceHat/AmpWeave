@@ -402,10 +402,7 @@ mod tests {
     #[test]
     #[ignore = "requires one managed CUDA allocation"]
     fn guided_two_expert_flow_preserves_clean_overlap() -> Result<()> {
-        ensure!(
-            std::env::var_os("MESHIFY_JOB_ID").is_some(),
-            "requires a managed job"
-        );
+        ensure!(crate::gpu_job_id().is_ok(), "requires a managed job");
         let device = std::env::var("CUDA_VISIBLE_DEVICES")?;
         let g = Gpu::open_ampweave(&device)?;
         let geometry = Geometry::new(32, 32, 5)?;

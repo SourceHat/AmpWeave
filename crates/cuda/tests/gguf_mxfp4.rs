@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use half::f16;
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn gguf_mxfp4_dequant_and_dot_match_reference() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
@@ -54,7 +54,7 @@ fn gguf_mxfp4_dequant_and_dot_match_reference() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn gguf_q2k_dot_matches_uniform_reference() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(

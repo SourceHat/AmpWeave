@@ -137,7 +137,7 @@ fn compare(
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU"]
+#[ignore = "requires one admitted GPU"]
 fn split_scoring_keeps_exact_ranks_and_private_slots() -> Result<()> {
     let mut site = "open_device";
     let output = (|| -> Result<_> {

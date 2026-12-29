@@ -35,7 +35,7 @@ fn main() -> Result<()> {
             && cases.iter().all(|&n| n > 0),
         "invalid expert probe arguments"
     );
-    let uuid = env::var("CUDA_VISIBLE_DEVICES").context("Meshify GPU UUID is required")?;
+    let uuid = env::var("CUDA_VISIBLE_DEVICES").context("CUDA GPU UUID is required")?;
     ensure!(
         uuid.starts_with("GPU-") && !uuid.contains(','),
         "expected one GPU UUID"

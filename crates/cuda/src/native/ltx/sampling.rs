@@ -414,7 +414,7 @@ mod tests {
     #[ignore = "requires one admitted CUDA device"]
     fn flow_matches_clean_anchored_euler() -> Result<()> {
         let device = std::env::var("CUDA_VISIBLE_DEVICES")?;
-        let job = std::env::var("MESHIFY_JOB_ID")?;
+        let job = crate::gpu_job_id()?;
         ensure!(
             (job.starts_with("ampweave-ltx-euler-r1-") || job.starts_with("ltx-upscale-r1-"))
                 && device.starts_with("GPU-")

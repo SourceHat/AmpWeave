@@ -2,7 +2,7 @@ use super::*;
 use crate::native::deepseek::draft::{context_norm, norm};
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU"]
+#[ignore = "requires one admitted GPU"]
 fn draft_rows_preserve_range_and_rms_epsilon() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(uuid.starts_with("GPU-") && !uuid.contains(','));

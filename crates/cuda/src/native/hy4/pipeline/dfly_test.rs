@@ -9,7 +9,7 @@ use std::{env, fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::PathBuf, tim
 fn original_draft_survives_prefix_fork_and_partial_target_commit() -> Result<()> {
     let started = Instant::now();
     let dir = |name| -> Result<PathBuf> { Ok(PathBuf::from(env::var(name)?)) };
-    let job = env::var("MESHIFY_JOB_ID")?;
+    let job = crate::gpu_job_id()?;
     let device = env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
         !job.is_empty() && device.starts_with("GPU-") && !device.contains(','),

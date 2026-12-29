@@ -161,7 +161,7 @@ fn compare(
 }
 
 #[test]
-#[ignore = "requires a Meshify-admitted GPU and DeepSeek rotary metadata"]
+#[ignore = "requires an admitted GPU and DeepSeek rotary metadata"]
 fn split_sparse_attention_matches_materialized_selection() -> Result<()> {
     let mut site = "open_device";
     let report = (|| -> Result<_> {

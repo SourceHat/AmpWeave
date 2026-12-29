@@ -497,7 +497,7 @@ impl Matrix {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires a Meshify-admitted GPU and a large dense fixture"]
+#[ignore = "requires an admitted GPU and a large dense fixture"]
 fn streamed_dense_parts_keep_all_words_and_column_order() -> Result<()> {
     use std::{fs::OpenOptions, io::Write, path::PathBuf};
 

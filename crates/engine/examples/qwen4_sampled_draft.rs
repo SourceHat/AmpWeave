@@ -240,9 +240,7 @@ mod native {
         use super::Trial;
         let gpu = env::var("CUDA_VISIBLE_DEVICES")?;
         ensure!(
-            env::var_os("MESHIFY_JOB_ID").is_some()
-                && gpu.starts_with("GPU-")
-                && !gpu.contains(',')
+            ampweave_cuda::gpu_job_id().is_ok() && gpu.starts_with("GPU-") && !gpu.contains(',')
         );
         ensure!(DecoderLayout::read(dir)?.is_qwen4_moe());
         let chat = ChatTokenizer::load_qwen4(dir)?;

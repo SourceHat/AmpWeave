@@ -108,7 +108,7 @@ fn compare(
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU"]
+#[ignore = "requires one admitted GPU"]
 fn consumer_specific_outputs_match_diagnostics() -> Result<()> {
     let path = std::env::var_os("AMPWEAVE_INDEX_OUTPUT_REPORT").context("report")?;
     let mut site = "open_device";

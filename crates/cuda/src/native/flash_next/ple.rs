@@ -412,7 +412,7 @@ impl Ple {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and the installed Flash Next PLE weights"]
+#[ignore = "requires one admitted GPU and the installed Flash Next PLE weights"]
 fn packed_ple_keeps_embeddings_and_restored_history_exact() -> Result<()> {
     use ampweave_core::flash_next::DecoderLayout;
     use std::{fs::OpenOptions, io::Write, path::PathBuf};

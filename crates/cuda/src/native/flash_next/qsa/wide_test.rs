@@ -25,11 +25,7 @@ fn dense_prefix_ends_before_the_first_query_that_uses_winners() {
 
 fn compare() -> Result<Value> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
-    ensure!(
-        std::env::var_os("MESHIFY_JOB_ID").is_some()
-            && uuid.starts_with("GPU-")
-            && !uuid.contains(',')
-    );
+    ensure!(crate::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','));
     let directory = std::env::var_os("AMPWEAVE_QWEN4_QSA_MODEL").context("Qwen4 checkpoint")?;
     let directory = Path::new(&directory);
     let layout = DecoderLayout::read(directory)?;

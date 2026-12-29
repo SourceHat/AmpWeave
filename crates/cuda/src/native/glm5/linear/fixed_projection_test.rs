@@ -73,7 +73,7 @@ fn run(site: &mut &'static str) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and original Flash Next weights"]
+#[ignore = "requires one admitted GPU and original Flash Next weights"]
 fn fused_projections_match_original_weights_without_dense_scratch() -> Result<()> {
     let mut site = "open_checkpoint";
     let report = run(&mut site).unwrap_or_else(|error| {

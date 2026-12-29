@@ -149,7 +149,7 @@ fn compare_window(g: &Gpu, rope: &Rotary, width: usize, defer: bool) -> Result<V
 }
 
 #[test]
-#[ignore = "requires a Meshify-admitted CUDA GPU and DeepSeek rotary metadata"]
+#[ignore = "requires an admitted CUDA GPU and DeepSeek rotary metadata"]
 fn shared_window_batch_keeps_attention_ring_and_commits_exact() -> Result<()> {
     let mut site = "open_device";
     let result = (|| -> Result<_> {

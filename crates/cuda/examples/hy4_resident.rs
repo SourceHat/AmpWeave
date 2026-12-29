@@ -85,8 +85,8 @@ fn main() -> Result<()> {
         "HY4 smoke needs four branch slots, six pages, and 16 batch rows"
     );
     ensure!(
-        !env::var("MESHIFY_JOB_ID")?.is_empty(),
-        "expected an admitted Meshify job"
+        !ampweave_cuda::gpu_job_id()?.is_empty(),
+        "expected an admitted GPU job"
     );
     let devices = env::var("CUDA_VISIBLE_DEVICES")?
         .split(',')

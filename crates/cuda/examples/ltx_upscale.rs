@@ -51,7 +51,7 @@ fn main() -> Result<()> {
     };
     let uuid = env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some() && uuid.starts_with("GPU-") && !uuid.contains(','),
+        ampweave_cuda::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','),
         "run through single GPU admission"
     );
     let gpu = Gpu::open_ampweave(&uuid)?;

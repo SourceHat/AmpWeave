@@ -523,19 +523,19 @@ fn run(site: &mut &'static str, mixed_report: &mut Vec<Value>, probe: Probe) -> 
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and the original sealed Qwen checkpoint"]
+#[ignore = "requires one admitted GPU and the original sealed Qwen checkpoint"]
 fn bad_draft_and_target_picks_preserve_healthy_qwen_state() -> Result<()> {
     run_probe(Probe::Faults)
 }
 
 #[test]
-#[ignore = "requires a Meshify-admitted GPU and the sealed Qwen mixed-draft trial"]
+#[ignore = "requires an admitted GPU and the sealed Qwen mixed-draft trial"]
 fn mixed_draft_matches_target_scores_after_commit() -> Result<()> {
     run_probe(Probe::MixedArithmetic)
 }
 
 #[test]
-#[ignore = "requires a Meshify-admitted GPU and the sealed Qwen checkpoint"]
+#[ignore = "requires an admitted GPU and the sealed Qwen checkpoint"]
 fn mixed_draft_fused_projections_match_exact_model_scores() -> Result<()> {
     run_probe(Probe::FusedProjection)
 }

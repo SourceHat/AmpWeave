@@ -3,7 +3,7 @@ use serde_json::json;
 use std::{env, path::Path, time::Instant};
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and a DeepSeek 1214 checkpoint"]
+#[ignore = "requires one admitted GPU and a DeepSeek 1214 checkpoint"]
 fn grouped_output_is_identical_to_individual_projections() -> Result<()> {
     let uuid = env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(uuid.starts_with("GPU-") && !uuid.contains(','));

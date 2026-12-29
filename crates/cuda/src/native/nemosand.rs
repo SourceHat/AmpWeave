@@ -2,7 +2,7 @@
 //!
 //! NemoSand is deliberately opt-in.  This module owns only the portable hash
 //! bridge and read-only Q8_0 row access; deployment paths decide whether to
-//! attach an adapter to a model.  No Meshify or GPU identity is embedded here.
+//! attach an adapter to a model.  No scheduler or GPU identity is embedded here.
 
 use super::{Const, Gpu, Ptr, status};
 use anyhow::{Result, ensure};

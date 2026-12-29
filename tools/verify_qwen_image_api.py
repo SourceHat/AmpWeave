@@ -39,7 +39,7 @@ def check(port, name, alias, saved_sizes):
     def unpack(result, width, height, references):
         status, body = result
         assert status == 200, status
-        stats = body["meshify"]
+        stats = body["ampweave"]
         assert stats["model"] == name and stats["input_image_count"] == references
         raw = base64.b64decode(body["data"][0]["b64_json"], validate=True)
         with Image.open(io.BytesIO(raw)) as out:
@@ -69,7 +69,7 @@ def check(port, name, alias, saved_sizes):
             if result[0] != 200:
                 return dict(passed=False, failed_case=label, status=result[0], **means)
             _, elapsed = unpack(result, width, height, count)
-            assert result[1]["meshify"]["steps"] == body.get("steps", 40)
+            assert result[1]["ampweave"]["steps"] == body.get("steps", 40)
             means[label + "_s"] = elapsed
         return dict(passed=True, **means)
 

@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     let draft = Draft::open(Path::new(&args[1]), &text)?;
     let uuid = env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
-        env::var("MESHIFY_JOB_ID").is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','),
+        ampweave_cuda::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','),
         "expected one managed GPU"
     );
     let g = Gpu::open_ampweave(&uuid)?;

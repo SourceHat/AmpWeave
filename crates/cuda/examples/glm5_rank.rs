@@ -106,7 +106,7 @@ fn main() -> Result<()> {
                 .is_some_and(|e| e <= pack.text.num_hidden_layers),
         "invalid GLM5 rank probe dimensions"
     );
-    let visible = env::var("CUDA_VISIBLE_DEVICES").context("Meshify GPU UUIDs are required")?;
+    let visible = env::var("CUDA_VISIBLE_DEVICES").context("CUDA GPU UUIDs are required")?;
     let uuids = visible.split(',').collect::<Vec<_>>();
     ensure!(
         stages <= uuids.len()

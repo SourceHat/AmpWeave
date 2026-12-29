@@ -48,10 +48,10 @@ fn main() -> Result<()> {
             && matches!(mode.as_str(), "reference" | "direct"),
         "invalid GLM5 probe arguments"
     );
-    let uuid = env::var("CUDA_VISIBLE_DEVICES").context("Meshify GPU UUID is required")?;
+    let uuid = env::var("CUDA_VISIBLE_DEVICES").context("CUDA GPU UUID is required")?;
     ensure!(
         uuid.starts_with("GPU-") && !uuid.contains(','),
-        "expected one Meshify-admitted GPU"
+        "expected one admitted GPU"
     );
     let pack = Checkpoint::open(Path::new(dir))?;
     let hidden = pack.text.hidden_size;

@@ -201,7 +201,7 @@ fn verify_partial(
 }
 
 #[test]
-#[ignore = "requires a Meshify-admitted GPU and original DeepSeek compressor weights"]
+#[ignore = "requires an admitted GPU and original DeepSeek compressor weights"]
 fn packed_compression_matches_per_request_cache_and_pending_pairs() -> Result<()> {
     let mut site = "open_device";
     let result = (|| -> Result<_> {

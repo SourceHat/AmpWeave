@@ -156,7 +156,7 @@ fn probe() -> Result<Value> {
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and the installed Flash Next QSA indexer"]
+#[ignore = "requires one admitted GPU and the installed Flash Next QSA indexer"]
 fn qsa_uses_the_same_pages_after_growth_rewind_and_restore() -> Result<()> {
     let result = probe().unwrap_or_else(|error| json!({
         "passed": false,

@@ -88,13 +88,13 @@ fn compare(gpu: &mut Gpu, mixer: &Mixer, trial: Trial) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and original Flash Next mixer weights"]
+#[ignore = "requires one admitted GPU and original Flash Next mixer weights"]
 fn narrow_runtime_matches_prefetched_original_mixers() -> Result<()> {
     original_mixers(Trial::Thin)
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and original Flash Next mixer weights"]
+#[ignore = "requires one admitted GPU and original Flash Next mixer weights"]
 fn fused_residual_matches_original_mixers_without_dense_scratch() -> Result<()> {
     original_mixers(Trial::Fused)
 }

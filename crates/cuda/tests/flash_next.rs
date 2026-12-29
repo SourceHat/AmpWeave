@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use half::f16;
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn expands_packed_ngram_rows_in_original_order() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
@@ -77,7 +77,7 @@ fn expands_packed_ngram_rows_in_original_order() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn softmax_selects_and_normalizes_ten_of_512_experts() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(

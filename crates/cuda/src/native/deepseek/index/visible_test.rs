@@ -113,7 +113,7 @@ fn compare(gpu: &Gpu, ops: &IndexOps, compression: Compression, keys: usize) -> 
 }
 
 #[test]
-#[ignore = "requires a Meshify-admitted GPU and DeepSeek rotary metadata"]
+#[ignore = "requires an admitted GPU and DeepSeek rotary metadata"]
 fn visible_keys_match_ranked_reference_without_queries() -> Result<()> {
     let mut site = "open_device";
     let result = (|| -> Result<_> {

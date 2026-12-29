@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires two Meshify-admitted, peer-capable GPUs"]
+    #[ignore = "requires two admitted, peer-capable GPUs"]
     fn event_handoff_preserves_queued_reads_and_reused_buffers() -> Result<()> {
         let mut site = "open_devices";
         let report = run(&mut site).unwrap_or_else(|error| json!({

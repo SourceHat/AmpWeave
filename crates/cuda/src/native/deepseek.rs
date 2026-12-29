@@ -293,7 +293,7 @@ impl Engram {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and the original DeepSeek Engram tables"]
+#[ignore = "requires one admitted GPU and the original DeepSeek Engram tables"]
 fn projection_keeps_engram_words_and_masked_residuals() -> Result<()> {
     use half::{bf16, f16};
     use std::{fs::OpenOptions, io::Write, path::PathBuf};

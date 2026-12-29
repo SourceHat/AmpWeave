@@ -98,9 +98,7 @@ impl Wave {
 #[ignore = "requires a managed CUDA job with the original HY4 layer weights"]
 fn reused_window_matches_independent_layers_and_commits() -> Result<()> {
     let uuid = env::var("CUDA_VISIBLE_DEVICES")?;
-    ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some() && uuid.starts_with("GPU-") && !uuid.contains(',')
-    );
+    ensure!(crate::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','));
     let assets = env::var_os("AMPWEAVE_HY4_FIXED").expect("missing HY4 fixed assets");
     let root = Path::new(&assets);
     let config: Value = serde_json::from_reader(File::open(root.join("config.json"))?)?;

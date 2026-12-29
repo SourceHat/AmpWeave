@@ -48,10 +48,7 @@ fn main() -> Result<()> {
     let vae = args
         .first()
         .context("expected VIDEO_VAE [--block N T H W]")?;
-    ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some(),
-        "use a managed GPU job"
-    );
+    ensure!(ampweave_cuda::gpu_job_id().is_ok(), "use a managed GPU job");
     let device = env::var("CUDA_VISIBLE_DEVICES").context("select the admitted GPU")?;
     ensure!(
         device.starts_with("GPU-") && !device.contains(','),

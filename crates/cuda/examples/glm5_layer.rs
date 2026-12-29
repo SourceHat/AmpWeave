@@ -47,7 +47,7 @@ fn main() -> Result<()> {
         (1..=64).contains(&rows) && (1..=32).contains(&trials),
         "invalid layer probe arguments"
     );
-    let uuid = env::var("CUDA_VISIBLE_DEVICES").context("Meshify GPU UUID is required")?;
+    let uuid = env::var("CUDA_VISIBLE_DEVICES").context("CUDA GPU UUID is required")?;
     ensure!(
         uuid.starts_with("GPU-") && !uuid.contains(','),
         "expected one GPU UUID"

@@ -69,7 +69,7 @@ def native(args, cases, flash):
                 req["images"] = [encoded(im) for im in refs]
             status, response = call(path, req)
             assert status == 200
-            stats = response["meshify"]
+            stats = response["ampweave"]
             assert stats["seed"] == seed and stats["input_image_count"] == len(refs)
             data = base64.b64decode(response["data"][0]["b64_json"], validate=True)
             with Image.open(io.BytesIO(data)) as im:
@@ -95,7 +95,8 @@ def measure(im, reference):
 
 def compare(args, mark):
     uuid = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    if not (os.environ.get("MESHIFY_JOB_ID") and uuid.startswith("GPU-") and "," not in uuid):
+    job = os.environ.get("AMPWEAVE_JOB_ID", os.environ.get("MESHIFY_JOB_ID", "")).strip()
+    if not (job and uuid.startswith("GPU-") and "," not in uuid):
         raise RuntimeError("expected one managed device")
     cases = [
         (1024, 1024, 8, 18651, "A paper lantern reflected in a garden pond", []),

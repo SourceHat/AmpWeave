@@ -12,7 +12,7 @@ fn silu(x: f32) -> f32 {
 }
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn matches_gated_delta_reference_and_restores_state() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(

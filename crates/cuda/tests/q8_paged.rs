@@ -32,7 +32,7 @@ fn dequantize(input: &[u16]) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn q8_head_256_matches_causal_reference_across_page_boundary() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
@@ -138,7 +138,7 @@ fn q8_head_256_matches_causal_reference_across_page_boundary() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn flash_q8_prefill_handles_segments_and_leaves_the_same_cache() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
@@ -234,7 +234,7 @@ fn flash_q8_prefill_handles_segments_and_leaves_the_same_cache() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn four_row_long_prefix_verification_preserves_the_causal_mask() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(

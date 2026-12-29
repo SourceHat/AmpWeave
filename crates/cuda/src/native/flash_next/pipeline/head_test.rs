@@ -26,11 +26,7 @@ fn shared_tail_uses_the_minimum_number_of_projections_without_repacking_full_pan
 
 fn compare_head() -> Result<Value> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
-    ensure!(
-        std::env::var_os("MESHIFY_JOB_ID").is_some()
-            && uuid.starts_with("GPU-")
-            && !uuid.contains(',')
-    );
+    ensure!(crate::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','));
     let dir = PathBuf::from(std::env::var_os("AMPWEAVE_QWEN4_MIX_MODEL").context("model path")?);
     let layout = DecoderLayout::read(&dir)?;
     ensure!(layout.is_qwen4_moe(), "expected Qwen4");
@@ -130,7 +126,7 @@ fn compare_head() -> Result<Value> {
 }
 
 #[test]
-#[ignore = "requires one Meshify-admitted GPU and the original Qwen4 weights"]
+#[ignore = "requires one admitted GPU and the original Qwen4 weights"]
 fn shared_qwen4_vocabulary_keeps_greedy_picks_and_sampled_logits() -> Result<()> {
     let result = compare_head().unwrap_or_else(|error| {
         json!({

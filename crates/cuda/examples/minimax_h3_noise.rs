@@ -28,7 +28,7 @@ fn main() -> Result<()> {
         ensure!(mode.as_deref() == Some("cuda"), "expected cpu or cuda");
         let id = env::var("CUDA_VISIBLE_DEVICES")?;
         ensure!(
-            env::var_os("MESHIFY_JOB_ID").is_some() && id.starts_with("GPU-") && !id.contains(','),
+            ampweave_cuda::gpu_job_id().is_ok() && id.starts_with("GPU-") && !id.contains(','),
             "expected one managed GPU"
         );
         let g = Gpu::open_ampweave(&id)?;

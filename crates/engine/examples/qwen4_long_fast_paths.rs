@@ -235,9 +235,7 @@ fn replay(model: &mut Serving, ids: &[u32], fast: bool) -> Result<(Fingerprint, 
 
 fn run(dir: &Path) -> Result<Value> {
     let uuid = env::var("CUDA_VISIBLE_DEVICES")?;
-    ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some() && uuid.starts_with("GPU-") && !uuid.contains(',')
-    );
+    ensure!(ampweave_cuda::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','));
     let layout = DecoderLayout::read(dir)?;
     ensure!(layout.is_qwen4_moe());
     let chat = ChatTokenizer::load_qwen4(dir)?;

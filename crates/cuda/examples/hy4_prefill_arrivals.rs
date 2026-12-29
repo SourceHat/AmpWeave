@@ -64,7 +64,7 @@ fn main() -> Result<()> {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     ensure!(
-        env::var_os("MESHIFY_JOB_ID").is_some()
+        ampweave_cuda::gpu_job_id().is_ok()
             && devices.len() == 2
             && devices.iter().all(|uuid| uuid.starts_with("GPU-")),
         "use a managed two-GPU job"

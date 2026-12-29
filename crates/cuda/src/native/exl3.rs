@@ -459,7 +459,7 @@ impl PackedLinear {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires one Meshify-admitted CUDA GPU and a synthetic EXL3 fixture"]
+#[ignore = "requires one admitted CUDA GPU and a synthetic EXL3 fixture"]
 fn weight_staging_loads_exact_exl3_payloads() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(uuid.starts_with("GPU-") && !uuid.contains(','));

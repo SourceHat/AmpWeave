@@ -6,11 +6,7 @@ use std::{fs::OpenOptions, io::Write, path::Path};
 
 fn check() -> Result<Value> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
-    ensure!(
-        std::env::var_os("MESHIFY_JOB_ID").is_some()
-            && uuid.starts_with("GPU-")
-            && !uuid.contains(',')
-    );
+    ensure!(crate::gpu_job_id().is_ok() && uuid.starts_with("GPU-") && !uuid.contains(','));
     let dir = std::env::var_os("AMPWEAVE_QWEN4_QSA_MODEL").context("model checkpoint")?;
     let l = DecoderLayout::read(Path::new(&dir))?;
     let s = l.index;

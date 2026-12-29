@@ -154,7 +154,7 @@ fn probe(site: &mut &'static str) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "requires a Meshify-admitted GPU and the installed HY4 fixed weights"]
+#[ignore = "requires an admitted GPU and the installed HY4 fixed weights"]
 fn reused_index_batch_matches_fresh_uploads_near_context_limit() -> Result<()> {
     let mut site = "fixture";
     let result = probe(&mut site).unwrap_or_else(|error| json!({

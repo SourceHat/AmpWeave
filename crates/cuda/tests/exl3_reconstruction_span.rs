@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use half::f16;
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn sliced_modern_exl3_reconstructs_the_same_columns() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(

@@ -125,7 +125,7 @@ fn exercise(model: &Path, site: &mut &'static str) -> Result<Value> {
 }
 
 #[test]
-#[ignore = "requires two Meshify-admitted GPUs"]
+#[ignore = "requires two admitted GPUs"]
 fn queued_stage_payloads_match_blocking_host_transport() -> Result<()> {
     let mut site = "open_devices";
     let root = std::env::var_os("AMPWEAVE_STAGE_RELAY_MODEL").context("model")?;

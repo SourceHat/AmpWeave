@@ -29,7 +29,8 @@ def waves(call, repeats):
 
 def run(path):
     uuid = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    if not (os.environ.get("MESHIFY_JOB_ID") and uuid.startswith("GPU-") and "," not in uuid):
+    job = os.environ.get("AMPWEAVE_JOB_ID", os.environ.get("MESHIFY_JOB_ID", "")).strip()
+    if not (job and uuid.startswith("GPU-") and "," not in uuid):
         raise RuntimeError("expected one managed device")
     lib = c.CDLL(str(path))
     fn = lib.ampweave_reference_flash

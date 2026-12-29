@@ -33,8 +33,8 @@ fn main() -> Result<()> {
     let arg = env::args_os().skip(1).collect::<Vec<_>>();
     ensure!(arg.len() == 3, "expected FIXED EXPERTS ENGRAM_MANIFEST");
     ensure!(
-        !env::var("MESHIFY_JOB_ID")?.is_empty(),
-        "requires Meshify admission"
+        !ampweave_cuda::gpu_job_id()?.is_empty(),
+        "requires GPU admission"
     );
     let uuid = env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(

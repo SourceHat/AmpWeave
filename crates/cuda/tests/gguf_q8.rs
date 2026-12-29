@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use half::f16;
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn gguf_q8_dots_and_prefill_match_the_packed_values() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
@@ -61,7 +61,7 @@ fn gguf_q8_dots_and_prefill_match_the_packed_values() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs one Meshify-admitted CUDA device"]
+#[ignore = "needs one admitted CUDA device"]
 fn gguf_q8_tensor_projection_matches_blockwise_integer_reference() -> Result<()> {
     let uuid = std::env::var("CUDA_VISIBLE_DEVICES")?;
     ensure!(
