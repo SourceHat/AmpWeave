@@ -130,23 +130,25 @@ fn copy_history_cannot_cross_slot_owners_or_page_limits() -> anyhow::Result<()> 
     };
     copies.commit(12, &(0..64).collect::<Vec<_>>());
     copies.commit(12, &(0..31).collect::<Vec<_>>());
-    copies.propose(&batch, &scheduler, &[7]);
+    copies.propose(&batch, &scheduler, &[DEPTH + 1]);
     assert_eq!(
-        copies.take(&batch, 7).unwrap().tokens(7),
-        [32, 33, 34, 35, 36, 37, 38]
+        copies.take(&batch, DEPTH).unwrap().tokens(DEPTH),
+        [32, 33, 34]
     );
-    copies.propose(&batch, &scheduler, &[5]);
-    assert!(copies.take(&batch, 5).is_none());
-    copies.propose(&batch, &scheduler, &[7]);
+    copies.propose(&batch, &scheduler, &[DEPTH - 1]);
+    assert!(copies.take(&batch, DEPTH).is_none());
+    copies.propose(&batch, &scheduler, &[DEPTH]);
+    assert!(copies.take(&batch, DEPTH - 1).is_none());
+    copies.propose(&batch, &scheduler, &[DEPTH]);
     batch.epoch += 1;
-    assert!(copies.take(&batch, 7).is_none());
-    copies.propose(&batch, &scheduler, &[7]);
+    assert!(copies.take(&batch, DEPTH).is_none());
+    copies.propose(&batch, &scheduler, &[DEPTH]);
     copies.retain(&[13]);
     batch.items[0].id = 13;
     copies.prepare(13, &prompt);
     copies.commit(13, &(0..31).collect::<Vec<_>>());
-    copies.propose(&batch, &scheduler, &[7]);
-    assert!(copies.take(&batch, 7).is_none());
-    assert_eq!(copies.generated_count, 7);
+    copies.propose(&batch, &scheduler, &[DEPTH]);
+    assert!(copies.take(&batch, DEPTH).is_none());
+    assert_eq!(copies.generated_count, DEPTH as u64);
     Ok(())
 }
