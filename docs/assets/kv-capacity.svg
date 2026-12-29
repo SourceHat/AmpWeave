@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="390" viewBox="0 0 1120 390" role="img" aria-labelledby="title desc">
+<title id="title">Shared KV capacity in tokens</title>
+<desc id="desc">Qwen4 K8 on 48 GiB: CUDA vision 359,680, CPU vision 706,048 tokens. Nano Balanced on 64 GiB: FP16 KV 1,339,904, FP8 KV 2,229,760 tokens. Each pair has its own zero-based scale.</desc>
+<rect x="1" y="1" width="1118" height="388" rx="18" fill="#f1f7f6" stroke="#c5dad7" stroke-width="2"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#102d36">
+<text x="36" y="52" font-size="32" font-weight="bold">Qwen4 K8  /  48 GiB</text>
+<text x="1080" y="52" text-anchor="end" font-size="30" font-weight="bold" fill="#07765f">1.96x capacity</text>
+<text x="36" y="108" font-size="29">CUDA vision</text>
+<rect x="272" y="84" width="575" height="28" fill="#d6e5e5" rx="5"/>
+<rect x="272" y="84" width="292.92" height="28" fill="#367fa3" rx="5"/>
+<text x="1080" y="108" font-size="31" font-family="DejaVu Sans Mono, monospace" font-weight="bold" text-anchor="end">359,680</text>
+<text x="36" y="159" font-size="29">CPU vision</text>
+<rect x="272" y="135" width="575" height="28" fill="#d6e5e5" rx="5"/>
+<rect x="272" y="135" width="575.00" height="28" fill="#09826a" rx="5"/>
+<text x="1080" y="159" font-size="31" font-family="DejaVu Sans Mono, monospace" font-weight="bold" text-anchor="end">706,048</text>
+<text x="36" y="242" font-size="32" font-weight="bold">Nano Balanced  /  64 GiB</text>
+<text x="1080" y="242" text-anchor="end" font-size="30" font-weight="bold" fill="#07765f">1.66x capacity</text>
+<text x="36" y="298" font-size="29">FP16 KV</text>
+<rect x="272" y="274" width="575" height="28" fill="#d6e5e5" rx="5"/>
+<rect x="272" y="274" width="345.53" height="28" fill="#367fa3" rx="5"/>
+<text x="1080" y="298" font-size="31" font-family="DejaVu Sans Mono, monospace" font-weight="bold" text-anchor="end">1,339,904</text>
+<text x="36" y="349" font-size="29">FP8 KV</text>
+<rect x="272" y="325" width="575" height="28" fill="#d6e5e5" rx="5"/>
+<rect x="272" y="325" width="575.00" height="28" fill="#09826a" rx="5"/>
+<text x="1080" y="349" font-size="31" font-family="DejaVu Sans Mono, monospace" font-weight="bold" text-anchor="end">2,229,760</text>
+<path d="M36 194H1084" stroke="#bdcfce" stroke-width="2"/></g></svg>

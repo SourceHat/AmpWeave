@@ -103,6 +103,9 @@ def release_files(args, *, container=False):
     files = {
         "BINARY.md": README.encode(),
         "README.md": args.source / "README.md",
+        "docs/assets/ampweave.svg": args.source / "docs/assets/ampweave.svg",
+        "docs/assets/kv-capacity.svg": args.source / "docs/assets/kv-capacity.svg",
+        "docs/assets/platform.svg": args.source / "docs/assets/platform.svg",
         "LICENSE": args.source / "LICENSE",
         "NOTICE": args.source / "NOTICE",
         "THIRD_PARTY.md": args.source / "THIRD_PARTY.md",
