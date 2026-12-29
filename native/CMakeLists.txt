@@ -17,6 +17,12 @@ if(NOT EXISTS "${AMPWEAVE_NATIVE_DEPS}/revisions.txt")
 endif()
 add_library(ampweave_native STATIC awq.cu attention.cu exl3.cu exl3_resident.cu exl3_span.cu
     exl3_moe.cu exl3_router.cu exl3_fixed.cu)
+# FlashInfer includes __FILE__ in diagnostics. Keep the header name, not the
+# absolute directory where the builder prepared the pinned dependencies.
+if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    set_property(SOURCE attention.cu APPEND PROPERTY COMPILE_OPTIONS
+        "-Xcompiler=-ffile-prefix-map=${AMPWEAVE_NATIVE_DEPS}/include=include")
+endif()
 add_library(ampweave_inkling OBJECT ampweave.cu inkling_attention.cu inkling_ops.cu inkling_vision.cu stock_inkling.cu)
 add_library(ampweave_eager OBJECT eager.cu gguf.cu stable_gemm.cu prefetch_gemm.cu thin_gemm.cu convrot.cu
     mistral5_gpu.cu ltx.cu ltx_gemma4.cu ltx_modulation.cu ltx_sampling.cu ltx_text.cu ltx_video_vae.cu ltx_audio_vae.cu
