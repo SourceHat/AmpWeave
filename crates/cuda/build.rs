@@ -73,7 +73,11 @@ fn main() {
         "native/mistral5_gpu.cu",
         "native/mistral5_prefill.cuh",
         "native/gguf.cu",
+        "native/fitq.cu",
+        "native/fitq_mma.cuh",
+        "native/fitq_decode.cuh",
         "native/CMakeLists.txt",
+        "native/cuda_glibc_compat.h",
         "native/abi.h",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(source).display());

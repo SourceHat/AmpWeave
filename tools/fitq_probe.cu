@@ -34,6 +34,9 @@ extern "C" int fitq_probe(const uint32_t* data, size_t words, const Entry* e,
     TRY(entry.load(e,1));
     TRY(input.load(x,rows*K));
     TRY(mid.allocate(rows*n));
+    // An unwritten MMA column must fail even if the allocator reuses
+    // a buffer containing the previous test's valid results.
+    TRY(cudaMemset(mid.p, 0xff, rows*n*sizeof(float)));
     TRY(out.allocate(rows*n));
     TRY(act.allocate(rows*K/128));
     Bank bank{d.p,entry.p,K,n,first,N};

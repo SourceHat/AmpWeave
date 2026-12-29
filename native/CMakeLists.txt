@@ -2,8 +2,10 @@ cmake_minimum_required(VERSION 3.24)
 execute_process(COMMAND getconf GNU_LIBC_VERSION OUTPUT_VARIABLE AMPWEAVE_LIBC
     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(AMPWEAVE_LIBC MATCHES "^glibc ([0-9.]+)$" AND CMAKE_MATCH_1 VERSION_GREATER_EQUAL "2.42")
-    string(APPEND CMAKE_CUDA_FLAGS_INIT
-        " -U_GNU_SOURCE -D_DEFAULT_SOURCE -include \"${CMAKE_CURRENT_LIST_DIR}/cuda_glibc_compat.h\"")
+    # Compiler identification prefers CUDAFLAGS over CMAKE_CUDA_FLAGS_INIT.
+    # Preserve caller flags and include the shim during the initial probe too.
+    set(ENV{CUDAFLAGS}
+        "$ENV{CUDAFLAGS} -U_GNU_SOURCE -D_DEFAULT_SOURCE -include \"${CMAKE_CURRENT_LIST_DIR}/cuda_glibc_compat.h\"")
 endif()
 project(ampweave_native LANGUAGES CXX CUDA)
 find_package(CUDAToolkit 13.1 REQUIRED)

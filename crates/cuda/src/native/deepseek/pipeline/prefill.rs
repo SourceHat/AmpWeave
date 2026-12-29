@@ -76,7 +76,7 @@ impl Pipeline {
                 let (mut lane, owner) = rank.prefill_rank();
                 let (stream, ordinal, sm, shared) = (
                     Arc::clone(&owner.stream),
-                    owner.device_ordinal,
+                    owner.device_ordinal(),
                     owner.sm_count,
                     owner.shared_mem_per_block,
                 );

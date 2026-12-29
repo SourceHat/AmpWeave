@@ -114,15 +114,9 @@ __device__ __forceinline__ void multiply(Bank bank, const Entry& e, const A8* ac
 template<int Panels,bool Routed>
 __global__ void project_mma(Bank bank, const A8* act, float* out, int rows,
                             int groups, const int* total, const Routes* routes) {
-    int col;
-    if constexpr (Routed) {
-        // Each warp covers a distinct 16-column slice of the route tile.
-        // Packing four slices into one CTA improves occupancy without
-        // changing the route grouping or FP32 reduction order.
-        col=blockIdx.x*16;
-    } else {
-        col=(blockIdx.x*2+threadIdx.x/32)*16;
-    }
+    // Each warp owns 16 columns. Routed launches have one warp per
+    // block; dense launches have four. Never overlap adjacent blocks.
+    const int col=(blockIdx.x*(blockDim.x/32)+threadIdx.x/32)*16;
     int tile=blockIdx.y;
     if (col>=bank.n || (Routed && tile>=*total)) return;
     const Routes* route=Routed?routes+tile:nullptr;

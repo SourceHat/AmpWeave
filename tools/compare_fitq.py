@@ -51,7 +51,9 @@ def probe_gpu(lib, packed, scales, sign_in, sign_out, unit, centre, ref, code):
     ptr, i = ctypes.c_void_p, ctypes.c_int
     probe.argtypes = [ptr, ctypes.c_size_t, ptr, ptr, i, i, i, ptr, ptr, ptr]
     probe.restype = i
-    for rows, first, n in ((1, 0, 256), (4, 0, 256), (5, 128, 128), (31, 0, 256), (32, 0, 256)):
+    for rows, first, n in ((1, 0, 256), (4, 0, 256), (5, 128, 128),
+                           (8, 0, 256), (9, 0, 256), (16, 128, 128),
+                           (17, 0, 256), (31, 0, 256), (32, 0, 256)):
         indices = np.arange(rows) % 4
         x = np.ascontiguousarray(ref["X"][indices])
         act = np.empty((rows, 4), dtype=a8)
