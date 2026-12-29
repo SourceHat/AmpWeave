@@ -18,6 +18,14 @@ Publication remains a separate operator action after archive review.
   release archive, SBOM, and container context are generated from `main`.
   Model weights, local Meshify profiles, credentials, and GPU identifiers stay
   outside the public source tree.
+- The 2026-12-29 local-profile audit does not promote every implemented path:
+  Qwen4 K8, native Mistral FP16/FP8, and DeepSeek FITQ target-only have
+  qualification evidence; Cyber-Frost, GLM5, and Inkling EXL3 have smoke
+  evidence but still need full promotion gates; DeepSeek EXL3 failed runtime
+  smoke; Apex, Clef, and RLCD have local assets but no current audit receipt;
+  missing or external workloads remain blocked/external. The private
+  qualification ledger enumerates all 33 profile files and records the 24
+  AmpWeave profiles plus explicit missing-family entries.
 
 ## 1. Freeze the support matrix and API contract
 
@@ -29,13 +37,13 @@ Current matrix:
 
 | Backend | Text | JSON API | Image chat | Video chat | Status |
 | --- | --- | --- | --- | --- | --- |
-| Qwen4 / Flash Next | yes | shared layer | yes with `--vision` | no | qualify image and JSON |
-| GLM5 Next | yes | shared layer | yes with `--vision` | no | qualify image and JSON |
-| MiMo V2 | yes | shared layer | yes with `--vision` | no | qualify image and JSON |
-| Inkling vision GGUF | yes | shared layer | checkpoint-dependent | no | qualify only vision packs |
+| Qwen4 / Flash Next | yes | shared layer | yes with `--vision` | no | Qwen4 K8 qualified; Flash Next unqualified |
+| GLM5 Next | yes | shared layer | yes | no | image smoke-tested; full gates pending |
+| MiMo V2 | yes | shared layer | unqualified | no | no local qualification |
+| Inkling vision GGUF | yes | shared layer | checkpoint-dependent | no | EXL3 smoke-tested; GGUF Q3/Q4 failed |
 | DeepSeek V4.1 Flash vision | yes | shared layer | missing | missing | implement adapter |
 | Qwen hybrid/Qwen3.5 vision | yes | shared layer | incomplete | missing | implement or mark deferred |
-| Mistral 5 native | text path | shared layer | unqualified/missing | missing | inspect checkpoint and decide |
+| Mistral 5 native | text path | shared layer | text-only | missing | native FP16/FP8 qualified; NemoSand unqualified |
 | HY4 | yes | shared layer | no adapter | no adapter | document text-only |
 
 The API contract must state that `json_object` and `json_schema` are accepted
