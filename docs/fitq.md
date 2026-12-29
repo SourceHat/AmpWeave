@@ -33,19 +33,21 @@ existing exact-prefix retention rings, not four concurrent requests.
 
 ## Serving
 
-Use ordered GPU UUIDs from the job allocator. For the three-card layout,
-use the compatible EXL3 2.5 bpw 1214 checkpoint as `draft_dir` and the
-original 1214 FP8 tables as `engram_dir`:
+Use ordered GPU UUIDs from the job allocator. For the qualified three-card
+layout, use the original 1214 FP8 tables as `engram_dir` and keep prefill on
+the one-row FITQ path:
 
 ```sh
 ampweave serve-deepseek --model-dir "$model_dir" --engram-dir "$engram_dir" \
   --served-model-name deepseek-v4.1-flash-1214-fitq2-2p60 --prompt-1214 \
   --max-context 524288 --kv-tokens 524288 --max-running 1 \
   --auto-kv-slot-budget 500000 --workspace-mib 1536 \
-  --idle-chunk 256 --mixed-chunk 256 --transport require-peer \
-  --pipeline-prefill --dspark --dspark-model-dir "$draft_dir" \
-  --sampled-dspark --copy-draft
+  --idle-chunk 1 --mixed-chunk 128 --transport require-peer
 ```
+
+This is target-only FITQ. It is the production-safe command for the pinned
+checkpoint. DSpark verification is experimental and must not be added to this
+command until its multi-token verification path is repaired.
 
 Set `engram_dir` to a verified original 1214 FP8 table directory for
 higher-fidelity lookups, or to `model_dir` to read the bundled fq6 tables.
