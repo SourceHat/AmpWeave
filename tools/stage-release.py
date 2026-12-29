@@ -8,16 +8,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tarfile
 import tempfile
+from release_sbom import inventory
 
 
 BINARIES = ("ampweave", "ampweave-tools", "ampweave-replay", "examples/inkling_tokens")
 TOOLS = (
     "benchmark_experts.py", "benchmark_native.py", "benchmark_prefill_http.py",
-    "benchmark_q8.py", "capture_moments.py", "check_long_render.py", "fixture.py",
+    "benchmark_q8.py", "capture_moments.py", "check_chat.py", "check_long_render.py", "fixture.py",
     "long_panel.py", "moments.py", "quality.py", "quality_exact.py",
     "retrieval_panel.py", "smoke_native.py", "visible_decode.py",
 )
@@ -25,7 +27,7 @@ FIXTURE = (
     "ampweave-layer-000.safetensors", "ampweave.json", "calibration.json",
     "model.safetensors.index.json", "snapshot.lock.json",
 )
-README = """# AmpWeave release candidate
+README = """# AmpWeave binary distribution
 
 This archive contains the Linux x86-64 engine, converter, replay tool,
 fixture renderer, format documents, and benchmarks. It contains no model
@@ -40,6 +42,7 @@ From the extracted directory:
 
     sha256sum -c SHA256SUMS
     ./bin/ampweave --version
+    ./bin/ampweave doctor --build-only
     python3 -B tools/ampweave/fixture.py fixtures/ampweave-v1
     python3 -B tools/ampweave/fixture.py ./rebuilt-fixture --generate-with ./bin/ampweave-tools
 
@@ -90,17 +93,29 @@ def native_build_info(binary):
     return (json.dumps(info, sort_keys=True, indent=2) + "\n").encode()
 
 
-def release_files(args):
+def release_files(args, *, container=False):
     packages = list(rust_packages(args.cargo_metadata, args.source, args.target_dir))
+    sbom = json.loads((args.source / "SBOM.spdx.json").read_text())
+    expected = inventory(json.loads(args.cargo_metadata.read_text()), args.native_deps,
+                         sbom["creationInfo"]["created"])
+    if sbom != expected:
+        raise ValueError("SBOM differs from the release inputs; rerun tools/release_sbom.py")
     files = {
+        "BINARY.md": README.encode(),
         "README.md": args.source / "README.md",
         "LICENSE": args.source / "LICENSE",
         "NOTICE": args.source / "NOTICE",
         "THIRD_PARTY.md": args.source / "THIRD_PARTY.md",
+        "third_party/simd-MIT.txt": args.source / "third_party/simd-MIT.txt",
         "RELEASE.md": args.source / "RELEASE.md",
         "SBOM.spdx.json": args.source / "SBOM.spdx.json",
         "Cargo.lock": args.source / "Cargo.lock",
         "docs/ampweave-v1.md": args.source / "docs/ampweave-v1.md",
+        "docs/deepseek-v41-performance.md": args.source / "docs/deepseek-v41-performance.md",
+        "docs/fitq.md": args.source / "docs/fitq.md",
+        "docs/glm5-next.md": args.source / "docs/glm5-next.md",
+        "docs/qwen-hybrid.md": args.source / "docs/qwen-hybrid.md",
+        "docs/text-sampling.md": args.source / "docs/text-sampling.md",
         "docs/inkling-measurements.md": args.source / "docs/inkling-measurements.md",
         "docs/mistral5-native.md": args.source / "docs/mistral5-native.md",
         "docs/serving.md": args.source / "docs/serving.md",
@@ -108,7 +123,7 @@ def release_files(args):
         "docs/open-source-release-plan.md": args.source / "docs/open-source-release-plan.md",
         "notices/native-revisions.txt": args.native_deps / "revisions.txt",
     }
-    for name in BINARIES:
+    for name in (BINARIES[:1] if container else BINARIES):
         binary = args.target_dir / "release" / name
         if not binary.is_file() or binary.is_symlink() or not os.access(binary, os.X_OK):
             raise ValueError(f"missing release command {binary.name}")
@@ -126,7 +141,9 @@ def release_files(args):
     for license_path in licenses:
         files[f"notices/native/{license_path.name}"] = license_path
 
-    inventory = []
+    notices = []
+    manifests = {(p["name"], p["version"]): Path(p["manifest_path"]).parent
+                 for p in packages}
     for pkg in packages:
         label = f'{pkg["name"]}-{pkg["version"]}'
         if not re.fullmatch(r"[-A-Za-z0-9_.+]+", label):
@@ -137,16 +154,51 @@ def release_files(args):
                  and path.is_file()}
         if pkg.get("license_file"):
             names.add(root / pkg["license_file"])
+        if pkg["name"] == "sentencepiece-sys":
+            names.update((root / "source").rglob("LICENSE"))
         archive_names = []
         for path in sorted(names):
             relative = path.resolve().relative_to(root)
             name = f"notices/rust/{label}/{relative.as_posix()}"
             files[name] = path
             archive_names.append(name)
-        inventory.append({"name": pkg["name"], "version": pkg["version"],
-                          "license": pkg["license"], "notices": archive_names})
-    files["notices/cargo-dependencies.json"] = (json.dumps(inventory, indent=2) + "\n").encode()
+        # Some crates in a monorepo omit the shared license from their tarballs.
+        if not archive_names:
+            shared = f"notices/rust/{label}/LICENSE"
+            if pkg["name"] in {"jsonschema-graph", "jsonschema-regex", "jsonschema-value"}:
+                files[shared] = manifests["jsonschema", pkg["version"]] / "LICENSE"
+                archive_names.append(shared)
+            elif (pkg["name"], pkg["version"]) in {("vsimd", "0.8.0"), ("uuid-simd", "0.8.0")}:
+                files[shared] = args.source / "third_party/simd-MIT.txt"
+                archive_names.append(shared)
+            elif "Apache-2.0" in (pkg["license"] or "").split(" OR "):
+                archive_names.append("LICENSE")
+            else:
+                raise ValueError(f"missing distribution notice: {label}")
+        notices.append({"name": pkg["name"], "version": pkg["version"],
+                        "license": pkg["license"], "notices": archive_names})
+    files["notices/cargo-dependencies.json"] = (json.dumps(notices, indent=2) + "\n").encode()
     return files
+
+
+def write_context(args):
+    files = release_files(args, container=True)
+    selected = {name: source for name, source in files.items()
+                if name.startswith(("notices/", "third_party/")) or name in
+                ("LICENSE", "NOTICE", "THIRD_PARTY.md", "SBOM.spdx.json")}
+    selected["Containerfile"] = args.source / "Containerfile"
+    selected["ampweave"] = files["bin/ampweave"]
+    args.out.mkdir()
+    for name, source in selected.items():
+        dst = args.out / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(source, bytes):
+            dst.write_bytes(source)
+        else:
+            if not stat.S_ISREG(source.lstat().st_mode):
+                raise ValueError(f"not a regular file: {name}")
+            shutil.copyfile(source, dst)
+        dst.chmod(0o555 if name == "ampweave" else 0o444)
 
 
 class HashedFile:
@@ -199,5 +251,9 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "target-dir", "native-deps", "cargo-metadata", "out"):
         cli.add_argument(f"--{name}", type=Path, required=True)
+    cli.add_argument("--container", action="store_true", help="stage a minimal OCI build context")
     args = cli.parse_args()
-    write_archive(args.out, release_files(args))
+    if args.container:
+        write_context(args)
+    else:
+        write_archive(args.out, release_files(args))

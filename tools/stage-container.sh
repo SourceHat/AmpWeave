@@ -15,11 +15,10 @@ if [ ! -x "$binary" ] || [ ! -s "$native/revisions.txt" ] || [ ! -d "$native/lic
 fi
 
 umask 022
-context=$1
-mkdir -- "$context"
-mkdir -- "$context/native-notices"
-cp -- "$repo/Containerfile" "$repo/LICENSE" "$repo/NOTICE" "$repo/THIRD_PARTY.md" \
-    "$binary" "$context/"
-cp -- "$native/revisions.txt" "$context/native-revisions.txt"
-cp -R -- "$native/licenses/." "$context/native-notices/"
-chmod 0555 "$context/ampweave"
+target=$(dirname -- "$(dirname -- "$binary")")
+metadata=$(mktemp "$target/.metadata.XXXXXXXX")
+trap 'rm -f -- "$metadata"' EXIT
+cargo metadata --manifest-path "$repo/Cargo.toml" --format-version 1 --locked --offline \
+    --features ampweave/native > "$metadata"
+python3 -B "$repo/tools/stage-release.py" --container --source "$repo" \
+    --target-dir "$target" --native-deps "$native" --cargo-metadata "$metadata" --out "$1"

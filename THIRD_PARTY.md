@@ -5,6 +5,14 @@ Third-party components and model weights keep their own licenses.
 The Rust command `ampweave-tools prepare-native` stages sources by Git object ID and
 preserves upstream license and notice files in `.work/native-input/licenses`.
 
+Binary distributions also include `notices/cargo-dependencies.json` and the
+corresponding Rust notices. The jsonschema subcrates share their release's
+MIT license. The [Nugine SIMD license](third_party/simd-MIT.txt) covers
+`uuid-simd` and `vsimd` 0.8.0 at upstream revision
+`d74c030d9dc4f3cae02146d1f497ff62726ef09a`. Bundled SentencePiece components
+retain their individual notices. When a crate offers Apache-2.0 and omits a
+separate license file, its inventory entry points to the shared Apache text.
+
 | Component | Pin | Source used | License |
 | --- | --- | --- | --- |
 | vLLM | `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` (`v0.34.0`) | `csrc/quantization/marlin` device headers and AWQ repack kernel, `csrc/core/scalar_type.hpp`; the scale and zero point permutations in `crates/cuda/src/probes.rs` follow `marlin_utils.py`. | Apache-2.0 |

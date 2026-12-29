@@ -86,10 +86,13 @@ async fn metrics(client: &Client, url: &Url, path: &Path) -> Result<()> {
 pub async fn sweep(args: &Sweep) -> Result<()> {
     let metrics_url = local_route(&args.endpoint, "metrics")?;
     let lock = ArmLock::load(&args.arm_lock)?;
-    let replay = args
-        .replay
-        .clone()
-        .unwrap_or_else(|| root().join("target/release/ampweave-replay"));
+    let replay = args.replay.clone().unwrap_or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|path| path.with_file_name("ampweave-replay"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| root().join("target/release/ampweave-replay"))
+    });
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

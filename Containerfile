@@ -3,8 +3,9 @@ FROM docker.io/nvidia/cuda:13.1.1-runtime-ubuntu24.04@sha256:7ced05425d3bdea47c0
 LABEL org.opencontainers.image.title="AmpWeave"
 
 COPY ampweave /usr/local/bin/ampweave
-COPY LICENSE NOTICE THIRD_PARTY.md native-revisions.txt /usr/share/doc/ampweave/
-COPY native-notices/ /usr/share/doc/ampweave/native/
+COPY LICENSE NOTICE THIRD_PARTY.md SBOM.spdx.json /usr/share/doc/ampweave/
+COPY notices/ /usr/share/doc/ampweave/notices/
+COPY third_party/ /usr/share/doc/ampweave/third_party/
 
 ENV HOME=/tmp NVIDIA_VISIBLE_DEVICES=none
 WORKDIR /tmp

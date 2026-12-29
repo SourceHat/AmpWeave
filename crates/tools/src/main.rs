@@ -56,11 +56,14 @@ async fn main() -> Result<()> {
 }
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("tools crate lives under the workspace")
-        .to_owned()
+    // A distributed binary cannot use the workspace path of its build machine.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    cwd.ancestors()
+        .find(|dir| {
+            dir.join("crates/tools/Cargo.toml").is_file() && dir.join("Cargo.lock").is_file()
+        })
+        .map(Path::to_owned)
+        .unwrap_or(cwd)
 }
 
 fn command_output(command: &mut Command) -> Result<Vec<u8>> {
