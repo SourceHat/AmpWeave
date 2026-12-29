@@ -1,32 +1,38 @@
 # AmpWeave
 
-AmpWeave is a standalone Rust and CUDA inference engine for NVIDIA GPUs. It
-serves local checkpoints without Python or PyTorch and exposes OpenAI-style
-Chat Completions and Responses APIs.
+AmpWeave serves local checkpoints on NVIDIA GPUs using Rust and CUDA.
+The inference process needs neither Python nor PyTorch. It exposes OpenAI-style
+Chat Completions and Responses endpoints with streaming, tools, structured
+output, cancellation and Prometheus metrics. The scheduler shares paged KV
+across requests, reuses prefixes and verifies model-specific draft tokens.
 
-It includes paged KV scheduling, prefix reuse, streaming, tool calls, JSON
-object/schema output, cancellation, Prometheus metrics, multi-GPU pipelines,
-and model-specific speculative decoding. Model weights, credentials, and
-Meshify deployment profiles are separate artifacts and are never bundled here.
+[Build](#build) | [Quick start](#quick-start) | [Serving guide](docs/serving.md) |
+[Measured support](docs/model-support-matrix.md) | [Performance](#prefill-and-decode-measurements)
 
 ## Supported paths
 
-| Model family | Checkpoint | Command | Capability status |
-| --- | --- | --- | --- |
-| Qwen4 / Cyber-Frost | EXL3 K6/K8 | `serve-qwen4` | Text, tools, JSON, and image chat with `--vision` where the checkpoint has a vision tower |
-| Flash Next | EXL3 | `serve-flash-next` | Text, tools, JSON, and supported image chat |
-| DeepSeek V4.1 Flash 1214 | EXL3 2.5/3.4 bpw or FITQ 2.60 bpw | `serve-deepseek` | Text, tools, JSON, FP8 KV, peer pipelines, and DSpark; vision is not included |
-| GLM5 Next | EXL3 | `serve-glm5` | Text, tools, JSON, and image chat with `--vision` |
-| MiMo V2 | EXL3 | `serve-mimo` | Text, tools, JSON, and supported image chat |
-| Mistral 5 Nano | GGUF | `serve-mistral5` | Native text, tools, JSON, recurrent KV, and optional MTP |
-| Inkling GGUF | GGUF | `serve-gguf` | Text; vision depends on the checkpoint |
-| Qwen Image / MiniMax H3 | Native image checkpoints | `serve-qwen-image`, `serve-minimax-h3-image` | Image generation and editing |
-| Wan | Native video checkpoints | `serve-wan` | Text-to-video and image-to-video generation |
+The following configurations passed hardware checks on SM80. The
+[support matrix](docs/model-support-matrix.md) lists the exact scope,
+including prompt lengths, slot counts and draft acceptance. All chat rows
+below support text, tools and JSON. The image column refers to chat input.
 
-Video and audio content are not accepted as chat inputs. Unsupported image or
-video parts return an explicit HTTP 400 instead of being silently flattened.
-Check `GET /v1/models` for per-model `text`, `tools`, `json_object`,
-`json_schema`, `image`, `video`, and `audio` capability flags.
+| Model or checkpoint | Native command | Speculation | Images |
+| --- | --- | --- | --- |
+| Qwen4 35B K8 and Cyber-Frost EXL3 K6/K8 | `serve-qwen4` | MTP and lookup | `--vision` |
+| [GLM 5.3 Flash and Apex](docs/glm5-next.md) | `serve-glm5` | MTP | `--vision` |
+| DeepSeek V4.1 Flash 1214 [EXL3 2.5](docs/deepseek-v41-performance.md), EXL3 3.4 and [FITQ 2.60](docs/fitq.md) | `serve-deepseek` | DSpark5 | No |
+| [Mistral 5 Nano Balanced](docs/mistral5-native.md) | `serve-mistral5` | MTP | No |
+| Inkling 2 Mini EXL3 | `serve` | Prompt lookup | With tower |
+| Inkling 2 Mini GGUF Q3/Q4 | `serve-gguf` | Prompt lookup | No |
+| HY4 Flash EXL3 4.875 and 8.0 | `serve-hy4` | DFly2 | No |
+
+Clef and RLCD expose a decision API. Qwen Image and MiniMax H3 Image
+generate and edit images. Wan 2.2 generates video from text or a first frame.
+Video and audio are not chat inputs. Query `GET /v1/models` for capabilities.
+
+MiMo V2.6 and Qwen3.8 Flash Next lack end-to-end results for this release.
+Cyber-Frost NVFP4 runs under external vLLM. Weights and external runtimes
+are not included.
 
 ## Build
 
@@ -38,29 +44,44 @@ and Rust from the pinned `rust-toolchain.toml` (Rust 1.97.1).
 git clone https://github.com/SourceHat/AmpWeave.git
 cd AmpWeave
 
-cargo run --release --locked -p ampweave-tools -- prepare-native
+cargo run --release --locked -p ampweave-tools -- prepare-native --reference-flash --comfy-int8
 cargo build --release --locked -p ampweave --features native
 
 export LD_LIBRARY_PATH="/usr/local/cuda-13.1/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 target/release/ampweave doctor --build-only
 ```
 
-The native build emits SM80 and SM120 CUDA targets. CPU-only protocol and
+The full build stages pinned sources under `.work` and emits SM80 and SM120
+CUDA targets. If you previously prepared a subset, set `AMPWEAVE_NATIVE_DEPS`
+to a new absolute directory and add `--out "$AMPWEAVE_NATIVE_DEPS"` to the
+preparation command. The reported hardware tests were on SM80. CPU-only protocol and
 format tests can run without CUDA; native serving requires the CUDA runtime.
 
 ## Quick start
 
-Set the checkpoint directory and select a real GPU UUID. This example serves a
-text checkpoint on localhost with a bounded 32K context.
+Use a complete Qwen4 EXL3 checkpoint with its tokenizer, MTP weights
+and vision tower. The tested 35B K8 pack was
+[SourceHat-Labs/Qwen4-35B-A3B-EXL3-8.68bpw](https://huggingface.co/SourceHat-Labs/Qwen4-35B-A3B-EXL3-8.68bpw/tree/ca44807e9fedd6b958ef56049a2aaaf50dcd3312).
+The K8 pack uses 8-bit routed experts and averages 8.681 bits per text
+weight including scales and retained text tensors. The complete snapshot
+contains 81.61 GB of weights, including the original BF16 Engram table.
+Use NVMe storage for the lookup shards. The download example uses the
+Hugging Face `hf` CLI. Choose a GPU UUID from
+`nvidia-smi -L`. This example starts a single 32K slot on loopback.
 
 ```sh
-MODEL_DIR="/path/to/checkpoint"
+MODEL_DIR="/path/on/nvme/to/qwen4-k8"
+hf download SourceHat-Labs/Qwen4-35B-A3B-EXL3-8.68bpw \
+  --revision ca44807e9fedd6b958ef56049a2aaaf50dcd3312 --local-dir "$MODEL_DIR"
+
 GPU_UUID="GPU-your-device-uuid"
 
 target/release/ampweave serve-qwen4 \
   --device "$GPU_UUID" \
   --model-dir "$MODEL_DIR" \
   --served-model-name local-model \
+  --mtp-depth 2 --int8-draft-head --int8-draft-experts --mixed-draft \
+  --vision --vision-device cpu \
   --max-context 32768 --kv-tokens 32768 --max-running 1 \
   --host 127.0.0.1 --port 8000
 ```
@@ -74,19 +95,31 @@ curl -fsS http://127.0.0.1:8000/v1/responses \
   -d '{"model":"local-model","input":"Explain prompt caching in one sentence.","reasoning":{"effort":"none"},"store":false,"max_output_tokens":128}'
 ```
 
+Run the included [local check](docs/serving.md#local-check) on an idle server:
+
+```sh
+python3 -B tools/ampweave/check_chat.py --port 8000 --model local-model --drafts
+```
+
 For a remote bind, set `AMPWEAVE_API_TOKEN`, use an intentional interface,
 and send `Authorization: Bearer ...`. The server supports `stream: true` for
 server-sent events. See [`docs/serving.md`](docs/serving.md) for tools,
 structured output, image parts, memory sizing, and multi-GPU placement.
 
-## Structured and multimodal APIs
+## Structured output and image input
 
-Chat Completions and Responses support streaming, function tools,
-`response_format: {"type":"json_object"}`, and strict `json_schema` requests.
-The engine buffers and validates structured output before the terminal stream
-event. Image-capable commands accept ordered inline PNG/JPEG content parts and
-include image identity in prefix-cache keys. Image generation and video
-generation use their dedicated endpoints documented in the serving guide.
+Request `json_object` or `json_schema` using `response_format` in Chat
+Completions or `text.format` in Responses. The server validates generated
+JSON and returns HTTP 422 for invalid output, or a failure event once
+streaming begins. See [the structured output contract](docs/serving.md#structured-output)
+for examples and error handling.
+
+Image input uses ordered, inline PNG or JPEG parts. **Vision runs on CPU by
+default** when enabled, leaving more VRAM for KV. On one 48 GiB card,
+Qwen4 K8 had 706,048 KV tokens with CPU vision versus 359,680 with CUDA
+vision. Use `--vision-device cuda` for faster image processing if you can
+spare that memory. See [image input](docs/serving.md#image-input) for
+measurements, host requirements and a request example.
 
 ## Capacity examples
 
@@ -115,11 +148,16 @@ not interchangeable with either tok/s number.
 | --- | --- | ---: | --- | ---: |
 | Qwen4 SM80 tuned preset | Cold 4,101 / 16,389-token prompts | 5,248 / 4,962 | Warm decode after a 32K prefix restore, 1 / 4 requests | 167.98 / 434.25 aggregate |
 | DeepSeek V4.1 Flash 1214 EXL3 2.5 | Uncached, 3 x 12,019-token prompts | 1,108 median | 3 x 192-token concurrent outputs | 106.5 aggregate |
+| DeepSeek V4.1 Flash 1214 FITQ 2.60 | Uncached, 33,632 / 495,950 tokens | 311.8 / 274.4 | One short greedy counting response with DSpark5 | 59.1 |
 | Mistral 5 Nano FP16 | 16K / 65K / 490K prompts | 1,116 / 1,116 / 1,006 | Streaming generated-token rate | 57.08 |
 | Mistral 5 Nano FP8 K/V + FP16 DSA | 16K / 65K / 490K prompts | 1,035 / 1,024 / 923 | Streaming generated-token rate | 57.57 |
 
-These are configuration-specific measurements, not a cross-model ranking. The
-full receipts and workload definitions are in [`docs/deepseek-v41-performance.md`](docs/deepseek-v41-performance.md), [`docs/mistral5-native.md`](docs/mistral5-native.md), and [`docs/text-sampling.md`](docs/text-sampling.md).
+The [FITQ row](docs/fitq.md#measured-checks) comes from 0.1.1 validation.
+The other rows are historical tuning results. These workloads differ in
+length, concurrency and cache state. See the
+[DeepSeek EXL3](docs/deepseek-v41-performance.md),
+[Mistral](docs/mistral5-native.md) and [Qwen](docs/text-sampling.md)
+measurements for the conditions of each run.
 
 ## How the speed was hill-climbed
 
@@ -155,29 +193,20 @@ arms met the parity gate, so the production dispatch stayed unchanged.
 
 ## Verification and release
 
-Run the CPU suite and build checks from a clean checkout:
+After `cargo fetch --locked`, the CPU checks need no model or GPU:
 
 ```sh
-cargo check --workspace --all-targets --locked --offline
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
-cargo build --release --locked -p ampweave --features native
+python3 -B -m unittest discover -s tools/ampweave -p 'test_*.py'
 ```
 
-The public release contains source, tests, notices, SBOM metadata, a container
-recipe, and reproducible build instructions. It does not contain model
-weights, Meshify profiles, private GPU identifiers, credentials, or local
-qualification receipts. The release manifest and archive checksums are
-generated from the tagged source tree.
+See [release notes](RELEASE.md), [acceptance checks](docs/open-source-release-plan.md)
+and the [container instructions](docs/serving.md#containers).
 
 ## License
 
-AmpWeave source is Apache License 2.0 (`LICENSE`). Apache-2.0 is intentional:
-it is an OSI-approved, permissive license that supports both self-hosted and
-commercial deployments while retaining an express patent grant. AGPL would add
-network-copyleft source-offer obligations for hosted modifications and should
-only be chosen if that policy is a deliberate product requirement. FSL-MIT is
-source-available during its delayed-conversion period, so it should not be
-presented as the license for an open-source engine release. Rust crates, CUDA
-helper projects, model weights, tokenizers, external launchers, and container
-base images retain their own licenses. See [`THIRD_PARTY.md`](THIRD_PARTY.md)
-and the upstream checkpoint documentation before redistribution.
+AmpWeave is licensed under [Apache-2.0](LICENSE). Model weights, tokenizers,
+CUDA dependencies and base images keep their own terms. See
+[third-party notices](THIRD_PARTY.md) before redistribution.

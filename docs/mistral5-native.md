@@ -5,10 +5,14 @@ Tekken tokenizer from the file. Use `--tokenizer-dir` only to override it with
 a matching external tokenizer. Build the native backend first (see the
 [serving guide](serving.md)).
 
+Use the [Balanced GGUF](https://huggingface.co/antirez/mistral-5-nano-gguf/tree/f945e289c70ea361978573377000f3b740b55923)
+named `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-Q2_K.gguf`. Set
+`MODEL_FILE` to that file and `GPU_UUID` to the selected device.
+
 ```sh
-AMPWEAVE_MISTRAL_BATCH=1 ampweave serve-mistral5 \
+AMPWEAVE_Q8_FAST=1 AMPWEAVE_MISTRAL_BATCH=1 ampweave serve-mistral5 \
   --model-file "$MODEL_FILE" --device "$GPU_UUID" \
-  --max-context 524288 --kv-tokens 1339904 --max-running 3 \
+  --mtp --max-context 524288 --request-context 500000 --kv-tokens 1339904 --max-running 3 \
   --cache-mode f16 --served-model-name mistral-5-nano \
   --host 127.0.0.1 --port 8080
 ```
@@ -17,7 +21,8 @@ For FP8 use `--cache-mode fp8-kv-fp16-dsa --kv-tokens 2229760 --max-running 5`.
 These are examples for the mixed Q8_0/MXFP4/Q2_K Nano artifact, not automatic
 memory sizing. The KV budget is shared, in multiples of 256 tokens. The two
 examples admit three and five concurrent requests respectively, with room for
-two and four full 524288-token histories by token budget. Shorter requests can
+two and four full 500,000-token requests by token budget. The 524,288-token
+internal allocation is separate from the public prompt-plus-generation cap. Shorter requests can
 share the remaining pages. Actual capacity also depends on weight, recurrent
 state, workspace and retained-prefix memory.
 
@@ -49,16 +54,17 @@ inference fallback or dependency on another server.
 `/v1/chat/completions` supports streaming, tool calls, tool-result continuation
 and separate reasoning and visible text. Use the tool call ID returned by the
 server in the following tool message. `reasoning_effort` accepts `low`, `high`
-or `max`; `none` omits the effort prefix. If the model opens a reasoning span
+or `max`; `none` closes the reasoning span in the generation prompt. If the model opens a reasoning span
 itself, the stream parser still keeps it separate from the answer. A length
 finish can occur before the first visible token.
 
-`--mtp` opts into one draft proposal on eligible greedy decode rows. The
+`--mtp` opts into one draft proposal on eligible greedy and sampled decode rows. The
 draft head uses its own attention history. Only a proposal that matches the
 target pick is committed, followed by a target bonus token. Check the
 `ampweave_draft_proposed_tokens_total` and
-`ampweave_draft_accepted_tokens_total` counters. This option is experimental;
-it does not change the sampling contract or imply a measured speedup.
+`ampweave_draft_accepted_tokens_total` counters. Pass `"speculative_decoding": false`
+for a control with the same sampler and seed. A high acceptance ratio
+on a short copy task does not establish a speedup on unrelated prompts.
 
 The experimental [NemoSand](https://github.com/RNA4219/NemoSand) M4-Sparse
 adapter is external to the engine. Supply all five inputs to `serve-mistral5`:
@@ -81,7 +87,28 @@ before block 1. `--nemosand-mode shuffled-hash` is the control for the default
 to inspect row IDs without running inference. The adapter does not enable
 vision. Its performance and quality must be evaluated separately.
 
-## Qualification snapshot
+## Shared pool and overload
+
+The Balanced GGUF used here has SHA-256
+`e935991be58f1984d767266063a83bf953249ddfc07d1a5d473ca23afb7dd42a`.
+Neither configuration needs an external drafter or an Engram table. If
+using NemoSand, keep the optional table on NVMe.
+
+The checks below used the public 500,000-token cap and enabled MTP. Each
+mode ran for one hour including the capacity test. Long prompts contained
+497,513 to 497,515 tokens. The remaining slot took a much smaller request;
+a further arrival queued and completed once capacity became available.
+
+| Cache | Shared KV tokens | Active slots | Simultaneous long prompts | Mixed checks | Peak GPU memory (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP16 | 1,339,904 | 3 | 2 | 5,196 | 57,402 |
+| FP8 K/V, FP16 DSA | 2,229,760 | 5 | 4 | 2,466 | 58,048 |
+
+No mixed check failed. The two modes spent different amounts of the hour
+processing long prompts, so the check counts are not a throughput comparison.
+Neither configuration guarantees that every slot can hold 500,000 tokens.
+
+## Historical performance
 
 The native Nano qualification at a matched 200 W limit measured the following
 results against the DwarfStar reference. These are evidence for the pinned
@@ -89,11 +116,11 @@ artifact and host recipe, not a universal hardware claim.
 
 | Metric | AmpWeave FP16 | DwarfStar FP16 | AmpWeave FP8 | DwarfStar FP8 |
 | --- | ---: | ---: | ---: | ---: |
-| Streaming tok/s | **57.08** | 47.71 | **57.57** | 45.40 |
+| Streaming decode tok/s | **57.08** | 47.71 | **57.57** | 45.40 |
 | TTFT | **110 ms** | 148 ms | **109 ms** | 149 ms |
-| 16K prefill | **1,116** | 896 | **1,035** | 719 |
-| 65K prefill | **1,116** | 838 | **1,024** | 674 |
-| 490K prefill | **1,006** | 755 | **923** | 587 |
+| 16K prefill tok/s | **1,116** | 896 | **1,035** | 719 |
+| 65K prefill tok/s | **1,116** | 838 | **1,024** | 674 |
+| 490K prefill tok/s | **1,006** | 755 | **923** | 587 |
 | Concurrent requests | **3/3** | — | **5/5** | 5/5 |
 
 Both cache modes passed 494,509-token retrieval, tools, prefix reuse and

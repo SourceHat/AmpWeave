@@ -1,5 +1,10 @@
 # Exact text sampling
 
+For startup switches and target-only comparisons by model family, see
+[speculative decoding](serving.md#speculative-decoding). The optimization
+experiments below use specific weights and workloads. Use the
+[hardware results](model-support-matrix.md) for current API coverage.
+
 The sampler validates logits before using them. Greedy selection returns the
 first maximum. Positive-temperature sampling orders tokens by descending
 logit and then ascending token ID for equal score bits. The reference

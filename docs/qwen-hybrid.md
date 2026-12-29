@@ -29,7 +29,16 @@ started with `--mtp-depth N` (1 through 3). The target verifies every
 greedy proposal. Sampled batches use target-only scoring. An alternative
 `--mtp-rewind` rejection path saves recurrent checkpoints during
 verification, avoiding repeated target passes at the cost of more VRAM.
-The vision tower is not yet used.
+This experimental path is distinct from the qualified
+[Qwen4 MoE runner](serving.md#speculative-decoding). It has no corresponding
+end-to-end release result.
+
+For a SenseNova Loop pack with a matching visual tower, add
+`--hybrid-vision` to `--experimental-hybrid-text`. The snapshot lock must
+include `preprocessor_config.json`. Projection defaults to CPU; use
+`--vision-device cuda` to keep the image tower on the GPU. This path
+does not enable images for arbitrary dense Qwen packs, and SenseNova Loop
+does not use the Qwen MTP head.
 
 Hybrid chat follows the model's reasoning template. Set
 `enable_thinking: false` or `reasoning_effort: "none"` for direct answers.

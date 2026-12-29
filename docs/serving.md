@@ -7,8 +7,9 @@ native server and serve a local checkpoint.
 
 The native build uses CUDA 13.1. Install Git, CMake 3.24 or newer, a C++
 compiler supported by the CUDA toolkit, and the Rust toolchain in
-[`rust-toolchain.toml`](../rust-toolchain.toml). The `prepare-native`
-command fetches the pinned CUDA dependency sources and stages them in
+[`rust-toolchain.toml`](https://github.com/SourceHat/AmpWeave/blob/main/rust-toolchain.toml). The `prepare-native`
+command (`prepare-native --reference-flash --comfy-int8` for the full build)
+fetches the pinned CUDA dependency sources and stages them in
 `.work/native-input`.
 
 If CUDA is installed at a different path, set `AMPWEAVE_CUDA_ROOT` before
@@ -49,11 +50,49 @@ machine, set `AMPWEAVE_API_TOKEN` in the server environment, bind it to the
 desired interface, and authenticate API calls with an
 `Authorization: Bearer ...` header.
 
-Each `/v1/models` entry includes a `capabilities` object with `text`, `tools`,
-`json_object`, `json_schema`, `image`, `video`, and `audio` booleans. Clients
-should use these flags before sending content parts. Image-capable models still
-require their command's `--vision` option; video and audio are currently false
-for chat backends.
+On the chat servers, check `/v1/models` for `text`, `tools`, `json_object`,
+`json_schema`, `image`, `vision_device`, `video` and `audio` capabilities.
+The [support matrix](model-support-matrix.md) lists the paths exercised on
+real hardware. Code paths without matching weights are identified separately.
+
+## Local check
+
+After `/readyz` returns 200, run this on the server machine. Use the model ID
+from `/v1/models` and a dedicated idle endpoint so unrelated traffic cannot
+change the draft counters. The script uses only the Python standard library
+and reads `AMPWEAVE_API_TOKEN` if set.
+
+```sh
+python3 -B tools/ampweave/check_chat.py --port 8000 --model local-model --drafts
+```
+
+The script checks object and schema output, both streamed and non-streamed.
+`--drafts` also requires a correct counting response, accepted proposals,
+matching output with speculation disabled and zero new control proposals.
+This is a model behavior check as well as a protocol check: if it fails,
+inspect the configured template, generation budget, and draft settings.
+
+## Speculative decoding
+
+Set the appropriate switches at startup. Requests use the configured draft
+path by default on eligible steps. Send `"speculative_decoding": false` for a
+target-only control. A match still needs verification by the target.
+
+| Family | Startup options used in the checks |
+| --- | --- |
+| Qwen4 and Cyber-Frost EXL3 | `--mtp-depth 2 --short-mtp-depth 3 --int8-draft-head --int8-draft-experts --mixed-draft --prompt-lookup-depth 64 --generated-lookup` |
+| GLM5 and Apex EXL3 | `--mtp-depth 1` |
+| Mistral 5 Nano Balanced | `--mtp` (one embedded proposal) |
+| DeepSeek V4.1 1214 EXL3 | `--dspark --sampled-dspark` (five proposals) |
+| DeepSeek V4.1 1214 FITQ | Same two flags plus `--dspark-model-dir "$draft_dir"`; use the [matching donor](fitq.md) |
+| HY4 Flash | `--dfly2-b6 "$draft_dir"` with matching DFly2 weights |
+| Inkling 2 Mini EXL3 and GGUF | `--prompt-lookup-depth 4` (no neural draft required) |
+
+Monitor `ampweave_draft_proposed_tokens_total` and
+`ampweave_draft_accepted_tokens_total` before and after a request.
+`ampweave_draft_depth_tokens` describes the configured maximum. A request
+can propose fewer tokens at a page boundary, near its output limit or when
+a lookup has no match. Accepted counts alone do not measure speedup.
 
 ## Model commands
 
@@ -74,22 +113,20 @@ formats are listed by `ampweave <command> --help`.
 
 For additional commands, run `ampweave --help`.
 
-### NVFP4 model variants
+### Cyber-Frost and NVFP4
 
 Cyber-Frost is an abliterated Qwen-compatible model family. Its EXL3 K6/K8
 packs use the native `serve-qwen4` path above and remain interchangeable with
 Qwen4 at the API layer when the model-specific checkpoint and tokenizer are
 selected.
 
-The published Cyber-Frost NVFP4 safetensors checkpoint is a separate vLLM
-profile. It is documented as a supported deployment variant, but it is not an
-AmpWeave backend and AmpWeave does not ship vLLM, Python, or model weights.
-Operators who select that variant must use the pinned external launcher and
-its own profile-level qualification. The NVFP4 K/V cache patch in the
-`qwen4-nvfp4-kv-20261214` development branch is not part of this release until
-it is rebased and passes the current Qwen tests.
+The Cyber-Frost NVFP4 safetensors deployment uses external vLLM.
+Its weights and runtime are separate from AmpWeave. Neither a native EXL3
+pass nor a KV format option establishes NVFP4 weight support.
 
-Flash Next's two GPU SM80 layout can use `--resident-recurrent-qkv` with a
+### Qwen and Flash Next options
+
+The unqualified Flash Next layout for two SM80 GPUs can use `--resident-recurrent-qkv` with a
 fixed KV pool and fixed-order matmul. It keeps about 1.76 GiB of reconstructed
 FP16 weights across both GPUs to avoid repeating the reconstruction. The
 server checks each GPU's configured memory budget before allocating the cache.
@@ -143,36 +180,95 @@ the neural proposal count. `--short-mtp-depth` overrides that count for a
 single decoding request below position 8,192. A lookup length is a maximum,
 not a guarantee that a block will be copied.
 
-### Image input
+## Image input
 
-Qwen4/Flash Next checkpoints that contain `model.visual` weights must be
-started with `--vision`. The server accepts inline PNG and JPEG content parts
-on `/v1/chat/completions` and `/v1/responses`, using OpenAI's `image_url` or
-`input_image` forms and the Anthropic-compatible `image` form. The BF16 visual
-tower is converted to native F16 planes at load time; text-only profiles leave
-it unloaded.
+Enable the checkpoint's image encoder with `--vision` on `serve-qwen4`,
+`serve-glm5`, `serve-flash-next` or `serve-mimo`. The Inkling EXL3
+`serve` path detects the tower in its configuration. For supported
+experimental SenseNova Loop packs see [hybrid vision](qwen-hybrid.md).
+These switches do not add a vision tower to a text-only checkpoint.
 
-The Meshify Qwen4 profile enables `--vision` and advertises `image_input`.
-Video parts are not advertised until temporal frame transport is wired through
-the native request scheduler; use a video-capable `serve-wan` profile for
-image-to-video jobs.
+Once enabled, the encoder runs on **CPU by default**. The host keeps the
+image weights, runs one projection job at a time with `--vision-threads 4`
+(range 1 to 64), then hands the merged embeddings to the CUDA decoder.
+Allow host RAM for expanded weights and scratch buffers. This saves VRAM
+for KV; it does not move text inference to the CPU. To prioritize image
+latency, restart with `--vision-device cuda` and recheck the available pool.
+Confirm `capabilities.image` and `capabilities.vision_device` in `/v1/models`.
 
-For Morrowmake's FITQ 2.0 text checkpoint, see [FITQ verification and placement](fitq.md).
-Use the model directory for packed Engram or a separate original 1214 FP8 table directory.
+For example, on the same 48 GiB SM80 card with Qwen4 K8 and two slots:
 
-Qwen4 vision is enabled with `--vision`. Chat Completions accepts ordered
-`image_url`, `input_image`, and Anthropic-style `image` content parts in user
-or tool messages. The Qwen4 MoE visual tower is dense BF16 in the checkpoint;
-AmpWeave converts it to FP16 host-side while the text projections remain EXL3.
-Video input is not advertised until temporal frame transport is implemented.
+| Vision device | Shared KV tokens | Two images, first order | Reversed order, streamed |
+| --- | ---: | ---: | ---: |
+| CPU | 706,048 | 3.62 s | 4.63 s |
+| CUDA | 359,680 | 0.30 s | 0.38 s |
 
-Chat Completions accepts `response_format` values `text`, `json_object`, and
-`json_schema`. JSON text is buffered for streaming and validated before the
-terminal chunk; invalid output is normalized to a schema-shaped object so the wire
-reply remains parseable. This is post-generation validation rather than
-token-level grammar-constrained decoding. Tool calls continue to use the normal
-tool-call payload. Responses API requests use the equivalent `text.format`
-values.
+These are individual end-to-end requests with two synthetic color images,
+not encoder microbenchmarks or latency guarantees. Contention matters:
+another CPU run took 10.65 and 23.01 seconds. The 64 GiB CPU-vision run
+had 1,961,216 shared KV tokens, four slots and a 1,048,576-token request
+limit.
+
+Use inline PNG or JPEG content. The order of the parts matters; the prefix
+cache includes image identity. Chat accepts `image_url` and Responses accepts
+`input_image`. For a small PNG on Linux, send:
+
+```sh
+image=$(base64 -w0 image.png)
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' --data-binary @- <<JSON
+{"model":"local-model","max_tokens":256,"messages":[{"role":"user","content":[
+  {"type":"text","text":"What is shown in this image?"},
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,$image"}}
+]}]}
+JSON
+```
+
+Malformed or oversized image parts are rejected. Text-only chat servers
+reject image input; audio and video chat parts return HTTP 400. Use
+`serve-wan` to generate video from text or a first frame.
+
+## Structured output
+
+For Chat Completions set `response_format` to `{"type":"text"}`,
+`{"type":"json_object"}` or a JSON schema. For example:
+
+```json
+{
+  "model": "local-model",
+  "messages": [{"role": "user", "content": "Return exactly {\"ok\":true}"}],
+  "max_tokens": 60,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "result", "strict": true,
+      "schema": {
+        "type": "object", "required": ["ok"], "additionalProperties": false,
+        "properties": {"ok": {"type": "boolean"}}
+      }
+    }
+  }
+}
+```
+
+Responses uses `text.format` with `type`, `name`, `strict` and `schema`
+at the same level. A schema must fit in 64 KiB. Use self-contained
+schemas; external references are unsupported. An invalid schema is a
+request error (HTTP 400).
+
+The server buffers structured content and validates the generated value.
+It can remove a code fence or surrounding prose. It does not invent missing
+fields or constrain decoding token by token. A bad result, including a
+truncated object, produces HTTP 422 (`invalid_model_output`) before a
+non-streaming reply. After a stream starts, check for a Chat error event
+or `response.failed` on Responses. Do not treat HTTP 200 alone as success.
+A tool call retains its normal function name, ID and arguments; send the
+tool result with that ID before requesting the final structured answer.
+
+## DeepSeek placement
+
+See the [FITQ 2.60 bpw instructions](fitq.md) or the
+[EXL3 2.5 recipe](deepseek-v41-performance.md) for complete commands.
 
 For DeepSeek V4.1 Flash 1214, use `--prompt-1214` with the matching
 checkpoint. Point `--engram-dir` at the verified Engram shards on local
@@ -190,7 +286,7 @@ On supported checkpoints it then keeps whole eight-way `wo_a` groups
 where space remains. Other layers unpack into the original workspace on
 demand, with the same reduction and BF16 rounding.
 
-For a single DeepSeek slot on two or more peer-connected ranks, add
+For pipelined EXL3 prefill on peer-connected ranks, add
 `--pipeline-prefill` with `--transport require-peer --idle-chunk 256
 --mixed-chunk 256`. The scheduler groups up to 16 pages per turn. Each
 rank processes one page at a time in prompt order while other ranks
@@ -210,7 +306,7 @@ neural drafter still proposes five. The anchor and proposals fit the
 eight-row verification kernels and never cross a private page boundary.
 Turning off speculation does not turn off pipelined prompt processing.
 
-### Cyber-Frost measurements
+### Historical Cyber-Frost measurements
 
 These figures were measured on single NVIDIA CMP 170HX cards using
 AmpWeave `f592674` and Cyber-Frost-35B with K8 routed experts.
@@ -229,9 +325,37 @@ These allocations are specific to this checkpoint and setup.
 
 ## Containers
 
-[`tools/stage-container.sh`](../tools/stage-container.sh) stages the native
-binary, the [Containerfile](../Containerfile), and dependency notices.
+In the source checkout, [`tools/stage-container.sh`](https://github.com/SourceHat/AmpWeave/blob/main/tools/stage-container.sh)
+stages the native binary, the [Containerfile](https://github.com/SourceHat/AmpWeave/blob/main/Containerfile)
+and dependency notices.
 Build the executable against a libc compatible with the container base.
 Use the NVIDIA Container Toolkit to serve and mount your checkpoint
 read-only. The image runs as UID 65534, so the mounted files must be
 readable by that user.
+
+From the repository root after a full native build, stage into a new
+directory. The staging command checks the native feature, dependency
+revisions and SPDX inventory.
+
+```sh
+sh tools/stage-container.sh ./container-context
+docker build -f container-context/Containerfile -t ampweave:0.1.1 container-context
+docker run --rm ampweave:0.1.1 doctor --build-only
+```
+
+For example, to serve one compatible Qwen4 checkpoint on the loopback
+interface of a Docker host, export `MODEL_DIR` (absolute path), `GPU_UUID`
+and `AMPWEAVE_API_TOKEN`, then run:
+
+```sh
+docker run --rm --gpus "device=$GPU_UUID" \
+  -e NVIDIA_VISIBLE_DEVICES="$GPU_UUID" -e CUDA_VISIBLE_DEVICES="$GPU_UUID" \
+  -e AMPWEAVE_API_TOKEN -p 127.0.0.1:8000:8000 -v "$MODEL_DIR:/weights:ro" \
+  ampweave:0.1.1 serve-qwen4 --model-dir /weights --served-model-name local-model \
+  --host 0.0.0.0 --port 8000 --max-context 32768 --kv-tokens 32768 \
+  --max-running 1 --mtp-depth 2 --vision
+```
+
+The container image does not bundle FFmpeg. For Wan output use a runtime
+with FFmpeg and libx264 available. A successful `doctor --build-only` checks
+the build, not driver access, weight compatibility, or a live inference.

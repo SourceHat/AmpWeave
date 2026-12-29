@@ -5,9 +5,9 @@ V4.1 Flash 1214 EXL3 2.5 bpw checkpoint. The goal was three concurrent
 500K-class requests, at least 100 aggregate decode tok/s, and at least 800
 tok/s prefill on short uncached prompts.
 
-## Winning configuration
+## EXL3 2.5 configuration
 
-- GPUs: three peer-connected 64 GiB cards, ranks 2/3/4 in the qualification
+- GPUs: three peer-connected 64 GiB SM80 cards
 - KV: FP8, `1,572,864` physical tokens (three page-aligned 500K budgets)
 - Context: `524,288` tokens per request
 - Slots: `3`
@@ -22,19 +22,26 @@ the internal 524K ceiling without overcommitting the pool. The user-facing
 
 ## Launch
 
+The [2.5 bpw target](https://huggingface.co/SourceHat-Labs/DeepSeek-V4.1-Flash-1214-EXL3-2.5bpw/tree/2b040a4d53f944717d4c8272deabae9daa2da3f7)
+is also the donor in the [FITQ setup](fitq.md#check-before-loading).
+Use those EXL3 and original Engram downloads; the FITQ target is not
+required here. The separately checked
+[3.4 bpw pack](https://huggingface.co/SourceHat-Labs/DeepSeek-V4.1-Flash-1214-EXL3-3.4bpw/tree/2bd300f9120d04aa9a4b31cd20fe5dd22b68ff38)
+used four 64 GiB cards and one slot.
+
 AmpWeave requires ordered GPU UUIDs. Build the current release first, then
 replace the `GPU-*` values with the three admitted peer UUIDs:
 
 ```sh
 UUIDS="GPU-first,GPU-second,GPU-third"
 MODEL_DIR="/path/to/DeepSeek-V4.1-Flash-1214-EXL3-2.5bpw"
-ENGRAM_DIR="/var/cache/meshify/engram/deepseek-v41-1214-r1"
+ENGRAM_DIR="/path/on/nvme/to/original-1214-engram"
 
 CUDA_VISIBLE_DEVICES="$UUIDS" \
 LD_LIBRARY_PATH=/usr/local/cuda-13.1/lib64 \
 CUDA_MODULE_LOADING=LAZY TOKENIZERS_PARALLELISM=false \
 target/release/ampweave serve-deepseek \
-  --host 127.0.0.1 --port 8172 --allow-unauthenticated \
+  --host 127.0.0.1 --port 8172 \
   --model-dir "$MODEL_DIR" --engram-dir "$ENGRAM_DIR" \
   --served-model-name deepseek-v4.1-flash-1214-exl3-2p5 \
   --prompt-1214 --max-context 524288 \
@@ -63,7 +70,7 @@ pipeline still requires peer links and 256-row scheduler chunks.
 
 ## Measured result
 
-The release hash was
+This historical tuning run used the executable with SHA-256
 `b533bf4c03d5f2291e6abfbb6531576429299b043d5bc523dba4cc1958e8d272`.
 
 | Check | Result |
@@ -73,7 +80,7 @@ The release hash was
 | Long-context request | 498,013 prompt tokens, HTTP 200 |
 | Long-context response | `OK` in 715.6 s |
 
-The full-context prefill rate is lower because attention work grows with the
+The long-context prefill rate is lower because attention work grows with the
 history length. The long request is the capacity and correctness gate; the
 short uncached screen is the prefill throughput target.
 
@@ -89,8 +96,8 @@ short uncached screen is the prefill throughput target.
 - Three slots with resident projections and 512/512 chunks reached 99.8
   aggregate decode tok/s and 736 prefill tok/s, just below both targets.
 
-These negative results are retained in `ledger.jsonl`; do not return to the
-failed resident/high-chunk arms without a memory or kernel change.
+These measurements are for the 2.5 bpw EXL3 target. They do not describe
+[FITQ 2.60 bpw](fitq.md), which uses a different projection path and chunk size.
 
 ## Verification
 
@@ -101,8 +108,5 @@ cargo build --locked --release -p ampweave --features native
 cargo test --locked -p ampweave --lib
 ```
 
-The final CPU suite passed 55 tests, with 10 ignored benchmark tests. The
-full receipt is `.work/runs/20261228-pipeline-3slot/receipt.json`. After the
-qualification run, the three reserved Qwen replicas were restored on ports
-8184, 8185 and 8198 and each returned HTTP 200 from `/readyz`.
-
+To check generation and speculation on an idle replica, run
+`python3 -B tools/ampweave/check_chat.py --port 8172 --model deepseek-v4.1-flash-1214-exl3-2p5 --drafts`.
