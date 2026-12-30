@@ -104,7 +104,12 @@ def make_view(base, old, new, manifest, output):
     if locations.keys() != original.keys() or not locations:
         raise ValueError("local and official MTP tensor indexes differ")
     tensors, changed = check_source(old, new, manifest, original)
-    seal = read((base / INDEX).resolve().parent / "verified.json")
+    # Published packs don't include the converter's local verification record.
+    seal = manifest.get("base_pack")
+    if seal is None:
+        seal = read((base / INDEX).resolve().parent / "verified.json")
+    elif sha(base / INDEX) != seal["index_sha256"]:
+        raise ValueError("the base pack index does not match the pinned release")
     if seal["source_revision"] != manifest["target_source_revision"]:
         raise ValueError("saved target revision does not match the draft update")
     hashes = {}
@@ -143,6 +148,8 @@ def make_view(base, old, new, manifest, output):
                 raise ValueError(f"draft index does not match the local shard: {name}")
             dst.chmod(0o440)
             hashes[name] = sha(dst)
+        if "expected_output_sha256" in manifest and hashes != manifest["expected_output_sha256"]:
+            raise ValueError("the updated draft shards differ from the benchmark pack")
         proof = {
             **manifest, "target_view": str(base), "target_index_sha256": sha(base / INDEX),
             "mtp_tensor_count": len(tensors), "updated_tensor_count": len(changed),

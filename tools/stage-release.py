@@ -23,7 +23,8 @@ TOOLS = (
     "benchmark_release.py",
     "benchmark_q8.py", "capture_moments.py", "check_chat.py", "check_long_render.py", "check_systemone.py", "fixture.py",
     "long_panel.py", "moments.py", "quality.py", "quality_exact.py",
-    "retrieval_panel.py", "smoke_native.py", "visible_decode.py",
+    "qwen4-k8-mtp.json", "refresh_qwen4_mtp.py", "retrieval_panel.py",
+    "smoke_native.py", "visible_decode.py",
 )
 FIXTURE = (
     "ampweave-layer-000.safetensors", "ampweave.json", "calibration.json",

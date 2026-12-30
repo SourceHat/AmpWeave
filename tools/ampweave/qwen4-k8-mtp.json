@@ -1,0 +1,41 @@
+{
+  "repo": "Qwen/Qwen4-35B-A3B",
+  "target_source_revision": "849378c8db0d4537b7c6731738147378729d8920",
+  "draft_revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+  "changed_weight_shards": {
+    "model-00031-of-00033.safetensors": {
+      "bytes": 3990681344,
+      "sha256": "666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3"
+    },
+    "model-00032-of-00033.safetensors": {
+      "bytes": 3983571640,
+      "sha256": "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24"
+    },
+    "model-00033-of-00033.safetensors": {
+      "bytes": 1775812056,
+      "sha256": "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e"
+    }
+  },
+  "base_pack": {
+    "repo": "SourceHat-Labs/Qwen4-35B-A3B-EXL3-8.68bpw",
+    "revision": "ca44807e9fedd6b958ef56049a2aaaf50dcd3312",
+    "source_revision": "849378c8db0d4537b7c6731738147378729d8920",
+    "index_sha256": "829d8c2d7e768da7f3b04c4f4ea520cef0775562cff3d4d042ab0c8aed72254c",
+    "weight_files": {
+      "native-model-00031-of-00033.safetensors": {
+        "sha256": "4bcaff1341a9a46c46778e96e300ce8266633ffca414f39d31373235cc13367b"
+      },
+      "native-model-00032-of-00033.safetensors": {
+        "sha256": "8b1e94aea5e9092801b0fa849c2d49bf81392c9afc783a76ba04667f459cd2ca"
+      },
+      "native-model-00033-of-00033.safetensors": {
+        "sha256": "f0a4425c3f49eeae2ef8c75f4f9b9be314281f179d9f09af378951cb9c7f8089"
+      }
+    }
+  },
+  "expected_output_sha256": {
+    "native-model-00031-of-00033.safetensors": "3f20b95b0ce483a48cd29f3b494f2bfe6746658c1cc7e65cb6eb1ba342b8d568",
+    "native-model-00032-of-00033.safetensors": "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24",
+    "native-model-00033-of-00033.safetensors": "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e"
+  }
+}
