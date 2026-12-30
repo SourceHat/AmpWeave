@@ -26,6 +26,11 @@ jobs:
       - run: cargo test --workspace --locked --offline
       - name: Check benchmark and evaluation tools
         run: python3 -B -m unittest discover -s tools/ampweave -p 'test_*.py'
+      - name: Verify release inventory and packaging guards
+        run: |
+          cargo metadata --format-version 1 --locked --offline --features ampweave/native > "$RUNNER_TEMP/ampweave-metadata.json"
+          python3 -B tools/release_sbom.py "$RUNNER_TEMP/ampweave-metadata.json" --check
+          python3 -B -m unittest discover -s tools -p 'test_stage_release.py'
       - run: cargo build --release --workspace --locked --offline
       - name: Verify synthetic checkpoint
         run: |
