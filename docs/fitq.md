@@ -1,9 +1,11 @@
 # DeepSeek V4.1 Flash 1214: FITQ 2.0
 
-The native text runner reads the Morrowmake 2.60 bpw checkpoint directly.
+The native runner reads the Morrowmake 2.60 bpw checkpoint directly.
 It uses the existing 1214 chat renderer, MLA cache, scheduler and DSpark
 verifier. It does not run model-repository code or convert the checkpoint
-to EXL3. The image encoder is outside this serving path.
+to EXL3. The example below uses the matching EXL3 snapshot twice: once
+for the DSpark weights and once for the dense BF16 image tower and
+aligner. The packed FITQ vision tensors alone do not provide this CPU path.
 
 ## Check before loading
 
@@ -15,7 +17,7 @@ files and all 54 shards together. Use a data volume for model and scratch.
 The tested configuration used the following inputs. Set the three
 directories to separate, empty locations with sufficient space. The
 EXL3 donor is a complete snapshot (183.7 GB); the loader opens the
-archive index even though it only uses the MTP layers. The optional
+archive index for MTP and, when enabled, vision. The optional
 original FP8 tables add 203.1 GB on NVMe.
 
 ```sh
@@ -34,13 +36,14 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
 
 If using the bundled fq6 tables instead, skip the third download and
 set `engram_dir="$model_dir"`. The measurements below used FP8 tables.
-Put the native binaries on `PATH` and check placement before serving:
+Put the native binaries on `PATH` and check the eight-slot ceiling before
+serving:
 
 ```sh
 ampweave inspect-deepseek --model-dir "$model_dir" --verify-fitq --dspark \
   --dspark-model-dir "$draft_dir" \
-  --max-context 524288 --kv-tokens 524288 --state-slots 4 --batch-rows 256 \
-  --workspace-mib 1536 --rank-budget-mib 65536 --rank-budget-mib 65536 \
+  --max-context 524288 --kv-tokens 1572864 --state-slots 11 --batch-rows 135 \
+  --workspace-mib 512 --rank-budget-mib 65536 --rank-budget-mib 65536 \
   --rank-budget-mib 65536
 ```
 
@@ -50,8 +53,10 @@ snapshot immutable after verification. Use `--manifest-only` instead of
 `--verify-fitq` for an estimate during transfer. That mode does not verify
 payloads. Each rank budget represents the entire available device in MiB;
 the planner subtracts the workspace allowance and charges cache mirrors,
-not just layers. Four state slots here mean one active request plus the
-existing exact-prefix retention rings, not four concurrent requests.
+not just layers. Eleven state slots allow eight active requests plus three
+prefix retention rings. The batch dimension allows 128 mixed prefill
+rows and seven other active requests. This estimate checks the floor;
+it does not measure the final shared pool or host RAM for vision.
 
 ## Serving
 
@@ -62,12 +67,14 @@ must be visible to the process in pipeline order. The host default is loopback.
 
 ```sh
 export CUDA_VISIBLE_DEVICES="GPU-first,GPU-second,GPU-third"
+export AMPWEAVE_KV_SLOT_THRESHOLDS=524288,1048576,1572864,2097153,2621441,3145729,3670017
 ampweave serve-deepseek --model-dir "$model_dir" --engram-dir "$engram_dir" \
-  --served-model-name deepseek-v4.1-flash-1214-fitq2-2p60 --prompt-1214 \
-  --max-context 524288 --kv-tokens 524288 --max-running 1 \
-  --auto-kv-slot-budget 500000 --workspace-mib 1536 \
+  --served-model-name deepseek-v4.1-flash-1214 --prompt-1214 \
+  --max-context 524288 --kv-tokens 1572864 --max-running 8 \
+  --auto-kv-slot-budget 1572864 --workspace-mib 512 \
   --idle-chunk 128 --mixed-chunk 128 --transport require-peer \
   --dspark --sampled-dspark --dspark-model-dir "$draft_dir" \
+  --vision --vision-model-dir "$draft_dir" \
   --host 127.0.0.1 --port 8000
 ```
 
@@ -75,19 +82,46 @@ After readiness, run the local smoke check on an idle endpoint:
 
 ```sh
 python3 -B tools/ampweave/check_chat.py --port 8000 \
-  --model deepseek-v4.1-flash-1214-fitq2-2p60 --drafts
+  --model deepseek-v4.1-flash-1214 --drafts
 ```
 
 Set `engram_dir` to a verified original 1214 FP8 table directory for
 higher-fidelity lookups, or to `model_dir` to read the bundled fq6 tables.
+The bundled path requires `packedrow` with `fq6` for both tables.
+A different FITQ snapshot can pass `--manifest-only` even if it uses
+`int8row` tables that this path cannot serve. The manifest check alone
+does not qualify a new quantization.
 Only the lookup tables change; projections and the tokenizer come from the
 FITQ checkpoint. The external directory must contain a matching index and
 both original weight/scale shards. No additional staging is performed.
 
-The service measures available memory after the selected weights and work
-buffers have been loaded. The KV argument is a floor; use the reported
-pool for actual capacity. Each FITQ matrix stays on one device. Pipeline
-ranks own contiguous layers, so the TP=1 restriction is respected.
+Each pipeline rank owns contiguous layers and keeps each FITQ matrix on
+one device. After loading the weights, draft and work buffers, the server
+measures free memory on each rank. The tightest rank sets the shared KV
+capacity. On the tested SM80 devices, the CUDA pool grew in 32 MiB blocks;
+the planner charges whole blocks and rechecks the workspace after allocation.
+
+`--kv-tokens` sets the shared minimum, while `--max-context` limits each
+request. Read the [live pool and slot count](serving.md#memory-and-concurrency)
+after readiness. If the minimum does not fit, check free memory on each
+device and reduce the shared floor and slot budget together. Keep enough
+space for your longest request, including generated tokens. For text only,
+remove `--vision` and `--vision-model-dir` with its value; keep the DSpark flags.
+
+For example, the [three-card serving run](qualification.md#fitq-with-automatic-kv-sizing)
+measured 1,957,120 shared positions. The thresholds admitted four requests
+under the eight-request ceiling. Three full 524,288-token reservations left
+384,256 positions. A fourth full reservation queued, while a shorter fourth
+request fit. This is a reservation test; the [concurrent retrievals](qualification.md#concurrent-long-prompts)
+report how many input tokens the model actually processed.
+
+With that automatic pool and CPU vision enabled, five timed text runs
+after warmup gave 352.85 prefill tokens/s at 4K and 343.96 at 16K.
+Single-request decode was 70.75 tokens/s. Four concurrent clients
+delivered 113.81 tokens/s in aggregate. See the
+[measurement details](qualification.md#fitq-with-automatic-kv-sizing)
+for latency and variability. The separate one-slot comparison against
+0.1.1 uses different memory settings.
 
 ### Multi-row verification
 
@@ -100,6 +134,22 @@ case. The regression panel exercised all 15 codebooks, partial tiles, grouped
 BF16 projections and mixed experts against golden vectors.
 
 With the matching donor loaded, the target verifies up to five proposals.
+Under sustained prefill, check the [draft counters](serving.md#speculative-decoding)
+over an interval with active decode traffic. A depth of five confirms that
+weights were loaded; only counter deltas show that the drafter ran.
+To measure decode while another prompt is loading, start an idle local
+server with at least two slots and the settings above:
+
+```sh
+python3 -B tools/ampweave/benchmark_overlap.py --port 8000 \
+  --model deepseek-v4.1-flash-1214 --repeats 5
+```
+
+Each trial counts from 1 to 20 while the other request runs prefill.
+The client cancels the long request at the end of the short stream.
+That cancellation adds one to the failed-request counter. A measurement
+is invalid if the long prompt finishes early or another client joins.
+
 Both greedy and seeded sampled checks require accepted proposals and a match
 against the same request with `"speculative_decoding": false`. To compare a
 server without the draft weights, omit `--dspark`, `--sampled-dspark` and
@@ -125,9 +175,26 @@ scales occupy 1.43 GiB of host memory. The scale cache has a 2 GiB
 aggregate cap; larger arrays fall back to positional reads. No full-table
 host allocation or separate Engram download is needed.
 
-## Measured checks
+### When a tool call keeps failing
 
-With the three-card recipe above, a 33,632-token uncached retrieval ran at
+A model can request the same tool again after the client rejects it. In a
+bounded test, some requests still retried with speculative decoding off.
+Matching the target's tokens does not guarantee the model will recover
+from a tool error.
+
+For custom tools in Responses, compare the returned `namespace`, `name`,
+and `call_id` with the tool definition and the client's dispatch log.
+Send the error as a `custom_tool_call_output` with that `call_id`. If the
+tool is unavailable, remove it from the next request and ask for an answer
+using existing evidence. Bound retries in the client. `max_output_tokens`
+limits a single response, not the number of requests an agent can make.
+
+## Historical measurements
+
+These measurements used one active text request on three cards, a
+524,288-token floor, `--auto-kv-slot-budget 500000` and
+`--workspace-mib 1536`. See the [qualification record](qualification.md)
+for the current release. A 33,632-token uncached retrieval ran at
 311.8 prefill tok/s. A separate long run retrieved the exact key from
 495,950 uncached tokens at 274.4 prefill tok/s. Both rates use prompt
 tokens divided by the server's prefill time.

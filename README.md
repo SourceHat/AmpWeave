@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASE.md"><img src="docs/assets/platform.svg" alt="v0.1.1 · CUDA 13.1 · Linux x86-64 · Apache 2.0" width="380"></a>
+  <a href="RELEASE.md"><img src="docs/assets/platform.svg" alt="v0.2.0 · CUDA 13.1 · Linux x86-64 · Apache 2.0" width="380"></a>
 </p>
 
 <p align="center">
@@ -22,8 +22,11 @@ It streams text and tool calls, validates structured JSON, and accepts
 ordered images on supported checkpoints. Paged KV, prefix reuse, and
 verified speculative decoding let multiple requests share the same GPUs.
 
-> **[What's new in 0.1.1](RELEASE.md)** · CPU vision by default, verified
-> FITQ drafting, and explicit errors for invalid structured output.
+**[Download Linux CUDA binaries](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.0/ampweave-0.2.0-linux-x86_64-cuda13.1.tar.gz)**
+ · [Source archive](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.0/ampweave-0.2.0-source.tar.gz)
+ · [Release notes](RELEASE.md)
+ · [Model recipes](docs/model-recipes.md)
+ · [Qualification](docs/qualification.md)
 
 ## Quick start
 
@@ -31,14 +34,44 @@ This example serves **Qwen4 35B K8** on one GPU with a 32K context,
 speculative decoding, and CPU vision. The [tested configuration](docs/model-support-matrix.md)
 used one 64 GiB SM80 card. The checkpoint is separate from the engine.
 
+### Install
+
+Use x86-64 Linux with glibc 2.39 or later, a compatible NVIDIA driver,
+and CUDA 13.1 cuBLAS (`libcublas.so.13` and `libcublasLt.so.13`).
+The hardware results are for SM80.
+Allow at least 82 GB for this checkpoint, in addition to the binary and
+any download cache. The CPU image encoder needs host memory and CPU time;
+the GPU still runs the language model.
+
+```sh
+release=https://github.com/SourceHat/AmpWeave/releases/download/v0.2.0
+archive=ampweave-0.2.0-linux-x86_64-cuda13.1.tar.gz
+curl -fLO "$release/$archive"
+curl -fLO "$release/SHA256SUMS"
+awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c - &&
+  tar -xzf "$archive"
+cd ampweave
+sha256sum --quiet -c SHA256SUMS
+export PATH="$PWD/bin:$PATH"
+export LD_LIBRARY_PATH="/usr/local/cuda-13.1/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ampweave --version
+ampweave doctor --build-only
+```
+
+Expect `ampweave 0.2.0` and `"native_build": true`. The build check does
+not allocate a GPU. Next, [download the checkpoint](#download-the-checkpoint).
+
 ### Build
+
+<details>
+<summary>Build the native server from the tagged source instead</summary>
 
 Use Linux x86-64, a CUDA 13.1 toolkit and compatible NVIDIA driver,
 CMake 3.24+, a CUDA-compatible C++ compiler, Git, and Rustup. The repository
 pins Rust 1.97.1.
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/SourceHat/AmpWeave.git
+git clone --branch v0.2.0 --depth 1 https://github.com/SourceHat/AmpWeave.git
 cd AmpWeave
 
 cargo run --release --locked -p ampweave-tools -- \
@@ -46,12 +79,15 @@ cargo run --release --locked -p ampweave-tools -- \
 cargo build --release --locked -p ampweave --features native
 
 export LD_LIBRARY_PATH="/usr/local/cuda-13.1/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-target/release/ampweave doctor --build-only
+export PATH="$PWD/target/release:$PATH"
+ampweave doctor --build-only
 ```
 
 Look for `"native_build": true`. This checks the build without allocating
 a GPU. For a nonstandard toolkit path or a container, see
 [build settings](docs/serving.md#build-settings) and [containers](docs/serving.md#containers).
+
+</details>
 
 ### Download the checkpoint
 
@@ -72,8 +108,8 @@ nvidia-smi -L
 ```sh
 GPU_UUID="GPU-your-device-uuid"
 
-target/release/ampweave serve-qwen4 \
-  --device "$GPU_UUID" --model-dir "$MODEL_DIR" \
+CUDA_VISIBLE_DEVICES="$GPU_UUID" ampweave serve-qwen4 \
+  --model-dir "$MODEL_DIR" \
   --served-model-name local-model \
   --mtp-depth 2 --int8-draft-head --int8-draft-experts --mixed-draft \
   --vision --vision-device cpu \
@@ -110,22 +146,22 @@ send `Authorization: Bearer ...` with each API call.
 
 ## Models
 
-These chat configurations passed the applicable API checks on NVIDIA SM80
-cards. Each supports text, streaming, tools, and JSON. The
-[hardware results](docs/model-support-matrix.md) list the GPU layout,
-context ceiling, and actual retrieval length for each configuration.
+Match the checkpoint to its loader. The [model recipes](docs/model-recipes.md)
+list the required files and switches. The [hardware results](docs/model-support-matrix.md)
+distinguish tested configurations from implementations awaiting qualification.
 
 | Model | Command | Draft method | Image input |
 | :--- | :--- | :--- | :--- |
 | Qwen4 35B K8 and Cyber-Frost EXL3 K6/K8 | `serve-qwen4` | MTP + lookup | Yes |
 | [GLM 5.3 Flash and Apex](docs/glm5-next.md) | `serve-glm5` | MTP | Yes |
 | [Inkling 2 Mini EXL3](docs/ampweave-v1.md) | `serve` | Prompt lookup | With tower |
-| Inkling 2 Mini GGUF Q3/Q4 | `serve-gguf` | Prompt lookup | No |
-| [DeepSeek 1214 EXL3](docs/deepseek-v41-performance.md) and [FITQ](docs/fitq.md) | `serve-deepseek` | DSpark5 | No |
-| [Mistral 5 Nano Balanced](docs/mistral5-native.md) | `serve-mistral5` | MTP | No |
-| HY4 Flash EXL3 4.875 and 8.0 | `serve-hy4` | DFly2 | No |
+| [Inkling 2 Mini GGUF Q3/Q4](docs/model-recipes.md#inkling-2-mini) | `serve-gguf` | Prompt lookup | Matching companion |
+| [DeepSeek 1214 EXL3](docs/deepseek-v41-performance.md) | `serve-deepseek` | DSpark5 | CPU |
+| [DeepSeek 1214 FITQ 2.60](docs/fitq.md) | `serve-deepseek` | DSpark5 | Dense companion |
+| [Mistral 5 Nano Balanced](docs/mistral5-native.md) | `serve-mistral5` | MTP | Appended projector |
+| [HY4 Flash EXL3 4.875 and 8.0](docs/model-recipes.md#hy4-flash-exl3) | `serve-hy4` | DFly2-B6 | No |
 
-**Other endpoints:** Clef and RLCD score decisions. Qwen Image and MiniMax
+**[Other endpoints](docs/decision-and-media.md):** Clef and RLCD score decisions. Qwen Image and MiniMax
 H3 Image generate and edit images. Wan 2.2 generates video from text or a
 first frame. Chat does not accept audio or video.
 
@@ -135,41 +171,95 @@ results for this release. Cyber-Frost NVFP4 uses external vLLM.
 
 ## Performance
 
+The main decode and prefill tables show 0.2.0 on SM80, using the same
+settings and prompts as the [0.1.1 controls](docs/qualification.md#comparison-with-011).
+Rates are median **tokens per second** across five runs after warmup.
+
 ### Decode
 
-Generated tokens per second after prefill. Aggregate rates sum all requests
-in the batch; a dash means the workload was not measured.
+Output after the first token. Aggregate rates include all concurrent
+clients, with the client count in parentheses.
 
-| Model | Single tok/s | Aggregate tok/s |
-| :--- | ---: | ---: |
-| [Qwen4 35B](docs/text-sampling.md) | **167.98** | **434.25** (4) |
-| [DeepSeek EXL3 2.5](docs/deepseek-v41-performance.md) | — | **106.5** (3) |
-| [DeepSeek FITQ 2.60](docs/fitq.md#measured-checks) | **59.1** | — |
-| [Nano FP16](docs/mistral5-native.md) | **57.08** | — |
-| [Nano FP8 K/V](docs/mistral5-native.md) | **57.57** | — |
+| Workload | Single | Aggregate |
+| --- | --- | --- |
+| Qwen4 K8 / 48 GiB | 52.90 | 77.30 (2) |
+| Qwen4 K8 / 64 GiB | 52.16 | 125.58 (4) |
+| Nano / FP16 | 56.03 | 52.94 (3) |
+| Nano / FP8 KV | 56.22 | 52.60 (4) |
+| DeepSeek / FITQ | 72.58 | - |
+| DeepSeek / EXL3 2.5 | 47.57 | 97.65 (3) |
+
+The matched FITQ benchmark uses one slot. The separate
+[multi-session recipe](docs/qualification.md#fitq-with-automatic-kv-sizing)
+served **113.81 tok/s across 4 clients**
+and 70.75 tok/s with one client on three 64 GiB GPUs.
+It used DSpark5, CPU vision and 1,957,120 shared KV positions.
+
+**HY4 Flash** roughly tripled its single-request decode rate
+with DFly2-B6. These [paired tests](docs/qualification.md#dfly2-b6-on-hy4)
+toggle drafting within 0.2.0 on 64 GiB cards. Both paths returned the
+same answer in every pair.
+
+| HY4 Flash | Target only | DFly2-B6 |
+| --- | --- | --- |
+| 4.875 bpw / 2 GPUs | 30.68 | 92.13 |
+| 8.0 bpw / 3 GPUs | 27.50 | 84.61 |
+
 
 ### Prefill
 
-Input tokens processed per second. Read the prompt lengths and rates
-from left to right in the same order.
+Uncached input tokens processed per second, grouped by prompt length.
 
-| Model | Prompt tokens | Prefill tok/s |
-| :--- | ---: | ---: |
-| Qwen4 35B | 4,101 / 16,389 | **5,248 / 4,962** |
-| DeepSeek EXL3 2.5 | 3 × 12,019 | **1,108** |
-| DeepSeek FITQ 2.60 | 33,632 / 495,950 | **311.8 / 274.4** |
-| Nano FP16 | 16K / 65K / 490K | **1,116 / 1,116 / 1,006** |
-| Nano FP8 K/V | 16K / 65K / 490K | **1,035 / 1,024 / 923** |
+| Workload | 4K input | 16K input |
+| --- | --- | --- |
+| Qwen4 K8 / 48 GiB | 2,158.14 | 2,111.42 |
+| Qwen4 K8 / 64 GiB | 1,688.92 | 1,636.70 |
+| Nano / FP16 | 1,091.50 | 1,055.15 |
+| Nano / FP8 KV | 1,011.95 | 968.95 |
+| DeepSeek / FITQ | 361.05 | 339.60 |
+| DeepSeek / EXL3 2.5 | 887.40 | 886.95 |
 
-The FITQ numbers come from the 0.1.1 checks. The others are historical
-tuning runs on SM80. DeepSeek uses V4.1 Flash 1214; Nano uses Mistral 5
-Nano Balanced with FP16 DSA. Qwen4 used cold prompts for prefill and a restored
-32K prefix for decode. DeepSeek EXL3 used three concurrent 192-token
-outputs. FITQ used one short greedy counting task. Nano used streaming
-decode at 200 W. Compare like workloads, not rows across models.
+The separate four-slot FITQ run processed 352.85 tok/s at 4K and 343.96 tok/s at 16K.
+
+Qwen4 was measured with CPU vision enabled. The historical Qwen4
+text-only experiments below used different kernels and larger prefill
+chunks. Use the matched version comparison to assess regressions.
+
+See the [0.1.1 comparison and variability](docs/qualification.md#matched-performance)
+for prompt lengths, time to first token, queue latency and acceptance
+rates. These short counting
+and key-retrieval benchmarks do not predict every workload. The slot
+counts from automatic sizing below come from separate runs.
+
+**While another request was loading a long prompt**, a 59-token
+FITQ response went from 27.84 s to
+2.15 s. Giving DSpark time between prompt chunks
+raised stream decode from 2.12 to
+34.96 tok/s. Concurrent prefill dropped from
+271 to 179 tok/s during that interval.
+This [five-run contention test](docs/qualification.md#fitq-under-continuous-prefill)
+compares two builds from the 0.2.0 cycle, separately from the 0.1.1 comparisons.
+
+![Single stream and aggregate decode in tokens per second, with client counts in parentheses. Each panel has its own zero-based scale.](docs/assets/decode.svg)
 
 <details>
-<summary><strong>How we hill-climbed kernel and scheduler performance</strong></summary>
+<summary><strong>Uncached prefill at 4K and 16K</strong></summary>
+
+![Uncached prefill in input tokens per second. Each panel has its own zero-based scale.](docs/assets/prefill.svg)
+
+</details>
+
+To reproduce the short benchmark, use a dedicated idle server, a fresh
+client process and the same checkpoint. Set the width to the number of
+clients to run together, up to the server's active limit:
+
+```sh
+python3 -B tools/ampweave/benchmark_release.py --model local-model \
+  --url http://127.0.0.1:8000 --width 1 --repeats 5
+```
+
+<details>
+<summary><strong>Historical experiments: how we hill-climbed kernel and scheduler performance</strong></summary>
 
 Optimization used paired A/B brackets with the checkpoint, GPU placement,
 driver, CUDA build, prompt, seed, cache geometry, and request schedule held
@@ -205,30 +295,42 @@ arms met the parity gate, so the production dispatch stayed unchanged.
 
 ## KV capacity
 
-The context limit applies to **one request**, including generated tokens.
-Active requests share a pool on each replica. Compare bars within each
-pair; the two models use different scales.
+The request limit includes input **and** generated tokens. A replica
+shares its KV pool across active requests. A slot can accept a shorter
+request when another full context would have to queue. The numbers below
+come from automatic sizing on dedicated cards. See the [largest verified
+inputs](docs/model-support-matrix.md#qualified-chat-paths) and read the
+live metrics before setting your own limits.
 
-![Shared KV tokens: Qwen4 K8 on 48 GiB, 359,680 with CUDA vision and 706,048 with CPU vision. Nano Balanced on 64 GiB, 1,339,904 with FP16 KV and 2,229,760 with FP8 KV.](docs/assets/kv-capacity.svg)
+| Configuration | Shared KV tokens | Slots |
+| --- | --- | --- |
+| Qwen4 K8, CUDA vision (48 GiB) | 345,344 | 1 |
+| Qwen4 K8, CPU vision (48 GiB) | 691,456 | 2 |
+| Qwen4 K8, CPU vision (64 GiB) | 1,947,904 | 4 |
+| Cyber-Frost EXL3 K6 | 1,287,424 | 3 |
+| DeepSeek 1214 FITQ 2.60 | 1,957,120 | 4 |
+| DeepSeek 1214 EXL3 2.5 | 4,488,192 | 8 |
+| Nano Balanced, FP16 | 1,431,040 | 3 |
+| Nano Balanced, FP8 KV | 2,398,976 | 5 |
 
-- **Qwen4 K8:** CPU vision is the default when images are enabled. On a
-  48 GiB card it raised the pool from 359,680 to 706,048 tokens. For
-  [lower image latency](docs/serving.md#image-input), use `--vision-device cuda`.
-- **Nano Balanced:** on one 64 GiB card, FP16 held 1,339,904 tokens.
-  FP8 K/V with FP16 DSA held 2,229,760 and handled four prompts near 497,500
-  tokens plus a shorter fifth request in the [capacity test](docs/mistral5-native.md#shared-pool-and-overload).
-- **DeepSeek EXL3 2.5:** three peer-connected 64 GiB cards provided
-  1,572,864 shared KV positions, enough for three 524,288-token slots.
-  The [FITQ 2.60 configuration](docs/fitq.md) uses a different layout.
+![Shared KV positions for Qwen4 with CUDA and CPU vision, and for Nano with FP16 and FP8 KV. Each pair has its own zero-based scale.](docs/assets/kv-capacity.svg)
+
+On a 48 GiB Qwen4 K8 card, the CPU encoder provided **2.00x the shared KV**
+of the CUDA encoder. A first image took 3.31 seconds on CPU and
+0.22 seconds on CUDA. Choose [CPU or CUDA vision](docs/serving.md#image-input)
+according to the workload. [Nano](docs/mistral5-native.md) keeps the DSA
+index in FP16 in both modes. [DeepSeek](docs/model-recipes.md#deepseek-v41-flash-1214)
+uses a separate memory budget for each pipeline rank.
 
 ## API guide
 
-| Task | Endpoint | Guide |
-| :--- | :--- | :--- |
-| Discover capabilities | `GET /v1/models` | [Model commands](docs/serving.md#model-commands) |
-| Chat, stream, or call tools | `POST /v1/chat/completions` | [Image input](docs/serving.md#image-input) |
-| Continue a conversation | `POST /v1/responses` | [Stateless requests](docs/serving.md#api) |
-| Check readiness or capacity | `GET /readyz` and `GET /metrics` | [Memory and concurrency](docs/serving.md#memory-and-concurrency) |
+| Task | Endpoint |
+| :--- | :--- |
+| [Discover models](docs/serving.md#model-commands) | `GET /v1/models` |
+| [Chat with text or images](docs/serving.md#image-input) | `POST /v1/chat/completions` |
+| [Continue a conversation](docs/serving.md#api) | `POST /v1/responses` |
+| [Check readiness](docs/serving.md#api) | `GET /readyz` |
+| [Read KV capacity](docs/serving.md#memory-and-concurrency) | `GET /metrics` |
 
 Use `response_format` in Chat Completions or `text.format` in Responses.
 The server validates generated JSON. Invalid output returns HTTP 422 or a
@@ -253,8 +355,9 @@ cargo test --workspace --locked --offline
 python3 -B -m unittest discover -s tools/ampweave -p 'test_*.py'
 ```
 
-See [release notes](RELEASE.md), [acceptance checks](docs/open-source-release-plan.md)
-and the [container instructions](docs/serving.md#containers).
+See [release notes](RELEASE.md), [acceptance checks](docs/open-source-release-plan.md),
+[containers](docs/serving.md#containers), [contributing](CONTRIBUTING.md)
+and [security reporting](SECURITY.md).
 
 ## License
 

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="380" height="26" viewBox="0 0 380 26" role="img" aria-labelledby="title">
-  <title id="title">AmpWeave 0.1.1, CUDA 13.1, Linux x86-64, Apache 2.0</title>
+  <title id="title">AmpWeave 0.2.0, CUDA 13.1, Linux x86-64, Apache 2.0</title>
   <g fill="#183741">
     <rect width="77" height="26" rx="6" fill="#0a695a"/>
     <rect x="84" width="89" height="26" rx="6"/>
@@ -8,7 +8,7 @@
   </g>
   <circle cx="15" cy="13" r="4" fill="#55efd3"/>
   <g font-family="DejaVu Sans, sans-serif" fill="#fff" font-size="12" font-weight="bold" text-anchor="middle">
-    <text x="45" y="17.5">v0.1.1</text>
+    <text x="45" y="17.5">v0.2.0</text>
     <text x="128.5" y="17.5">CUDA 13.1</text>
     <text x="230" y="17.5">Linux x86-64</text>
     <text x="333.5" y="17.5">Apache 2.0</text>

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="970" viewBox="0 0 1024 970" role="img" aria-labelledby="title desc">
+<title id="title">Uncached prefill, tokens/s</title>
+<desc id="desc">4K prompt: Qwen4 48 GiB 2,158, Qwen4 64 GiB 1,689, Nano / FP16 1,092, Nano / FP8 KV 1,012, DS FITQ 361, DS EXL3 2.5 887; 16K prompt: Qwen4 48 GiB 2,111, Qwen4 64 GiB 1,637, Nano / FP16 1,055, Nano / FP8 KV 969, DS FITQ 340, DS EXL3 2.5 887. Each group starts at zero and uses its own scale.</desc>
+<rect x="1" y="1" width="1022" height="968" rx="22" stroke="#c5dad7" stroke-width="2" fill="#eff7f6"/>
+<g fill="#12333b" font-family="DejaVu Sans, sans-serif">
+<text x="32" y="56" font-size="34" font-weight="bold">Uncached prefill, tokens/s</text>
+<text x="990" y="55" font-size="24" text-anchor="end" fill="#07765f" font-weight="bold">v0.2.0</text>
+<path d="M32 82H992" stroke="#b4d1d0" stroke-width="2"/>
+<text x="32" y="122" font-size="28" font-weight="bold">4K prompt</text>
+<text x="32" y="174" font-size="25">Qwen4 48 GiB</text>
+<rect x="350" y="152" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="152" width="438.00" height="25" fill="#327697" rx="4"/>
+<text x="990" y="174" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">2,158</text>
+<text x="32" y="231" font-size="25">Qwen4 64 GiB</text>
+<rect x="350" y="209" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="209" width="342.77" height="25" fill="#327697" rx="4"/>
+<text x="990" y="231" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">1,689</text>
+<text x="32" y="288" font-size="25">Nano / FP16</text>
+<rect x="350" y="266" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="266" width="221.52" height="25" fill="#327697" rx="4"/>
+<text x="990" y="288" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">1,092</text>
+<text x="32" y="345" font-size="25">Nano / FP8 KV</text>
+<rect x="350" y="323" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="323" width="205.38" height="25" fill="#327697" rx="4"/>
+<text x="990" y="345" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">1,012</text>
+<text x="32" y="402" font-size="25">DS FITQ</text>
+<rect x="350" y="380" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="380" width="73.28" height="25" fill="#327697" rx="4"/>
+<text x="990" y="402" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">361</text>
+<text x="32" y="459" font-size="25">DS EXL3 2.5</text>
+<rect x="350" y="437" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="437" width="180.10" height="25" fill="#327697" rx="4"/>
+<text x="990" y="459" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">887</text>
+<path d="M32 509H992" stroke="#b4d1d0" stroke-width="2"/>
+<text x="32" y="549" font-size="28" font-weight="bold">16K prompt</text>
+<text x="32" y="601" font-size="25">Qwen4 48 GiB</text>
+<rect x="350" y="579" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="579" width="438.00" height="25" fill="#087963" rx="4"/>
+<text x="990" y="601" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">2,111</text>
+<text x="32" y="658" font-size="25">Qwen4 64 GiB</text>
+<rect x="350" y="636" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="636" width="339.52" height="25" fill="#087963" rx="4"/>
+<text x="990" y="658" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">1,637</text>
+<text x="32" y="715" font-size="25">Nano / FP16</text>
+<rect x="350" y="693" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="693" width="218.88" height="25" fill="#087963" rx="4"/>
+<text x="990" y="715" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">1,055</text>
+<text x="32" y="772" font-size="25">Nano / FP8 KV</text>
+<rect x="350" y="750" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="750" width="201.00" height="25" fill="#087963" rx="4"/>
+<text x="990" y="772" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">969</text>
+<text x="32" y="829" font-size="25">DS FITQ</text>
+<rect x="350" y="807" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="807" width="70.45" height="25" fill="#087963" rx="4"/>
+<text x="990" y="829" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">340</text>
+<text x="32" y="886" font-size="25">DS EXL3 2.5</text>
+<rect x="350" y="864" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="864" width="183.99" height="25" fill="#087963" rx="4"/>
+<text x="990" y="886" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">887</text>
+</g></svg>

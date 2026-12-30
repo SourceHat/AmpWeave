@@ -1,4 +1,9 @@
-# Inkling measurements
+# Historical Inkling measurements
+
+These experiments predate 0.2.0 and used target-only decoding. For
+the release measurements with prompt lookup and CPU vision enabled,
+see the [qualification report](qualification.md#long-context-prefill)
+and [serving recipes](model-recipes.md#inkling-2-mini).
 
 These runs compare the 28.60 GB AmpWeave v1 Inkling Derisked checkpoint
 with the verified 8.29 bpw EXL3 control from the same source revision.

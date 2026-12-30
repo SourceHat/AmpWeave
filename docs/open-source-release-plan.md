@@ -5,34 +5,49 @@ A backend is qualified for the listed checkpoint, precision, card layout
 and test scope. A command appearing in `--help`, a successful file inspection
 or a passing synthetic kernel test is insufficient by itself.
 
-## 0.1.1 results
+## Reading the 0.2.0 results
 
-- The clean workspace passed formatting, strict CPU Clippy, 208 Rust tests
-  and 18 Python tests. The default Rust run skipped 18 explicit benchmarks
-  or tests requiring local checkpoints. The native build was checked with
-  CUDA 13.1. The hardware runs used SM80; compiling a kernel for another
-  architecture does not qualify it there.
-- Across the release candidates, 35 native launches passed 786 checks.
-  These include repeated configurations, precision variants, and a CPU
-  versus CUDA vision comparison. They are not 35 distinct architectures.
-  Each run recorded its executable digest, checkpoint identity, actual
-  placement, readiness, API results and owner shutdown. The final build
-  reran the affected Inkling paths, FITQ, the public Qwen4 quick start
-  and the three-card HY4 variant. Earlier results are not presented as
-  reruns of every model on the final binary.
-- Every qualified chat configuration accepted speculative tokens in both
-  greedy and sampled requests. The same prompts were run with drafting
-  disabled. The checks require exact visible answers, not just HTTP 200.
-  Decision, image generation and video generation endpoints use different
-  checks; they are not autoregressive chat services.
-- Only the two main Nano cache configurations had hour-long mixed-load
-  checks. API results and bounded retrieval do not certify arbitrary
-  prompts, peak concurrency, model quality or a public service SLO.
+Start with the [qualification report](qualification.md). Match its server
+SHA-256 to `sha256sum bin/ampweave` in the extracted distribution. The
+release manifest records the source commit, binary digests, build targets
+and runtime dependencies. A compiled CUDA target is not a hardware result.
+The report covers SM80. It separates automatic capacity measurements from
+short comparisons with 0.1.1 at matched settings.
+
+| Evidence | What to compare |
+| --- | --- |
+| [Chat](model-support-matrix.md#qualified-chat-paths) | Checkpoint, GPU count and memory, draft mode, request limit, shared KV, active slots and largest successful retrieval |
+| [Images](qualification.md#image-input) | Encoder placement, first and repeated image requests, and overlapping text |
+| [Mixed traffic](qualification.md#mixed-traffic) | Elapsed time and completed cases for each long run; a case can include multiple requests |
+| [Throughput](qualification.md#matched-performance) | Actual prompt lengths, batch width, power cap, median and variability; compare versions within a row |
+| [Decisions and media](model-support-matrix.md#other-endpoints) | Score repeatability, input handling and generated file validity, rather than chat token rates |
+
+## Acceptance rules
+
+1. Check the locked CPU workspace, Python tools, formatting and strict
+   Clippy. Build the native commands, then run the applicable opt-in CUDA
+   and checkpoint checks. The default CPU test run excludes hardware tests.
+2. Match each launch to its executable, checkpoint and devices. Require
+   readiness, correct API responses, cancellation recovery, and clean
+   shutdown. Reject nonfinite results, CUDA errors, out-of-memory failures,
+   stale pages and answers leaking across requests. A changed executable
+   requires fresh evidence for the affected paths.
+3. Compare controlled greedy and seeded sampled answers with speculation
+   on and off. Require accepted proposals. Use isolated cache namespaces
+   for uncached benchmarks and change exactly one image in cache tests.
+   Recheck throughput losses above 5% and latency increases above 10%.
+4. Build the archives twice and compare their bytes. Verify the source
+   tree, binary identities, library requirements, notices, SPDX inventory
+   and synthetic fixture. Test the downloaded binary with the
+   [quick start](../README.md#quick-start) on hardware.
+
+The tests exercise specific checkpoints and bounded inputs. They do not
+certify answer quality on other prompts or guarantee a latency target.
 
 ## Reproduce
 
 Use the [locked build](../README.md#build) and
-[CPU checks](../README.md#verification-and-release). For a native run,
+[CPU checks](../CONTRIBUTING.md#run-the-cpu-checks). For a native run,
 record command arguments, toolchain, model revision and hardware. Use
 an idle endpoint and the [portable smoke check](serving.md#local-check)
 before a workload-specific test. For GPU examples that require an

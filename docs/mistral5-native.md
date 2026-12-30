@@ -7,24 +7,34 @@ a matching external tokenizer. Build the native backend first (see the
 
 Use the [Balanced GGUF](https://huggingface.co/antirez/mistral-5-nano-gguf/tree/f945e289c70ea361978573377000f3b740b55923)
 named `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-Q2_K.gguf`. Set
-`MODEL_FILE` to that file and `GPU_UUID` to the selected device.
+`MODEL_FILE` to that file and `GPU_UUID` to the selected device. For
+one dedicated 64 GiB SM80 card with CPU vision, MTP and automatic
+KV sizing, start with:
 
 ```sh
+export AMPWEAVE_KV_SLOT_THRESHOLDS=524288,1048576,1572864,2097153,2621441,3145729,3670017
 AMPWEAVE_Q8_FAST=1 AMPWEAVE_MISTRAL_BATCH=1 ampweave serve-mistral5 \
   --model-file "$MODEL_FILE" --device "$GPU_UUID" \
-  --mtp --max-context 524288 --request-context 500000 --kv-tokens 1339904 --max-running 3 \
+  --mtp --vision --max-context 524288 --request-context 500000 \
+  --kv-tokens 524288 --auto-kv-reserve-mib 2048 --max-running 8 \
   --cache-mode f16 --served-model-name mistral-5-nano \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8000
 ```
 
-For FP8 use `--cache-mode fp8-kv-fp16-dsa --kv-tokens 2229760 --max-running 5`.
-These are examples for the mixed Q8_0/MXFP4/Q2_K Nano artifact, not automatic
-memory sizing. The KV budget is shared, in multiples of 256 tokens. The two
-examples admit three and five concurrent requests respectively, with room for
-two and four full 500,000-token requests by token budget. The 524,288-token
-internal allocation is separate from the public prompt-plus-generation cap. Shorter requests can
-share the remaining pages. Actual capacity also depends on weight, recurrent
-state, workspace and retained-prefix memory.
+For FP8 change only `--cache-mode` to `fp8-kv-fp16-dsa`. The pool is
+shared, in multiples of 256 tokens. The engine deducts scratch, recurrent
+state and cache growth before applying the additional reserve. Check
+[live capacity and admission tiers](serving.md#memory-and-concurrency)
+after switching modes. The 524,288-token internal ceiling is separate from
+the 500,000-token public prompt-plus-generation cap.
+
+For text only, omit `--vision`. The Balanced file includes
+a second GGUF directory with a BF16 Pixtral tower. AmpWeave reads the
+projections on demand and runs them on CPU (`--vision-threads 4` by
+default). The decoder receives the merged rows; the tokenizer supplies
+the row separators and final image marker. All of those positions count
+toward the 4,096-token image budget and the request context. A text-only
+GGUF cannot be used with this option.
 
 `ampweave inspect-mistral5 --file "$MODEL_FILE"` reports the model shape,
 tensor inventory and auxiliary tensors. For the memory estimator, use
@@ -84,17 +94,44 @@ The folded adapter projects on the GPU and updates the third residual stream
 before block 1. `--nemosand-mode shuffled-hash` is the control for the default
 `true-hash`; use `--nemosand-seed` for reproducibility. Run
 `inspect-nemo-sand --meta PATH --token-map PATH --engram PATH --slot 0`
-to inspect row IDs without running inference. The adapter does not enable
-vision. Its performance and quality must be evaluated separately.
+to inspect row IDs without running inference. Vision uses the separate
+`--vision` switch and the image tower in the Balanced file.
 
-## Shared pool and overload
+NemoSand adds substantial prefill cost. On the same 32,087-token uncached
+retrieval, FP16 ran at 47.0 tokens/s with the adapter and 1,021.8 without
+it. FP8 ran at 44.7 and 978.0 tokens/s, respectively. All four requests
+returned the expected key. These are [individual observations](qualification.md#long-context-prefill)
+with shared host storage, not a quality comparison. The tests do not
+establish an answer-quality benefit.
+
+## Automatic sizing in 0.2.0
+
+On dedicated 64 GiB SM80 cards, the Balanced recipe with CPU vision and
+MTP produced these [measured pools](qualification.md#shared-kv-and-request-limits).
+Both runs retrieved the correct key from 494,615 uncached input tokens.
+
+| Cache | Shared KV tokens | Active slots | Full 500K reservations | Long prefill (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| FP16 | 1,431,040 | 3 | 2 | 888.0 |
+| FP8 K/V, FP16 DSA | 2,398,976 | 5 | 4 | 849.0 |
+
+These rates are single long-prompt observations. The reservation check
+tested admission and queuing. In a separate test, each mode retrieved
+three independent keys concurrently from 130,439, 130,404 and 130,386
+input tokens. A slot can admit a shorter request even when another full
+500K reservation has to wait. Check the live pool before assigning work.
+
+## Historical shared pool and overload checks
 
 The Balanced GGUF used here has SHA-256
 `e935991be58f1984d767266063a83bf953249ddfc07d1a5d473ca23afb7dd42a`.
 Neither configuration needs an external drafter or an Engram table. If
 using NemoSand, keep the optional table on NVMe.
 
-The checks below used the public 500,000-token cap and enabled MTP. Each
+The checks below used fixed pools, the public 500,000-token cap and MTP.
+To reproduce the sizing, omit `--auto-kv-reserve-mib` and its value and
+use the table's `--kv-tokens` and `--max-running` values. See the
+[qualification record](qualification.md) for current release evidence. Each
 mode ran for one hour including the capacity test. Long prompts contained
 497,513 to 497,515 tokens. The remaining slot took a much smaller request;
 a further arrival queued and completed once capacity became available.

@@ -1,7 +1,9 @@
 # Serving with AmpWeave
 
 Start with the [README quick start](../README.md#quick-start) to build the
-native server and serve a local checkpoint.
+native server and serve a local checkpoint. See the
+[model recipes](model-recipes.md) for checkpoint revisions, companion
+weights, device layouts and launch commands.
 
 ## Build settings
 
@@ -23,16 +25,28 @@ AmpWeave serves these endpoints on its native text servers:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/models` | List served model names. |
+| `GET /v1/models` | List served names, aliases, request limits and capabilities. |
 | `POST /v1/chat/completions` | Chat with JSON or server-sent events. |
 | `POST /v1/responses` | Stateless Responses with JSON or server-sent events. |
+| `POST /v1/completions` | Complete a pre-rendered text prompt. |
+| `GET /healthz` | Check that the HTTP process is responding, even while loading. |
+| `GET /health` | JSON state: `loading` with startup progress, `ready` or `stopped`. |
 | `GET /readyz` | Returns HTTP 200 once the model is ready to serve. |
 | `GET /metrics` | Prometheus metrics for requests, queue depth, tokens, and KV pages. |
 
 Set `"stream": true` for server-sent events. Responses clients should set
 `"store": false` and send prior input and output items on each turn. For
 a function tool call, send a `function_call_output` item with the original
-`call_id`.
+`call_id`. For a free-form custom tool, replay the `custom_tool_call` and
+return a `custom_tool_call_output` with that same ID. Keep `namespace` and
+`name` separate if the tool belongs to a namespace. The item `id` identifies
+a stream item; it is not the ID used to match a result to its call.
+
+If a client reports an unknown tool, compare the declaration with the
+completed output item at each hop. Check the type, namespace and name before
+retrying. A client that cannot dispatch a tool should remove the unavailable
+declaration from the next request or end the turn with an actionable error.
+Replaying the same rejection indefinitely can consume the context window.
 
 Native image servers use `POST /v1/images/generations` and
 `POST /v1/images/edits`. The video server accepts `POST /v1/videos`;
@@ -43,15 +57,20 @@ Clef and SourceHat RLCD are SystemOne decision checkpoints rather than chat
 models. Their native API is `POST /v1/systemone` with a JSON `state` and
 non-empty `questions` object. They intentionally return 404 for
 `/v1/chat/completions`; use `/v1/models`, `/readyz`, and `/metrics` for the
-standard service checks.
+standard service checks. The [decision and media recipes](decision-and-media.md)
+give the required weight files, launch arguments and sample requests.
 
 The quick start binds to `127.0.0.1`. To accept requests from another
 machine, set `AMPWEAVE_API_TOKEN` in the server environment, bind it to the
 desired interface, and authenticate API calls with an
 `Authorization: Bearer ...` header.
 
-On the chat servers, check `/v1/models` for `text`, `tools`, `json_object`,
-`json_schema`, `image`, `vision_device`, `video` and `audio` capabilities.
+On the chat servers, check `data[].max_model_len` and `data[].capabilities`
+in `/v1/models` after readiness. Capabilities include `text`, `tools`,
+`json_object`, `json_schema`, `image`, `vision_device`, `video` and `audio`.
+Aliases have a `root` naming the primary model. A model listing can be
+available before the worker is ready. With a token set, send the bearer
+header on `/metrics` and `/v1/*`; the health and readiness probes are public.
 The [support matrix](model-support-matrix.md) lists the paths exercised on
 real hardware. Code paths without matching weights are identified separately.
 
@@ -93,6 +112,15 @@ Monitor `ampweave_draft_proposed_tokens_total` and
 `ampweave_draft_depth_tokens` describes the configured maximum. A request
 can propose fewer tokens at a page boundary, near its output limit or when
 a lookup has no match. Accepted counts alone do not measure speedup.
+
+DSpark verifies proposals on decode-only turns. Previously a continuous
+stream of long prompts could put prefill rows in every batch and keep
+the proposal counter at zero. When both types of work are ready, the
+server now gives eligible decoders time between prompt chunks. The time
+budget is the previous mixed forward's duration, capped at 500 ms. A
+forward already dispatched can finish. This keeps both queues moving;
+the tradeoff is less prompt throughput while streams are decoding.
+Compare counter deltas under the same request mix, including prefill.
 
 ## Model commands
 
@@ -161,6 +189,28 @@ reminder neither disables tools nor truncates generation.
 that pool; the number of slots does not guarantee that all can reach the
 full context limit at the same time.
 
+With automatic sizing, `--kv-tokens` is a floor. After startup, read
+`ampweave_kv_budget_tokens`, `ampweave_max_running_requests`, and
+`ampweave_context_limit_tokens` from `/metrics` for the shared pool,
+admitted slots, and per-request limit. Automatic modes are opt-in:
+
+| Server | Sizing option |
+| --- | --- |
+| DeepSeek 1214 | `--auto-kv-slot-budget` equal to the token floor for multiple slots; `--workspace-mib` reserves headroom per rank |
+| GLM5 | `--auto-kv` searches for the largest fitting partition under each rank's memory limit |
+| Inkling EXL3 and GGUF, Qwen4 MoE | `--gpu-memory-utilization` sets the device memory fraction |
+| Mistral 5 Nano | `--auto-kv-reserve-mib` leaves additional headroom after accounting for weights, state, scratch and growth |
+
+To limit admission by measured capacity, set `AMPWEAVE_KV_SLOT_THRESHOLDS`
+to ascending comma-separated token counts. Each reached threshold adds one
+slot to the initial one, up to the backend's allocated slot count. For example,
+`524288,1048576,1572864,2097153,2621441,3145729,3670017` with
+`--max-running 8` uses blocks of 524,288 shared tokens. It admits one
+request below one block, then two, three and four at one, two and three
+blocks. Slots five through eight open strictly above four, five, six and
+seven blocks, respectively. Omit the variable
+to keep the original admission limit.
+
 For Qwen4 MoE, `--gpu-memory-utilization` lets the server fill the available
 budget after loading weights and workspace. In this mode, `--kv-tokens`
 sets the minimum pool. Set `--mtp-depth` when the checkpoint includes a
@@ -188,30 +238,42 @@ Enable the checkpoint's image encoder with `--vision` on `serve-qwen4`,
 experimental SenseNova Loop packs see [hybrid vision](qwen-hybrid.md).
 These switches do not add a vision tower to a text-only checkpoint.
 
+For DeepSeek 1214, use `--prompt-1214 --vision`. If the target uses packed
+FITQ vision matrices, pass `--vision-model-dir` pointing to a matching
+1214 checkpoint with a dense BF16 tower and aligner. Inkling `serve-gguf`
+can likewise use `--vision-model-dir` with its matching Inkling companion.
+Mistral 5 Nano Balanced uses `serve-mistral5 --vision` with the embedded
+Pixtral encoder. These three paths encode images on the host only. Model listings include
+`supports_vision` for both the primary name and aliases.
+
 Once enabled, the encoder runs on **CPU by default**. The host keeps the
 image weights, runs one projection job at a time with `--vision-threads 4`
 (range 1 to 64), then hands the merged embeddings to the CUDA decoder.
 Allow host RAM for expanded weights and scratch buffers. This saves VRAM
 for KV; it does not move text inference to the CPU. To prioritize image
-latency, restart with `--vision-device cuda` and recheck the available pool.
+latency on servers that offer a CUDA tower, use `--vision-device cuda` and recheck the available pool.
 Confirm `capabilities.image` and `capabilities.vision_device` in `/v1/models`.
 
-For example, on the same 48 GiB SM80 card with Qwen4 K8 and two slots:
+On Qwen4, enabling vision also changes the decoder preset. The automatic
+SM80 text-only kernel selection and larger prefill chunks are disabled
+even when the encoder runs on CPU. For a capacity comparison, keep
+`--vision` enabled in both runs and change only `--vision-device`.
+For a text-only benchmark, omit both flags and report that separately.
 
-| Vision device | Shared KV tokens | Two images, first order | Reversed order, streamed |
-| --- | ---: | ---: | ---: |
-| CPU | 706,048 | 3.62 s | 4.63 s |
-| CUDA | 359,680 | 0.30 s | 0.38 s |
+Compare both modes on the same idle card. After each restart, record the
+live KV budget and slot count, then time the first image and a repeat.
+Also send a short text request while a larger image is being processed.
+The [qualification report](qualification.md#image-input) lists the full
+request timings, measured separately from the short text benchmark.
+CPU contention, image dimensions and available device memory all affect
+the tradeoff.
 
-These are individual end-to-end requests with two synthetic color images,
-not encoder microbenchmarks or latency guarantees. Contention matters:
-another CPU run took 10.65 and 23.01 seconds. The 64 GiB CPU-vision run
-had 1,961,216 shared KV tokens, four slots and a 1,048,576-token request
-limit.
-
-Use inline PNG or JPEG content. The order of the parts matters; the prefix
-cache includes image identity. Chat accepts `image_url` and Responses accepts
-`input_image`. For a small PNG on Linux, send:
+Use inline PNG or JPEG data URLs. The server does not fetch remote images.
+The prefix cache keys include image bytes, position and layout, so a
+different image or order cannot reuse the old image state. CPU projection
+happens before the decoder looks up the prefix: even a cache hit can incur
+CPU work. For a small PNG on Linux and a loopback server without a token,
+send:
 
 ```sh
 image=$(base64 -w0 image.png)
@@ -224,9 +286,43 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 JSON
 ```
 
-Malformed or oversized image parts are rejected. Text-only chat servers
+The Responses API uses a string for `image_url` rather than the nested
+Chat object. With the same `image` variable:
+
+```sh
+curl -fsS http://127.0.0.1:8000/v1/responses \
+  -H 'Content-Type: application/json' --data-binary @- <<JSON
+{"model":"local-model","store":false,"max_output_tokens":256,
+ "input":[{"role":"user","content":[
+  {"type":"input_text","text":"What is shown in this image?"},
+  {"type":"input_image","image_url":"data:image/png;base64,$image"}
+]}]}
+JSON
+```
+
+Images consume prompt positions. DeepSeek 1214 allows up to 1,024 image
+positions per image and 2,048 in total. Inkling allows 2,048 in total.
+Nano allows 4,096, including row separators and end markers. Qwen and
+GLM use the checkpoint's processor limits. Text and output still need room
+in the request context. Malformed or oversized image parts are rejected.
+Text-only chat servers
 reject image input; audio and video chat parts return HTTP 400. Use
 `serve-wan` to generate video from text or a first frame.
+
+### CPU vision load
+
+Each server processes one CPU image request at a time, with up to three
+more waiting. Image requests use separate permits from the four text
+tokenization workers. Disconnecting a client cancels pending work; an
+active encoder checks for cancellation between layers and images.
+
+| Metric | Interpretation |
+| --- | --- |
+| `ampweave_cpu_vision_inflight` | Requests encoding images or waiting for the CPU encoder |
+| `ampweave_cpu_vision_images_total` | Images successfully projected on CPU |
+| `ampweave_cpu_vision_us_total` | Cumulative CPU projection time in microseconds, excluding the wait |
+| `ampweave_cpu_vision_failures_total` | CPU encoder or prompt worker faults, excluding ordinary input errors |
+| `ampweave_encoded_images_total` | Images prepared by the decoder after prefix filtering |
 
 ## Structured output
 
@@ -276,15 +372,27 @@ NVMe. The two tables are read ahead using the preceding tokens; they do
 not need to fit in GPU memory. `--transport require-peer` requires every
 planned GPU link to support peer access, including the draft link.
 
-With `--auto-kv-slot-budget 500000`, a `--kv-tokens` floor of 524288
-and `--max-running 1`, the server measures the largest common KV pool
-after loading the model and workspace. The slot count is the budget
-divided by the actual pool, rounded up. `--max-context` still bounds
+AmpWeave uses greedy decoding when a DeepSeek request omits temperature.
+For the [model authors' sampling settings](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214),
+send `"temperature": 1.0, "top_p": 1.0` explicitly. Set a finite output
+budget with `max_tokens` (Chat) or `max_output_tokens` (Responses).
+Use temperature zero for deterministic comparisons. Matching a target-only
+control verifies the drafter for that request, not the quality of the target's
+answer.
+
+For multiple slots, set `--auto-kv-slot-budget` equal to `--kv-tokens`.
+This lets the server grow the common pool beyond that floor after loading
+the weights and workspace. The [admission tiers](#memory-and-concurrency)
+can then reduce the active slot ceiling. A smaller slot budget than the
+floor only works with `--max-running 1`. `--max-context` still bounds
 each request. `--resident-projections` uses leftover memory on individual
 ranks to retain reconstructed weights after the common pool is sized.
 On supported checkpoints it then keeps whole eight-way `wo_a` groups
-where space remains. Other layers unpack into the original workspace on
-demand, with the same reduction and BF16 rounding.
+where space remains. Each dense group needs a contiguous 64 MiB allocation.
+The loader measures free memory after the first pass and charges each
+group in full: freeing smaller packed tiles may not make another group fit.
+Other layers unpack into the original workspace on demand, with the same
+reduction and BF16 rounding.
 
 For pipelined EXL3 prefill on peer-connected ranks, add
 `--pipeline-prefill` with `--transport require-peer --idle-chunk 256
@@ -299,12 +407,23 @@ target on either model, send `"speculative_decoding": false` with the
 same request, seed and sampler settings. Check emitted sequences and
 cache usage as well as timing.
 
-With one DSpark5 slot, `--copy-draft` can verify seven proposals from
+With one DSpark5 slot, `--copy-draft` can verify three proposals from
 an exact match in the current prompt or already generated text. Otherwise
-it uses DSpark. The worker reports a maximum depth of seven, while the
-neural drafter still proposes five. The anchor and proposals fit the
-eight-row verification kernels and never cross a private page boundary.
+it uses DSpark5. The reported maximum depth is five, even when copying is
+enabled. The worker shortens verification at page and output boundaries.
 Turning off speculation does not turn off pipelined prompt processing.
+
+To check both proposal sources on an idle single-slot server started with
+`--dspark --copy-draft`, run the following with its served model name:
+
+```sh
+python3 -B tools/ampweave/check_chat.py --port 8000 --model "$MODEL" --copy-draft
+```
+
+The response must match target-only decoding. The report separates
+`copy_proposed` from `neural_proposed`. See the
+[one-slot FITQ results](qualification.md#optional-copy-lookup-with-dspark5)
+for the measured proposal counts and cancellation test.
 
 ### Historical Cyber-Frost measurements
 
@@ -323,6 +442,19 @@ a streamed Responses tool round trip and a Chat Completions smoke test.
 
 These allocations are specific to this checkpoint and setup.
 
+## Troubleshooting
+
+| Symptom | What to do |
+| --- | --- |
+| `/healthz` is 200 but `/readyz` is 503 | Inspect `/health` and `ampweave_startup_stage`. Wait for `ready`, or check the worker log if it stopped. |
+| Placement fails or the KV floor does not fit | Verify the number and order of GPU UUIDs, peer links, free memory, weights and draft choice. Lower the shared floor where appropriate; keep paired DeepSeek budget flags equal. |
+| Unexpected context or fewer slots | Read the three [live capacity metrics](#memory-and-concurrency). Check the request cap, page rounding, configured ceiling and threshold environment variable. |
+| Images rejected with 400 | Check `capabilities.image`, the endpoint's data URL shape, the image budget and space for output. Shrink the image or send fewer parts. |
+| HTTP 429 | A bounded queue is full. Back off before retrying; use `ampweave_cpu_vision_inflight` to distinguish image pressure from decoder load. |
+| Image encoder unavailable (503) | Check the worker and CPU failure counter. Verify the exact encoder companion and available host memory before restarting. |
+| HTTP 422 or a structured stream error | Inspect the final event and output limit. Request a simpler schema or allow more generation tokens. |
+| No accepted draft tokens | Verify the [family switches](#speculative-decoding), compatible weights, request overrides and proposal counter. A lookup-only drafter needs a repeated sequence. |
+
 ## Containers
 
 In the source checkout, [`tools/stage-container.sh`](https://github.com/SourceHat/AmpWeave/blob/main/tools/stage-container.sh)
@@ -339,8 +471,8 @@ revisions and SPDX inventory.
 
 ```sh
 sh tools/stage-container.sh ./container-context
-docker build -f container-context/Containerfile -t ampweave:0.1.1 container-context
-docker run --rm ampweave:0.1.1 doctor --build-only
+docker build -f container-context/Containerfile -t ampweave:0.2.0 container-context
+docker run --rm ampweave:0.2.0 doctor --build-only
 ```
 
 For example, to serve one compatible Qwen4 checkpoint on the loopback
@@ -351,7 +483,7 @@ and `AMPWEAVE_API_TOKEN`, then run:
 docker run --rm --gpus "device=$GPU_UUID" \
   -e NVIDIA_VISIBLE_DEVICES="$GPU_UUID" -e CUDA_VISIBLE_DEVICES="$GPU_UUID" \
   -e AMPWEAVE_API_TOKEN -p 127.0.0.1:8000:8000 -v "$MODEL_DIR:/weights:ro" \
-  ampweave:0.1.1 serve-qwen4 --model-dir /weights --served-model-name local-model \
+  ampweave:0.2.0 serve-qwen4 --model-dir /weights --served-model-name local-model \
   --host 0.0.0.0 --port 8000 --max-context 32768 --kv-tokens 32768 \
   --max-running 1 --mtp-depth 2 --vision
 ```

@@ -1,9 +1,11 @@
 # DeepSeek V4.1 Flash Performance Recipe
 
-This note records the winning AmpWeave configuration for the local DeepSeek
+This note records a historical tuning run for the DeepSeek
 V4.1 Flash 1214 EXL3 2.5 bpw checkpoint. The goal was three concurrent
 500K-class requests, at least 100 aggregate decode tok/s, and at least 800
-tok/s prefill on short uncached prompts.
+tok/s prefill on short uncached prompts. For current CPU vision and
+automatic sizing, start with the
+[deployment recipe](model-recipes.md#deepseek-v41-flash-1214).
 
 ## EXL3 2.5 configuration
 
@@ -20,7 +22,7 @@ The 1,572,864-token pool is `3 * 524,288`, so three requests can each grow to
 the internal 524K ceiling without overcommitting the pool. The user-facing
 500K budget remains inside that ceiling.
 
-## Launch
+## Historical launch settings
 
 The [2.5 bpw target](https://huggingface.co/SourceHat-Labs/DeepSeek-V4.1-Flash-1214-EXL3-2.5bpw/tree/2b040a4d53f944717d4c8272deabae9daa2da3f7)
 is also the donor in the [FITQ setup](fitq.md#check-before-loading).
@@ -29,8 +31,9 @@ required here. The separately checked
 [3.4 bpw pack](https://huggingface.co/SourceHat-Labs/DeepSeek-V4.1-Flash-1214-EXL3-3.4bpw/tree/2bd300f9120d04aa9a4b31cd20fe5dd22b68ff38)
 used four 64 GiB cards and one slot.
 
-AmpWeave requires ordered GPU UUIDs. Build the current release first, then
-replace the `GPU-*` values with the three admitted peer UUIDs:
+To reproduce the three-slot settings, replace the `GPU-*` values with
+the three ordered peer UUIDs. The current release can grow the KV pool
+beyond the original floor.
 
 ```sh
 UUIDS="GPU-first,GPU-second,GPU-third"
@@ -57,11 +60,12 @@ window fail placement or OOM at larger chunks.
 
 ## What changed
 
-The serving geometry in `crates/engine/src/serve_deepseek.rs` now allows an
-automatic budget equal to the physical aggregate pool when multiple slots
-share that pool. Automatic sizing is capped at the requested pool floor even
-when resident projections are disabled, so freed memory is available to
-prefill workspaces.
+The historical build capped automatic sizing at the requested pool floor
+to leave headroom for prefill. In the current server, set
+`--auto-kv-slot-budget` equal to `--kv-tokens` for multiple slots. After
+reserving workspace, the engine grows the pool to fit the limiting GPU.
+Use `--workspace-mib` to preserve headroom, or omit automatic sizing to
+reproduce the fixed 1,572,864-token pool.
 
 The peer pipeline in `crates/cuda/src/native/deepseek/pipeline.rs` no longer
 requires one active slot. It accepts the extra decode-lane rows in the rolling

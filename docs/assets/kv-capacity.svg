@@ -1,26 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="390" viewBox="0 0 1120 390" role="img" aria-labelledby="title desc">
-<title id="title">Shared KV capacity in tokens</title>
-<desc id="desc">Qwen4 K8 on 48 GiB: CUDA vision 359,680, CPU vision 706,048 tokens. Nano Balanced on 64 GiB: FP16 KV 1,339,904, FP8 KV 2,229,760 tokens. Each pair has its own zero-based scale.</desc>
-<rect x="1" y="1" width="1118" height="388" rx="18" fill="#f1f7f6" stroke="#c5dad7" stroke-width="2"/>
-<g font-family="DejaVu Sans, sans-serif" fill="#102d36">
-<text x="36" y="52" font-size="32" font-weight="bold">Qwen4 K8  /  48 GiB</text>
-<text x="1080" y="52" text-anchor="end" font-size="30" font-weight="bold" fill="#07765f">1.96x capacity</text>
-<text x="36" y="108" font-size="29">CUDA vision</text>
-<rect x="272" y="84" width="575" height="28" fill="#d6e5e5" rx="5"/>
-<rect x="272" y="84" width="292.92" height="28" fill="#367fa3" rx="5"/>
-<text x="1080" y="108" font-size="31" font-family="DejaVu Sans Mono, monospace" font-weight="bold" text-anchor="end">359,680</text>
-<text x="36" y="159" font-size="29">CPU vision</text>
-<rect x="272" y="135" width="575" height="28" fill="#d6e5e5" rx="5"/>
-<rect x="272" y="135" width="575.00" height="28" fill="#09826a" rx="5"/>
-<text x="1080" y="159" font-size="31" font-family="DejaVu Sans Mono, monospace" font-weight="bold" text-anchor="end">706,048</text>
-<text x="36" y="242" font-size="32" font-weight="bold">Nano Balanced  /  64 GiB</text>
-<text x="1080" y="242" text-anchor="end" font-size="30" font-weight="bold" fill="#07765f">1.66x capacity</text>
-<text x="36" y="298" font-size="29">FP16 KV</text>
-<rect x="272" y="274" width="575" height="28" fill="#d6e5e5" rx="5"/>
-<rect x="272" y="274" width="345.53" height="28" fill="#367fa3" rx="5"/>
-<text x="1080" y="298" font-size="31" font-family="DejaVu Sans Mono, monospace" font-weight="bold" text-anchor="end">1,339,904</text>
-<text x="36" y="349" font-size="29">FP8 KV</text>
-<rect x="272" y="325" width="575" height="28" fill="#d6e5e5" rx="5"/>
-<rect x="272" y="325" width="575.00" height="28" fill="#09826a" rx="5"/>
-<text x="1080" y="349" font-size="31" font-family="DejaVu Sans Mono, monospace" font-weight="bold" text-anchor="end">2,229,760</text>
-<path d="M36 194H1084" stroke="#bdcfce" stroke-width="2"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="514" viewBox="0 0 1024 514" role="img" aria-labelledby="title desc">
+<title id="title">Shared KV positions</title>
+<desc id="desc">Qwen4 K8 / 48 GiB    /    2.00x capacity: CUDA vision 345,344, CPU vision 691,456; Nano Balanced / 64 GiB    /    1.68x capacity: FP16 KV 1,431,040, FP8 KV, FP16 DSA 2,398,976. Each group starts at zero and uses its own scale.</desc>
+<rect x="1" y="1" width="1022" height="512" rx="22" stroke="#c5dad7" stroke-width="2" fill="#eff7f6"/>
+<g fill="#12333b" font-family="DejaVu Sans, sans-serif">
+<text x="32" y="56" font-size="34" font-weight="bold">Shared KV positions</text>
+<text x="990" y="55" font-size="24" text-anchor="end" fill="#07765f" font-weight="bold">v0.2.0</text>
+<path d="M32 82H992" stroke="#b4d1d0" stroke-width="2"/>
+<text x="32" y="122" font-size="28" font-weight="bold">Qwen4 K8 / 48 GiB    /    2.00x capacity</text>
+<text x="32" y="174" font-size="25">CUDA vision</text>
+<rect x="350" y="152" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="152" width="218.76" height="25" fill="#327697" rx="4"/>
+<text x="990" y="174" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">345,344</text>
+<text x="32" y="231" font-size="25">CPU vision</text>
+<rect x="350" y="209" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="209" width="438.00" height="25" fill="#087963" rx="4"/>
+<text x="990" y="231" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">691,456</text>
+<path d="M32 281H992" stroke="#b4d1d0" stroke-width="2"/>
+<text x="32" y="321" font-size="28" font-weight="bold">Nano Balanced / 64 GiB    /    1.68x capacity</text>
+<text x="32" y="373" font-size="25">FP16 KV</text>
+<rect x="350" y="351" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="351" width="261.28" height="25" fill="#327697" rx="4"/>
+<text x="990" y="373" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">1,431,040</text>
+<text x="32" y="430" font-size="25">FP8 KV, FP16 DSA</text>
+<rect x="350" y="408" width="438" height="25" fill="#d4e5e6" rx="4"/>
+<rect x="350" y="408" width="438.00" height="25" fill="#087963" rx="4"/>
+<text x="990" y="430" text-anchor="end" font-size="29" font-family="DejaVu Sans Mono, monospace" font-weight="bold">2,398,976</text>
+</g></svg>
