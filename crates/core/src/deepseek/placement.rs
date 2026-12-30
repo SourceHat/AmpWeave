@@ -45,14 +45,18 @@ pub fn cache_room(budget: Budget, initial_free: u64, free: u64) -> Result<u64> {
         .context("DeepSeek resident state exceeds the rank budget after reserving workspace")
 }
 
+/// On SM80 the asynchronous pool backs combined growth in 32 MiB blocks.
+/// Do not spend a partial block from the workspace.
+pub fn whole_pool_bytes(room: u64) -> u64 {
+    const POOL_BLOCK: u64 = 32 << 20;
+    room / POOL_BLOCK * POOL_BLOCK
+}
+
 /// Bound replacement allocations while their one-page seeds are still live.
-/// Latent and index planes allocate separately. On SM80 the asynchronous
-/// pool backs their combined growth in 32 MiB blocks. Do not spend a partial
-/// block from the workspace. The loader also checks free memory after sync.
+/// Latent and index planes allocate separately; check free memory after sync.
 pub fn cache_page_limit(room: u64, strides: &[u64], ceiling: u64) -> u64 {
     const GRANULE: u64 = 2 << 20;
-    const POOL_BLOCK: u64 = 32 << 20;
-    let room = room / POOL_BLOCK * POOL_BLOCK;
+    let room = whole_pool_bytes(room);
     let mut low = 0;
     let mut high = ceiling;
     while low < high {

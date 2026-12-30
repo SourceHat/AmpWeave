@@ -161,6 +161,13 @@ fn load() -> Result<(Pipeline, Settings, PathBuf)> {
 fn check_peer_prefill() -> Result<()> {
     let (mut p, settings, report) = load()?;
     let retained = p.retain_projection_bases(settings)?;
+    for rank in &p.ranks {
+        rank.gpu.ctx.bind_to_thread()?;
+        ensure!(
+            rank.gpu.memory()?.0 as u64 >= settings.workspace_bytes,
+            "resident projections consumed the verification workspace"
+        );
+    }
     let lookback = p.lookback();
     let tokens = (0..45_000)
         .map(|i| ((i * 2351 + 739) % 94000 + 500) as u32)

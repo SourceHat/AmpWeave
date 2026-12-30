@@ -15,7 +15,7 @@ use ampweave_core::{
         AttentionLayout, CacheBatch, CachePool, CacheSequence, DraftLayout, EngramHash,
         EngramQuery, EngramTable, ExpertLayout, ResidualLayout, Rotary, WindowPlan, WindowSequence,
         WindowShape,
-        placement::{Rank, cache_room},
+        placement::{Rank, cache_room, whole_pool_bytes},
     },
     glm5::placement::Budget,
     model::{LoadCancel, WeightArchive},
@@ -541,9 +541,15 @@ impl Pipeline {
                 .vram_limit
                 .unwrap_or(total as u64)
                 .min(total as u64);
-            let available = (allowed as usize)
-                .saturating_sub(total - free)
-                .saturating_sub(settings.workspace_bytes.try_into()?);
+            let spare = |free: usize| {
+                let used = (total - free) as u64;
+                whole_pool_bytes(
+                    allowed
+                        .saturating_sub(used)
+                        .saturating_sub(settings.workspace_bytes),
+                ) as usize
+            };
+            let available = spare(free);
             let mut room = available;
             rank.stage.retain_bases(gpu, &mut room)?;
             if i == last
@@ -555,10 +561,7 @@ impl Pipeline {
             // Reclaim the packed bases released by the first pass before budgeting wo_a.
             gpu.synchronize()?;
             let (free_now, _) = gpu.memory()?;
-            room = (allowed as usize)
-                .saturating_sub(total - free_now)
-                .saturating_sub(settings.workspace_bytes.try_into()?)
-                .min(available);
+            room = spare(free_now).min(available);
             rank.stage.retain_output_groups(gpu, &mut room)?;
             if i == last
                 && let Some(draft) = &mut self.draft
@@ -566,7 +569,8 @@ impl Pipeline {
                 draft.model.retain_output_groups(gpu, &mut room)?;
             }
             gpu.synchronize()?;
-            retained += (available - room) as u64;
+            let free_after = gpu.memory()?.0;
+            retained += free.saturating_sub(free_after) as u64;
         }
         Ok(retained)
     }

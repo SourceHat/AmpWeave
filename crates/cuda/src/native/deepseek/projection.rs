@@ -156,27 +156,25 @@ impl OutputGroups {
     }
 
     /// The unpacked layout is identical for the transient and retained path.
-    fn unpack(&self, gpu: &Gpu, dense: &mut CudaSlice<u16>) -> Result<Option<usize>> {
+    fn unpack(&self, gpu: &Gpu, dense: &mut CudaSlice<u16>) -> Result<bool> {
         let groups = self.matrices();
         if groups.len() != GROUPS || dense.len() < GROUP_VALUES {
-            return Ok(None);
+            return Ok(false);
         }
         let mut banks = [[std::ptr::null(); 3]; GROUPS];
         let mut words = 0;
-        let mut released = 0;
         for (bank, matrix) in banks.iter_mut().zip(groups) {
             let Some(weight) = matrix.packed_weights() else {
-                return Ok(None);
+                return Ok(false);
             };
             let Some((width, parts)) = weight.mul1_parts(gpu, GROUP_IN, GROUP_OUT) else {
-                return Ok(None);
+                return Ok(false);
             };
             if !matches!(width, 64 | 96) || (words != 0 && words != width) {
-                return Ok(None);
+                return Ok(false);
             }
             words = width;
             *bank = parts;
-            released += weight.storage_bytes();
         }
         status(
             unsafe {
@@ -189,16 +187,18 @@ impl OutputGroups {
             },
             "unpack DeepSeek grouped projections",
         )?;
-        Ok(Some(released))
+        Ok(true)
     }
 
     pub(super) fn retain(&mut self, gpu: &Gpu, room: &mut usize) -> Result<()> {
         let bytes = GROUP_VALUES * size_of::<u16>();
         if *room >= bytes && gpu.stable_fp16_matmul && self.matrices().len() == GROUPS {
             let mut dense = unsafe { gpu.overwritten(GROUP_VALUES)? };
-            if let Some(released) = self.unpack(gpu, &mut dense)? {
+            if self.unpack(gpu, &mut dense)? {
                 *self = Self::Resident(dense);
-                *room -= bytes.saturating_sub(released);
+                // A stream-ordered free of packed tiles does not guarantee
+                // another contiguous 64 MiB allocation can reuse them.
+                *room -= bytes;
             }
         }
         Ok(())
@@ -236,7 +236,7 @@ impl PackedWorkspace {
             OutputGroups::Resident(dense) => dense,
             OutputGroups::Matrices(_) => {
                 let scratch = self.projection.dense_scratch();
-                if groups.unpack(gpu, scratch)?.is_none() {
+                if !groups.unpack(gpu, scratch)? {
                     return Ok(false);
                 }
                 &*scratch

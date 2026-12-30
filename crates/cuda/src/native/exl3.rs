@@ -114,10 +114,6 @@ pub struct PackedLinear {
 }
 
 impl PackedLinear {
-    pub(super) fn storage_bytes(&self) -> usize {
-        (self.packed.len() + self.input_scale.len() + self.output_scale.len()) * size_of::<u16>()
-    }
-
     pub(super) fn mul1_parts(
         &self,
         gpu: &Gpu,
