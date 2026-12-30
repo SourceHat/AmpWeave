@@ -46,10 +46,13 @@ pub fn cache_room(budget: Budget, initial_free: u64, free: u64) -> Result<u64> {
 }
 
 /// Bound replacement allocations while their one-page seeds are still live.
-/// Latent and index planes allocate separately; allow for CUDA pool rounding
-/// on each, then verify the actual free memory once the stream is synchronized.
+/// Latent and index planes allocate separately. On SM80 the asynchronous
+/// pool backs their combined growth in 32 MiB blocks. Do not spend a partial
+/// block from the workspace. The loader also checks free memory after sync.
 pub fn cache_page_limit(room: u64, strides: &[u64], ceiling: u64) -> u64 {
     const GRANULE: u64 = 2 << 20;
+    const POOL_BLOCK: u64 = 32 << 20;
+    let room = room / POOL_BLOCK * POOL_BLOCK;
     let mut low = 0;
     let mut high = ceiling;
     while low < high {
@@ -361,11 +364,23 @@ mod tests {
         assert!(room(27).is_err());
         assert_eq!(cache_page_limit(room(28)?, &[], 500), 500);
         assert_eq!(cache_page_limit(room(28)?, &[1], 500), 0);
-        assert_eq!(cache_page_limit(room(38)?, &[MIB, MIB / 4], 500), 8);
-        assert_eq!(cache_page_limit(room(38)?, &[MIB], 500), 10);
-        assert_eq!(cache_page_limit(room(38)?, &[MIB], 4), 4);
-        assert_eq!(cache_page_limit(room(38)?, &[u64::MAX], 500), 0);
+        assert_eq!(cache_page_limit(room(60)?, &[MIB, MIB / 4], 500), 24);
+        assert_eq!(cache_page_limit(room(60)?, &[MIB], 500), 32);
+        assert_eq!(cache_page_limit(room(60)?, &[MIB], 4), 4);
+        assert_eq!(cache_page_limit(room(60)?, &[u64::MAX], 500), 0);
         Ok(())
+    }
+
+    #[test]
+    fn cache_growth_fits_whole_pool_blocks_across_planes() {
+        const MIB: u64 = 1 << 20;
+        // A 1214 rank with two latent planes and one index plane. At 3,668
+        // pages the planes charge 906 MiB but the pool grows by 928 MiB.
+        let strides = [74_880, 149_760, 33_792];
+        let limit = |room| cache_page_limit(room, &strides, 3_920);
+        assert_eq!(limit(951_975_936), 3_626);
+        assert_eq!(limit(928 * MIB - 1), 3_626);
+        assert_eq!(limit(928 * MIB), 3_752);
     }
 
     #[test]
