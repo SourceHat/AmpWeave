@@ -4,3 +4,9 @@ Copyright 2026 analyticeth and the AmpWeave contributors.
 
 This distribution includes third-party components. Their licenses and notices
 are listed in THIRD_PARTY.md and in the packaged native dependency notices.
+
+The Mistral 5 Nano vision path follows the MIT-licensed DwarfStar reference.
+See THIRD_PARTY.md for its copyright and permission notice.
+
+Native binaries include the NVIDIA CUDA Runtime, which is subject to the
+NVIDIA CUDA Toolkit license, not AmpWeave's Apache License 2.0.

@@ -1,7 +1,23 @@
 # Native dependency provenance
 
-AmpWeave's own source and binaries use the [Apache License 2.0](LICENSE).
-Third-party components and model weights keep their own licenses.
+AmpWeave's own code uses the [Apache License 2.0](LICENSE).
+Third-party components and model weights keep their own licenses. The
+[source inventory](SBOM.spdx.json) covers Cargo packages and selected CUDA
+sources, not system libraries or the contents of a container base image.
+
+## CUDA distribution
+
+The native engine links NVIDIA's CUDA 13.1 Runtime (`libcudart_static.a`)
+into the executable. The [CUDA Toolkit license](https://docs.nvidia.com/cuda/archive/13.1.1/eula/index.html)
+lists this component in Attachment A. Redistribution is subject to its
+distribution requirements (section 1.1.2). The runtime is part of the
+application and is not offered separately or relicensed under Apache-2.0.
+The native archive does not include the NVIDIA driver, cuBLAS, cuBLASLt
+or cuDNN. A container based on NVIDIA's CUDA runtime image also inherits
+the base image's separate licenses and notices.
+
+## Source dependencies
+
 The Rust command `ampweave-tools prepare-native` stages sources by Git object ID and
 preserves upstream license and notice files in `.work/native-input/licenses`.
 
@@ -90,3 +106,37 @@ The LTX latent upscaler uses cuDNN 9 for BF16 convolution. Obtain cuDNN
 separately under NVIDIA's license; it is not bundled. The native group
 normalization uses the reduction and rounding order checked against
 ATen in the pinned PyTorch release.
+
+## DwarfStar reference
+
+The Mistral 5 Nano vision path implements the embedded GGUF layout,
+Pixtral preprocessing, spatial rotary positions and patch merging described
+in [DwarfStar's ds4.c](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4.c).
+AmpWeave uses its own Rust and CUDA execution paths and does not need a
+DwarfStar process. The upstream notice follows:
+
+```text
+MIT License
+
+Copyright (c) 2026 The ds4.c authors
+Copyright (c) 2023-2026 The ggml authors
+Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

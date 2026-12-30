@@ -23,6 +23,26 @@ OPTIONAL = {
 UPSTREAM = "https://github.com/SourceHat/AmpWeave"
 
 
+def source_pins(root):
+    """Read the release commits from prepare-native without fetching CUDA inputs."""
+    rust = (root / "crates/tools/src/native.rs").read_text()
+    pins = {}
+    for name, (repo, _) in (NATIVE | OPTIONAL).items():
+        matches = re.findall(rf'"{re.escape(repo)}",\s*"([a-f0-9]{{40}})"', rust)
+        if len(matches) != 1:
+            raise ValueError(f"expected exactly one prepare-native pin for {name}")
+        pins[name] = matches[0]
+    return pins
+
+
+def staged_pins(native):
+    rows = [line.split() for line in (native / "revisions.txt").read_text().splitlines()]
+    pins = dict(rows)
+    if len(pins) != len(rows):
+        raise ValueError("duplicate native revision")
+    return pins
+
+
 def package(name, version, location, license_id):
     label = re.sub(r"[^A-Za-z0-9.-]", "-", f"{name}-{version}")
     return {
@@ -63,13 +83,14 @@ def inventory(metadata, native, timestamp):
     workspace = {packages[k]["name"]: packages[k] for k in members}
     for pkg in workspace.values():
         edges.add(("SPDXRef-DOCUMENT", "DESCRIBES", pkg["SPDXID"]))
-    pins = dict(line.split() for line in (native / "revisions.txt").read_text().splitlines())
+    expected = source_pins(root)
+    pins = expected if native is None else staged_pins(native)
     if not NATIVE.keys() <= pins.keys() <= (NATIVE | OPTIONAL).keys():
         raise ValueError("unknown or incomplete native inventory")
     for name, revision in pins.items():
         repo, license_id = (NATIVE | OPTIONAL)[name]
-        if not re.fullmatch("[a-f0-9]{40}", revision):
-            raise ValueError(f"invalid native revision: {name}")
+        if revision != expected[name]:
+            raise ValueError(f"staged revision differs from prepare-native: {name}")
         url = f"https://github.com/{repo}/archive/{revision}.tar.gz"
         pkg = package(name, revision, url, license_id)
         pkg["sourceInfo"] = "Selected source files only; see THIRD_PARTY.md for modifications."
@@ -102,8 +123,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cargo_metadata", type=Path)
     parser.add_argument("--native-deps", type=Path, default=Path(".work/native-input"))
-    parser.add_argument("--epoch", type=int, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--epoch", type=int, help="generate the inventory at a fixed Unix timestamp")
+    mode.add_argument("--check", action="store_true", help="check the committed full inventory against Cargo and source pins")
     args = parser.parse_args()
-    created = datetime.fromtimestamp(args.epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    print(json.dumps(inventory(json.loads(args.cargo_metadata.read_text()), args.native_deps, created),
-                     indent=2))
+    metadata = json.loads(args.cargo_metadata.read_text())
+    if args.check:
+        root = Path(metadata["workspace_root"])
+        sbom = json.loads((root / "SBOM.spdx.json").read_text())
+        if sbom != inventory(metadata, None, sbom["creationInfo"]["created"]):
+            raise SystemExit("SBOM differs from Cargo.lock, the resolved graph or prepare-native pins")
+    else:
+        created = datetime.fromtimestamp(args.epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        print(json.dumps(inventory(metadata, args.native_deps, created), indent=2))
