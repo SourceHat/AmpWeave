@@ -196,9 +196,9 @@ impl Serving {
     }
 
     pub fn draft_depth(&self) -> usize {
-        self.copies
-            .as_ref()
-            .map_or(self.pipeline.draft_depth(), |_| copy::DEPTH)
+        // Copy hits are shorter. A miss still returns the full DSpark block
+        // before we truncate it to the request's page and output limits.
+        self.pipeline.draft_depth()
     }
 
     pub fn enable_copy_drafts(&mut self) -> Result<()> {

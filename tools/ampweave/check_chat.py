@@ -52,7 +52,8 @@ def counters(port):
     values = dict(re.findall(r"^ampweave_(\w+) (\d+)$", metrics, re.M))
     return {key: int(values[key]) for key in (
         "draft_proposed_tokens_total", "draft_accepted_tokens_total", "requests_total",
-        "active", "queued",
+        "active", "queued", "draft_depth_tokens", "prompt_lookup_proposed_tokens_total",
+        "generated_lookup_proposed_tokens_total",
     )}
 
 
@@ -67,7 +68,7 @@ def idle_counters(port):
         sleep(0.05)
 
 
-def run(port, model, drafts):
+def run(port, model, drafts, copy_draft=False):
     request(port, "/readyz")
     models = request(port, "/v1/models")["data"]
     require(any(row["id"] == model for row in models), "model not advertised")
@@ -103,7 +104,7 @@ def run(port, model, drafts):
                     "incorrect JSON result")
             tested.append(fmt["type"] + ("_stream" if stream else ""))
     report = {"model": model, "checks": tested}
-    if drafts:
+    if drafts or copy_draft:
         text = "Copy this list exactly. Return only the comma-separated numbers:\n" + ", ".join(
             map(str, range(1, 21)))
         before = idle_counters(port)
@@ -123,6 +124,15 @@ def run(port, model, drafts):
                 "incorrect count or draft/control mismatch")
         report.update(proposed=proposed, accepted=accepted)
         tested.append("greedy_draft_parity")
+        if copy_draft:
+            # Early decode has no matching history. Later rows can copy the list.
+            lookups = sum(middle[key] - before[key] for key in (
+                "prompt_lookup_proposed_tokens_total", "generated_lookup_proposed_tokens_total"))
+            require(before["draft_depth_tokens"] == 5, "expected DSpark5 fallback depth")
+            require(0 < lookups < proposed and lookups % 3 == 0,
+                    "expected both three-token copies and neural proposals")
+            report.update(copy_proposed=lookups, neural_proposed=proposed - lookups)
+            tested.append("copy_and_dspark_fallback")
     return report
 
 
@@ -131,10 +141,12 @@ if __name__ == "__main__":
     cli.add_argument("--port", type=int, default=8000)
     cli.add_argument("--model", required=True)
     cli.add_argument("--drafts", action="store_true", help="check draft parity on an idle server")
+    cli.add_argument("--copy-draft", action="store_true",
+                     help="check lookup hits and DSpark5 fallback on a single-slot DeepSeek server")
     args = cli.parse_args()
     start = monotonic()
     try:
-        result = run(args.port, args.model, args.drafts)
+        result = run(args.port, args.model, args.drafts, args.copy_draft)
     except (HTTPException, OSError, ValueError, TypeError, KeyError, IndexError) as error:
         cli.exit(1, f"Chat check failed: {error}\n")
     print(json.dumps(dict(result, elapsed_s=round(monotonic() - start, 3)), indent=2))

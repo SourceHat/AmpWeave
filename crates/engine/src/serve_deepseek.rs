@@ -68,7 +68,7 @@ pub(super) struct Args {
     /// Overlap consecutive 256-row prompt slices on verified peer ranks.
     #[arg(long)]
     pipeline_prefill: bool,
-    /// Verify seven-token copies from this request, using DSpark elsewhere.
+    /// Verify three-token copies within one request, falling back to DSpark5.
     #[arg(long, requires = "dspark")]
     copy_draft: bool,
     #[arg(long, value_enum, default_value = "host")]

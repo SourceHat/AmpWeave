@@ -3,10 +3,8 @@
 use crate::native::prompt_lookup::{Generated, HISTORY, Hint, IndexHandle, IndexWorker};
 use ampweave_core::scheduler::{Batch, PromptTokens, RequestId, Scheduler};
 
-// Three proposals keep verification to four rows, reducing target work per
-// speculative round. The real-checkpoint panel decides whether the shorter
-// window improves final throughput.
-pub(super) const DEPTH: usize = 3;
+// A copy hit verifies one anchor and three proposals.
+const DEPTH: usize = 3;
 
 struct Request {
     id: RequestId,
