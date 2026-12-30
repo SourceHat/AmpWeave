@@ -103,6 +103,11 @@ pub trait Forward {
         false
     }
 
+    /// Give a decode-only verifier turns between long prefill chunks.
+    fn interleave_draft(&self) -> bool {
+        false
+    }
+
     /// An optional sampler callback for target rows and rows verifying proposals.
     fn sampled_score(&self) -> Option<SampledScore<Self>>
     where
@@ -430,6 +435,10 @@ impl Forward for ampweave_cuda::native::hy4::serving::Serving {
 
 #[cfg(feature = "native")]
 impl Forward for ampweave_cuda::native::deepseek::serving::Serving {
+    fn interleave_draft(&self) -> bool {
+        self.draft_depth() > 0
+    }
+
     fn prepare_images(&mut self, id: RequestId, images: Vec<ImageInput>) -> Result<()> {
         self.prepare_images(id, images)
     }
@@ -1381,6 +1390,8 @@ pub fn run(
     let recurrent = scheduler.uses_recurrent_state();
     let capture = backend.decode_prefix_capture();
     let sampled_score = backend.sampled_score();
+    let interleave = backend.interleave_draft();
+    let mut decode_credit_us = 0u64;
     let generated_prefixes = scheduler.generated_prefixes()
         || std::env::var_os("AMPWEAVE_CACHE_GENERATED_PREFIXES").is_some_and(|value| value == "1");
     scheduler.set_generated_prefixes(generated_prefixes && (!recurrent || capture.is_some()));
@@ -1546,6 +1557,28 @@ pub fn run(
                 scheduler.completed(batch)?;
                 continue;
             }
+        }
+        // DSpark cannot verify a batch containing prompt rows. With a long
+        // prompt continuously present this used to suppress every draft.
+        // Only the rows passed to completed() advance their scheduler cursors.
+        let mixed = interleave
+            && batch.items.iter().any(|w| w.prefill)
+            && (sampled_score.is_some()
+                || batch.items.iter().filter(|w| !w.prefill).all(|w| {
+                    requests
+                        .get(&w.id)
+                        .is_some_and(|r| r.options.temperature == 0.)
+                }))
+            && batch.items.iter().any(|w| {
+                !w.prefill
+                    && requests
+                        .get(&w.id)
+                        .is_some_and(|r| r.options.speculative_decoding)
+                    && scheduler.decode_lookahead(w, 1) > 0
+            });
+        let defer_prompt = mixed && decode_credit_us > 0;
+        if defer_prompt {
+            batch.items.retain(|w| !w.prefill);
         }
         let start = Instant::now();
         backend.prepare_prefill(&batch, &scheduler);
@@ -1721,6 +1754,15 @@ pub fn run(
             "execution returned the wrong number of logits"
         );
         let us = elapsed.as_micros() as u64;
+        // Spend at most one mixed forward's worth of time on verification
+        // before serving another prompt chunk. Never bank idle time.
+        decode_credit_us = if defer_prompt {
+            decode_credit_us.saturating_sub(us.max(1))
+        } else if mixed {
+            us.clamp(1, 500_000)
+        } else {
+            0
+        };
         metrics.record_forward(&batch, us);
         let proposal_budget = limits.iter().sum::<usize>();
         if proposal_budget != 0 {
@@ -2158,6 +2200,97 @@ mod tests {
         );
         commands.send(Command::Shutdown).await?;
         owner.join().expect("worker panicked")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decode_only_verifier_makes_progress_during_long_prefill() -> Result<()> {
+        struct Verifier {
+            first: Option<oneshot::Sender<()>>,
+            resume: std::sync::mpsc::Receiver<()>,
+            prompt_rows: usize,
+            drafted_during_prefill: Arc<AtomicBool>,
+        }
+        impl Forward for Verifier {
+            fn forward(&mut self, _: &Batch) -> Result<Vec<(RequestId, Vec<f32>)>> {
+                anyhow::bail!("expected scheduled generation")
+            }
+
+            fn draft_depth(&self) -> usize {
+                5
+            }
+
+            fn interleave_draft(&self) -> bool {
+                true
+            }
+
+            fn score_with_draft(
+                &mut self,
+                batch: &Batch,
+                _: bool,
+                limits: &[usize],
+            ) -> Result<Vec<(RequestId, GenerationRow)>> {
+                if let Some(first) = self.first.take() {
+                    let _ = first.send(());
+                    self.resume.recv_timeout(Duration::from_secs(3))?;
+                }
+                let mut result = Vec::new();
+                for (index, work) in batch.items.iter().enumerate() {
+                    if work.prefill {
+                        ensure!(limits.is_empty());
+                        if work.id == 2 {
+                            ensure!(self.prompt_rows == work.start_pos);
+                            self.prompt_rows += work.tokens.len();
+                        }
+                    }
+                    if work.logits {
+                        let n = limits.get(index).copied().unwrap_or(0);
+                        if work.id == 1 && n > 0 && (1..900).contains(&self.prompt_rows) {
+                            self.drafted_during_prefill.store(true, Relaxed);
+                        }
+                        let row = if n > 0 {
+                            GenerationRow::Verified {
+                                tokens: vec![2; n + 1],
+                                proposed: n,
+                            }
+                        } else {
+                            GenerationRow::Single(ScoreRow::from_pick(Some(2)))
+                        };
+                        result.push((work.id, row));
+                    }
+                }
+                Ok(result)
+            }
+        }
+        for enabled in [true, false] {
+            let (entered, waiting) = oneshot::channel();
+            let (resume, start) = std::sync::mpsc::channel();
+            let seen = Arc::new(AtomicBool::new(false));
+            let Fixture {
+                commands, owner, ..
+            } = fixture(
+                Verifier {
+                    first: Some(entered),
+                    resume: start,
+                    prompt_rows: 0,
+                    drafted_during_prefill: seen.clone(),
+                },
+                true,
+            )?;
+            let (decode, ack) =
+                enqueue_temperature(&commands, pending(1, 1, 24), 32, vec![], 0., enabled).await?;
+            ensure!(ack.await?.is_ok());
+            timeout(Duration::from_secs(3), waiting).await??;
+            let (prompt, ack) = enqueue(&commands, pending(2, 900, 2), 4, vec![]).await?;
+            resume.send(())?;
+            ensure!(timeout(Duration::from_secs(3), ack).await??.is_ok());
+            let (a, b) = tokio::join!(expect_text(decode, 24), expect_text(prompt, 2));
+            a?;
+            b?;
+            commands.send(Command::Shutdown).await?;
+            owner.join().expect("worker panicked")?;
+            assert_eq!(seen.load(Relaxed), enabled);
+        }
         Ok(())
     }
 
