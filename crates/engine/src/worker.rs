@@ -1560,9 +1560,10 @@ pub fn run(
         }
         // DSpark cannot verify a batch containing prompt rows. With a long
         // prompt continuously present this used to suppress every draft.
-        // Only the rows passed to completed() advance their scheduler cursors.
+        // Finish the last prompt chunk immediately so its first token
+        // can join the next verified batch.
         let mixed = interleave
-            && batch.items.iter().any(|w| w.prefill)
+            && batch.items.iter().any(|w| w.prefill && !w.logits)
             && (sampled_score.is_some()
                 || batch.items.iter().filter(|w| !w.prefill).all(|w| {
                     requests
@@ -2204,11 +2205,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decode_only_verifier_makes_progress_during_long_prefill() -> Result<()> {
+    async fn decode_only_verifier_interleaves_without_delaying_first_logits() -> Result<()> {
         struct Verifier {
             first: Option<oneshot::Sender<()>>,
             resume: std::sync::mpsc::Receiver<()>,
             prompt_rows: usize,
+            prompt_len: usize,
             drafted_during_prefill: Arc<AtomicBool>,
         }
         impl Forward for Verifier {
@@ -2245,7 +2247,8 @@ mod tests {
                     }
                     if work.logits {
                         let n = limits.get(index).copied().unwrap_or(0);
-                        if work.id == 1 && n > 0 && (1..900).contains(&self.prompt_rows) {
+                        if work.id == 1 && n > 0 && (1..self.prompt_len).contains(&self.prompt_rows)
+                        {
                             self.drafted_during_prefill.store(true, Relaxed);
                         }
                         let row = if n > 0 {
@@ -2262,7 +2265,11 @@ mod tests {
                 Ok(result)
             }
         }
-        for enabled in [true, false] {
+        // At 257 tokens the second chunk can immediately return the first
+        // token. A longer prompt must still give the verifier a turn.
+        for (prompt_len, enabled, expect_interleave) in
+            [(900, true, true), (900, false, false), (257, true, false)]
+        {
             let (entered, waiting) = oneshot::channel();
             let (resume, start) = std::sync::mpsc::channel();
             let seen = Arc::new(AtomicBool::new(false));
@@ -2273,6 +2280,7 @@ mod tests {
                     first: Some(entered),
                     resume: start,
                     prompt_rows: 0,
+                    prompt_len,
                     drafted_during_prefill: seen.clone(),
                 },
                 true,
@@ -2281,7 +2289,7 @@ mod tests {
                 enqueue_temperature(&commands, pending(1, 1, 24), 32, vec![], 0., enabled).await?;
             ensure!(ack.await?.is_ok());
             timeout(Duration::from_secs(3), waiting).await??;
-            let (prompt, ack) = enqueue(&commands, pending(2, 900, 2), 4, vec![]).await?;
+            let (prompt, ack) = enqueue(&commands, pending(2, prompt_len, 2), 4, vec![]).await?;
             resume.send(())?;
             ensure!(timeout(Duration::from_secs(3), ack).await??.is_ok());
             let (a, b) = tokio::join!(expect_text(decode, 24), expect_text(prompt, 2));
@@ -2289,7 +2297,7 @@ mod tests {
             b?;
             commands.send(Command::Shutdown).await?;
             owner.join().expect("worker panicked")?;
-            assert_eq!(seen.load(Relaxed), enabled);
+            assert_eq!(seen.load(Relaxed), expect_interleave);
         }
         Ok(())
     }
