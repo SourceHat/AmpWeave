@@ -14,6 +14,51 @@ fn words(g: &Gpu, count: usize, seed: usize) -> Result<CudaSlice<u16>> {
     g.upload(&values)
 }
 
+// A verifier must match independent target steps. A padded batched GEMM
+// can round differently, even with exactly the same visible cache rows.
+fn target_steps(
+    g: &Gpu,
+    staged: &StagedWindow<'_, '_>,
+    query: &CudaSlice<u16>,
+    sparse: Option<(&LatentPages, &SlotSelection<'_>)>,
+    sinks: &CudaSlice<f32>,
+    scale: f32,
+) -> Result<Vec<u16>> {
+    let slots = sparse.map(|(_, s)| g.download(s.slots())).transpose()?;
+    let queries = g.download(query)?;
+    let mut output = Vec::with_capacity(query.len());
+    for (row, q) in queries
+        .chunks_exact(sinks.len() * Fp8MlaPages::HEAD)
+        .enumerate()
+    {
+        let mut indices = staged
+            .plan
+            .visible(row)
+            .context("missing target row")?
+            .map(|slot| slot as i32)
+            .collect::<Vec<_>>();
+        if let (Some((_, selection)), Some(slots)) = (sparse, &slots) {
+            let top = selection.top();
+            for &slot in &slots[row * top..(row + 1) * top] {
+                indices.push(if slot < 0 { i32::MIN } else { -1 - slot });
+            }
+        }
+        indices.resize(indices.len().next_multiple_of(8), i32::MIN);
+        let result = staged.cache.pages.attend_encoded(
+            g,
+            sparse.map(|(cache, _)| cache),
+            &g.upload(q)?,
+            &g.upload(&indices)?,
+            indices.len(),
+            sinks,
+            scale,
+            None,
+        )?;
+        output.extend(g.download(&result)?);
+    }
+    Ok(output)
+}
+
 fn compare_window(g: &Gpu, rope: &Rotary, width: usize, defer: bool) -> Result<Value> {
     const HEAD: usize = Fp8MlaPages::HEAD;
     const HEADS: usize = 4;
@@ -110,12 +155,13 @@ fn compare_window(g: &Gpu, rope: &Rotary, width: usize, defer: bool) -> Result<V
             let old = before.stage(g, &plan, &keys)?;
             let new = after.stage_prepared(g, &batch, &keys)?;
             let scale = (HEAD as f32).sqrt().recip();
-            let a = old.attend(g, &query, sparse, &sinks, scale)?;
+            let a = if initial_commit.iter().all(|&n| n == 0) {
+                target_steps(g, &old, &query, sparse, &sinks, scale)?
+            } else {
+                g.download(&old.attend(g, &query, sparse, &sinks, scale)?)?
+            };
             let b = new.attend(g, &query, sparse, &sinks, scale)?;
-            ensure!(
-                g.download(&a)? == g.download(&b)?,
-                "rolling-window attention changed"
-            );
+            ensure!(a == g.download(&b)?, "rolling-window attention changed");
             outputs += a.len();
             old.commit(g, accepted)?;
             new.commit(g, initial_commit)?;

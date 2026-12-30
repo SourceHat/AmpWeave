@@ -27,8 +27,9 @@ fn original_draft_survives_prefix_fork_and_partial_target_commit() -> Result<()>
         .chain(draft.config.target_kv_layers.iter().copied())
         .collect::<Vec<_>>();
     let count = selected.len();
-    let small_matmul =
-        env::var("AMPWEAVE_HY4_PROBE_MATMUL_WIDTH").map_or(Ok(0), |n| n.parse::<usize>())?;
+    // Use the same fixed-width verification path as a serving rank with DFly2.
+    let small_matmul = env::var("AMPWEAVE_HY4_PROBE_MATMUL_WIDTH")
+        .map_or(Ok(VERIFY_ROWS), |n| n.parse::<usize>())?;
     let mut gpu = Gpu::open_ampweave(&device)?;
     gpu.full_precision_reduction(true)?;
     gpu.set_small_matmul_width(small_matmul)?;
