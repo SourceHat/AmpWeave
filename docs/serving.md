@@ -218,6 +218,13 @@ compatible MTP block. `--int8-draft-head` and `--int8-draft-experts` are
 options for the Qwen4 draft path; the target still verifies proposals with
 its original weights.
 
+Qwen4 keeps a limited number of recurrent checkpoints. When the exact or
+edited-tail quota fills, the scheduler first looks for a shorter checkpoint
+on a branch that already has a longer one. Both must share the same cache
+scope, checkpoint kind and physical page history. Otherwise it replaces the
+least recently used checkpoint of that kind. A fork before the retained
+boundary or pressure on the shared KV pool can still require a fresh prefill.
+
 Qwen4 n-gram lookup reads only requested rows from the checkpoint. On Linux,
 replicas that open the same underlying shard files share the file cache.
 The kernel may reclaim those pages. Each process has separate row buffers
@@ -270,10 +277,12 @@ the tradeoff.
 
 Use inline PNG or JPEG data URLs. The server does not fetch remote images.
 The prefix cache keys include image bytes, position and layout, so a
-different image or order cannot reuse the old image state. CPU projection
-happens before the decoder looks up the prefix: even a cache hit can incur
-CPU work. For a small PNG on Linux and a loopback server without a token,
-send:
+different image or order cannot reuse the old image state. Image processing
+precedes decoder prefix lookup. Qwen4 workers reuse up to 16 successful CPU
+projections (64 MiB total) within the same cache scope, keyed by image digest,
+position and geometry. Image decoding and validation still run. A decoder
+prefix hit and a CPU projection hit are independent. For a small PNG on
+Linux and a loopback server without a token, send:
 
 ```sh
 image=$(base64 -w0 image.png)
@@ -320,7 +329,8 @@ active encoder checks for cancellation between layers and images.
 | --- | --- |
 | `ampweave_cpu_vision_inflight` | Requests encoding images or waiting for the CPU encoder |
 | `ampweave_cpu_vision_images_total` | Images successfully projected on CPU |
-| `ampweave_cpu_vision_us_total` | Cumulative CPU projection time in microseconds, excluding the wait |
+| `ampweave_cpu_vision_cache_hits_total` | Qwen4 image projections reused from the worker's CPU cache |
+| `ampweave_cpu_vision_us_total` | Cumulative projection and cache lookup time in microseconds, excluding the wait |
 | `ampweave_cpu_vision_failures_total` | CPU encoder or prompt worker faults, excluding ordinary input errors |
 | `ampweave_encoded_images_total` | Images prepared by the decoder after prefix filtering |
 

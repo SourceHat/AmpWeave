@@ -37,6 +37,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 mod choices;
 mod responses;
 mod text_tokens;
+mod vision_memo;
 use choices::{Event as ChoiceEvent, Feed as ChoiceFeed};
 use text_tokens::TextTokenMemo;
 
@@ -92,6 +93,8 @@ impl ThinkingSamplingDefaults {
 pub struct Http {
     tokenizer: Arc<ChatTokenizer>,
     text_tokens: TextTokenMemo,
+    qwen_images: vision_memo::VisionMemo,
+    qwen_image_hits: AtomicU64,
     commands: mpsc::Sender<Command>,
     token_workers: Arc<Semaphore>,
     image_intake: Arc<Semaphore>,
@@ -126,6 +129,8 @@ impl Http {
         Self {
             tokenizer,
             text_tokens: TextTokenMemo::default(),
+            qwen_images: vision_memo::VisionMemo::default(),
+            qwen_image_hits: AtomicU64::new(0),
             commands,
             token_workers: Arc::new(Semaphore::new(TOKEN_WORKERS)),
             image_intake: Arc::new(Semaphore::new(CPU_IMAGE_INTAKE)),
@@ -357,6 +362,7 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
         ("generated_tokens_total", &m.generated),
         ("encoded_images_total", &m.encoded_images),
         ("cpu_vision_images_total", &m.cpu_vision_images),
+        ("cpu_vision_cache_hits_total", &s.qwen_image_hits),
         ("cpu_vision_us_total", &m.cpu_vision_us),
         ("cpu_vision_failures_total", &m.cpu_vision_failures),
         (
@@ -1356,20 +1362,37 @@ async fn submit(
                 );
                 Ok(())
             };
-            for image in &mut images {
+            let mut projections = images.iter_mut().collect::<Vec<_>>();
+            if tokenizer.is_qwen4() {
+                route.qwen_images.hits_first(scope, &mut projections);
+            }
+            for image in projections {
                 let started = Instant::now();
-                let result = encoder.encode_checked(std::slice::from_mut(image), &check);
+                let result = if tokenizer.is_qwen4() {
+                    route.qwen_images.project(scope, image, encoder, &check)
+                } else {
+                    encoder
+                        .encode_checked(std::slice::from_mut(image), &check)
+                        .map(|()| false)
+                };
                 route
                     .metrics
                     .cpu_vision_us
                     .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-                if result.is_err() {
-                    if check().is_ok() {
-                        route.metrics.cpu_vision_failures.fetch_add(1, Relaxed);
+                match result {
+                    Ok(true) => {
+                        route.qwen_image_hits.fetch_add(1, Relaxed);
                     }
-                    return Ok(None);
+                    Ok(false) => {
+                        route.metrics.cpu_vision_images.fetch_add(1, Relaxed);
+                    }
+                    Err(_) => {
+                        if check().is_ok() {
+                            route.metrics.cpu_vision_failures.fetch_add(1, Relaxed);
+                        }
+                        return Ok(None);
+                    }
                 }
-                route.metrics.cpu_vision_images.fetch_add(1, Relaxed);
             }
         }
         Ok::<_, anyhow::Error>(Some((ids, images, StopFilter::new(stops))))

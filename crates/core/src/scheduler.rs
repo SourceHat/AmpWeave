@@ -637,6 +637,7 @@ pub struct Scheduler {
     draining: bool,
     hybrid: bool,
     prefix_retention: RecurrentPrefixRetention,
+    prefer_redundant_victims: bool,
     inflight_prefix_reuse: bool,
     generated_prefixes: bool,
 }
@@ -762,6 +763,7 @@ impl Scheduler {
             InklingPrefixPolicy::EXACT_LIMIT,
             crate::flash_next::prefix::MAX_STATE_SLOTS,
         )?;
+        out.prefer_redundant_victims = true;
         out.inflight_prefix_reuse = true;
         out.flexible_mixed_chunk = true;
         Ok(out)
@@ -830,6 +832,7 @@ impl Scheduler {
             draining: false,
             hybrid,
             prefix_retention: InklingPrefixPolicy::Exact.retention(),
+            prefer_redundant_victims: false,
             inflight_prefix_reuse: false,
             generated_prefixes: false,
         })
@@ -1068,6 +1071,29 @@ impl Scheduler {
             self.live.keys().copied().collect(),
             self.prefixes.iter().filter_map(|p| p.state).collect(),
         )
+    }
+
+    // Under Qwen4 snapshot pressure, evict an older checkpoint along an
+    // already retained branch before taking another chat's only checkpoint.
+    // Compare physical page generations: no prompt scans or new cache matches.
+    fn prefix_victim(&self, incoming: &Prefix, oldest: usize) -> usize {
+        if !self.prefer_redundant_victims {
+            return oldest;
+        }
+        self.prefixes
+            .iter()
+            .position(|old| {
+                old.anchor == incoming.anchor
+                    && !old.generated
+                    && std::iter::once(incoming).chain(&self.prefixes).any(|new| {
+                        new.anchor == old.anchor
+                            && !new.generated
+                            && new.scope == old.scope
+                            && new.pages.len() > old.pages.len()
+                            && new.pages.starts_with(&old.pages)
+                    })
+            })
+            .unwrap_or(oldest)
     }
 
     fn remove_prefix(&mut self, index: usize) {
@@ -1743,7 +1769,7 @@ impl Scheduler {
                 if let Some((i, _)) = same_kind.next()
                     && 1 + same_kind.count() >= limit
                 {
-                    self.remove_prefix(i);
+                    self.remove_prefix(self.prefix_victim(&p, i));
                 }
             } else {
                 while self.prefixes.len() >= self.pool.pages.len() {
@@ -2288,6 +2314,85 @@ mod tests {
                 return Ok(checkpoints);
             }
         }
+    }
+
+    #[test]
+    fn qwen4_busy_thread_does_not_displace_a_long_conversation() -> Result<()> {
+        let now = Instant::now();
+        for slots in [2usize, 4] {
+            for edit in [false, true] {
+                let mut s = Scheduler::new_qwen4(1_947_136, slots, 524_288, 1_048_576)?;
+                s.configure_recurrent_prefixes(RecurrentPrefixRetention {
+                    exact: slots,
+                    anchors: slots,
+                })?;
+                s.set_chunks(4096, 256)?;
+                s.submit(request(1, 192_125, 1, 1, now)).unwrap();
+                finish_prefill(&mut s, 1)?;
+                // Other turns share one rapidly growing prompt on this same worker.
+                for turn in 0..(slots + 3) {
+                    let id = turn as u64 + 2;
+                    s.submit(request(id, 98_405 + turn * 6_144, 1, 2, now))
+                        .unwrap();
+                    finish_prefill(&mut s, id)?;
+                }
+                let mut reply = request(20, 193_211, 1, 1, now);
+                if edit {
+                    Arc::make_mut(&mut reply.prompt.0)[191_500] = u32::MAX;
+                }
+                s.submit(reply).unwrap();
+                let turn = s.next_turn()?;
+                let expected = if edit { 192_000 - 4_096 } else { 192_000 };
+                assert_eq!(
+                    turn.admitted[0].cached_tokens, expected,
+                    "slots={slots} edit={edit}"
+                );
+                assert_eq!(turn.admitted[0].restore_state, Some(snapshot(1, expected)));
+                assert!(s.state_owners().1.len() <= 2 * slots);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_same_scope_fork_survives_short_sibling_and_real_page_pressure() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Scheduler::new_qwen4(32_768, 2, 32_768, 32_768)?;
+        s.configure_recurrent_prefixes(RecurrentPrefixRetention {
+            exact: 2,
+            anchors: 2,
+        })?;
+        s.set_chunks(1024, 256)?;
+        s.submit(request(1, 24_630, 1, 1, now)).unwrap();
+        finish_prefill(&mut s, 1)?;
+        for id in 2..=7 {
+            let mut short = request(id, 512 * id as usize + 1, 1, 1, now);
+            Arc::make_mut(&mut short.prompt.0)[44] = 123_456;
+            s.submit(short).unwrap();
+            finish_prefill(&mut s, id)?;
+        }
+        let mut fork = request(8, 24_640, 1, 1, now);
+        Arc::make_mut(&mut fork.prompt.0)[23_000] = 777;
+        s.submit(fork).unwrap();
+        let turn = s.next_turn()?;
+        assert_eq!(turn.admitted[0].restore_state, Some(snapshot(1, 20_480)));
+        assert_eq!(turn.admitted[0].cached_tokens, 20_480);
+        s.completed(turn.batch.unwrap())?;
+        finish_prefill(&mut s, 8)?;
+        // A distinct scope needs almost the whole pool: reclaim even the
+        // protected chain rather than stalling admission or reusing stale pages.
+        s.submit(request(9, 32_767, 1, 2, now)).unwrap();
+        let turn = s.next_turn()?;
+        assert_eq!(turn.admitted[0].cached_tokens, 0);
+        assert_eq!(s.kv_page_counts().live, 128);
+        assert!(s.state_owners().1.is_empty());
+        s.completed(turn.batch.unwrap())?;
+        finish_prefill(&mut s, 9)?;
+        s.submit(request(10, 24_640, 1, 1, now)).unwrap();
+        let turn = s.next_turn()?;
+        assert_eq!(turn.admitted[0].restore_state, None);
+        assert_eq!(turn.admitted[0].cached_tokens, 0);
+        Ok(())
     }
 
     #[test]
