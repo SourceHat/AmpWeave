@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="RELEASE.md"><img src="docs/assets/platform.svg" alt="v0.2.0 · CUDA 13.1 · Linux x86-64 · Apache 2.0" width="380"></a>
+  <a href="RELEASE.md"><img src="docs/assets/platform.svg" alt="v0.2.1 · CUDA 13.1 · Linux x86-64 · Apache 2.0" width="380"></a>
 </p>
 
 <p align="center">
@@ -22,8 +22,12 @@ It streams text and tool calls, validates structured JSON, and accepts
 ordered images on supported checkpoints. Paged KV, prefix reuse, and
 verified speculative decoding let multiple requests share the same GPUs.
 
-**[Download Linux CUDA binaries](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.0/ampweave-0.2.0-linux-x86_64-cuda13.1.tar.gz)**
- · [Source archive](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.0/ampweave-0.2.0-source.tar.gz)
+**New in 0.2.1:** Qwen4 keeps independent conversations warm when another
+conversation advances through several checkpoints. Repeated images can
+reuse CPU projections. See [cache behavior and limits](RELEASE.md).
+
+**[Download Linux CUDA binaries](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.1/ampweave-0.2.1-linux-x86_64-cuda13.1.tar.gz)**
+ · [Source archive](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.1/ampweave-0.2.1-source.tar.gz)
  · [Release notes](RELEASE.md)
  · [Model recipes](docs/model-recipes.md)
  · [Qualification](docs/qualification.md)
@@ -44,8 +48,8 @@ any download cache. The CPU image encoder needs host memory and CPU time;
 the GPU still runs the language model.
 
 ```sh
-release=https://github.com/SourceHat/AmpWeave/releases/download/v0.2.0
-archive=ampweave-0.2.0-linux-x86_64-cuda13.1.tar.gz
+release=https://github.com/SourceHat/AmpWeave/releases/download/v0.2.1
+archive=ampweave-0.2.1-linux-x86_64-cuda13.1.tar.gz
 curl -fLO "$release/$archive"
 curl -fLO "$release/SHA256SUMS"
 awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c - &&
@@ -58,7 +62,7 @@ ampweave --version
 ampweave doctor --build-only
 ```
 
-Expect `ampweave 0.2.0` and `"native_build": true`. The build check does
+Expect `ampweave 0.2.1` and `"native_build": true`. The build check does
 not allocate a GPU. Next, [download the checkpoint](#download-the-checkpoint).
 
 ### Build
@@ -71,7 +75,7 @@ CMake 3.24+, a CUDA-compatible C++ compiler, Git, and Rustup. The repository
 pins Rust 1.97.1.
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/SourceHat/AmpWeave.git
+git clone --branch v0.2.1 --depth 1 https://github.com/SourceHat/AmpWeave.git
 cd AmpWeave
 
 cargo run --release --locked -p ampweave-tools -- \
@@ -170,6 +174,9 @@ results for this release. Cyber-Frost NVFP4 uses external vLLM.
 [See every status](docs/model-support-matrix.md#other-endpoints).
 
 ## Performance
+
+For the 0.2.1 Qwen4 cache replay, see the
+[patch qualification](docs/qualification.md#qwen4-cache-replay).
 
 The main decode and prefill tables show 0.2.0 on SM80, using the same
 settings and prompts as the [0.1.1 controls](docs/qualification.md#comparison-with-011).

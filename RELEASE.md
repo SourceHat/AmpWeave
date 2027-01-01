@@ -1,57 +1,36 @@
-# AmpWeave 0.2.0
+# AmpWeave 0.2.1
 
-This release targets Linux x86-64 and CUDA 13.1. The
-[prebuilt archive](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.0/ampweave-0.2.0-linux-x86_64-cuda13.1.tar.gz)
-contains the native server, replay and checkpoint tools, a small synthetic
-fixture, documentation, benchmarks and dependency notices. Download the
-[matching source](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.0/ampweave-0.2.0-source.tar.gz)
-or see the [qualification report](docs/qualification.md) for measured results.
+This patch reduces repeated work in long Qwen4 conversations. It targets
+Linux x86-64 with CUDA 13.1. Download the [native archive](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.1/ampweave-0.2.1-linux-x86_64-cuda13.1.tar.gz)
+or [matching source](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.1/ampweave-0.2.1-source.tar.gz).
+See the [qualification record](docs/qualification.md) for the measured scope.
 
-## Migrating from 0.1.1
+## Changes for Qwen4
 
-1. Install the archive in a new directory. Verify its outer checksum before
-   extraction and the internal checksums afterwards. Keep the previous
-   installation and launch arguments available until the replacement is ready.
-2. Keep your checkpoint, tokenizer, aliases and compatible draft weights
-   together. See the [recipes](docs/model-recipes.md) for image companions,
-   draft switches and memory settings. No checkpoint conversion is needed
-   to upgrade the runtime.
-3. Check the per-request limit in `/v1/models`. Read `ampweave_kv_budget_tokens`
-   and `ampweave_max_running_requests` after readiness. Old capacity figures
-   are not safe configuration inputs: state, prefill scratch and growth
-   reservations now affect the available pool.
-4. Stop sending new requests to the previous worker. Let active and queued
-   counts reach zero, stop it, and start the new executable. Check readiness,
-   run the [API smoke test](docs/serving.md#local-check) and check a real
-   request before restoring traffic. To roll back, drain again and use the
-   previous executable and arguments. In-memory prefixes do not survive restarts.
+- When recurrent checkpoints fill, an advancing conversation preferentially
+  replaces a shorter checkpoint along an already retained branch. Exact
+  checkpoints and edited-tail anchors keep separate limits. The scheduler
+  still requires a complete matching history at the restore boundary.
+- Each worker can reuse up to 16 successful CPU image projections, with
+  a 64 MiB limit. A hit requires the same cache scope, image bytes, position
+  and geometry. Replays read hits before inserting misses so a long history
+  cannot evict every match on the way through. Decoder order is unchanged.
+- Compare `ampweave_cpu_vision_cache_hits_total` with
+  `ampweave_cpu_vision_images_total` to distinguish reuse from new work.
+  Image decoding still runs. Prefix hits and image cache hits are independent.
 
-## Changes for operators
+## Upgrading from 0.2.0
 
-- **Memory:** Nano counts recurrent heads once and charges retained or copied
-  histories and temporary growth. DeepSeek sizes the shared pool against each
-  rank, including draft and compressed-attention state. Qwen4 budgets for
-  page tables and temporary cache allocations.
-- **Concurrency:** optional `AMPWEAVE_KV_SLOT_THRESHOLDS` caps admission by
-  live KV capacity. Omit it to keep the configured slot policy. Forward
-  timing counters cover up to eight concurrent decode lanes.
-- **Images:** the CPU encoder has separate bounded admission. A malformed
-  image returns 400, a full encoder queue returns 429, and an unavailable
-  encoder returns 503. Clients can retry overload with backoff. Image
-  geometry, position and content participate in prefix identity.
-- **Drafts:** sustained prompt prefill could leave DSpark with no eligible
-  decode turns. The worker now interleaves bounded verification turns
-  with prompt processing. Keep the model-specific drafter enabled. Use
-  `"speculative_decoding": false` to check a request against its target.
-  Draft acceptance is workload-dependent.
-- **DeepSeek copy lookup:** with one slot and `--copy-draft`, the server
-  previously rejected a five-token DSpark5 proposal after a lookup miss.
-  Copy hits still propose three tokens. A miss now keeps the full neural
-  proposal within the request's remaining budget. See the
-  [combined lookup and fallback check](docs/serving.md#deepseek-placement).
-- **Scope:** [support status](docs/model-support-matrix.md) applies to the
-  listed hardware and weights. Native HY4 accepts text only. Chat does not
-  accept video or audio. MiMo and Flash Next lack qualifying checkpoints.
+Keep your model, tokenizer, draft weights, context and launch flags. No
+conversion or new service is needed. The CPU projection cache is automatic.
+Cache state is local to a process; a restart, different worker, earlier edit
+or memory pressure can still cause a cold request.
+
+Install alongside the old version. Verify the checksums, stop new placements
+on one worker and let active, queued and CPU image work drain before replacing
+it. Check readiness, a real request and the slot and KV gauges before returning
+it to rotation. To roll back, drain the worker again and launch the old
+executable with its original arguments.
 
 ## Install and verify
 

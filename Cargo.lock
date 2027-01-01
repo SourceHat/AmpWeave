@@ -39,7 +39,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "ampweave"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ampweave-core",
  "ampweave-cuda",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "ampweave-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "ampweave-cuda"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ampweave-core",
  "anyhow",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "ampweave-replay"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ampweave-core",
  "anyhow",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "ampweave-tools"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ampweave-core",
  "ampweave-replay",

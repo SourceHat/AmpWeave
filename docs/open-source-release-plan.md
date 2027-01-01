@@ -5,11 +5,13 @@ A backend is qualified for the listed checkpoint, precision, card layout
 and test scope. A command appearing in `--help`, a successful file inspection
 or a passing synthetic kernel test is insufficient by itself.
 
-## Reading the 0.2.0 results
+## Reading the results
 
-Start with the [qualification report](qualification.md). Match its server
-SHA-256 to `sha256sum bin/ampweave` in the extracted distribution. The
-release manifest records the source commit, binary digests, build targets
+Start with the [qualification report](qualification.md). Match the server
+SHA-256 in the section for your version to `sha256sum bin/ampweave` in the
+extracted distribution. The 0.2.1 patch covers Qwen4 checkpoint replacement
+and CPU projection reuse. The earlier hardware matrix remains labeled 0.2.0.
+The release manifest records the source commit, binary digests, build targets
 and runtime dependencies. A compiled CUDA target is not a hardware result.
 The report covers SM80. It separates automatic capacity measurements from
 short comparisons with 0.1.1 at matched settings.
