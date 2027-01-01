@@ -9,8 +9,9 @@ See the [qualification record](docs/qualification.md) for the measured scope.
 
 - When recurrent checkpoints fill, an advancing conversation preferentially
   replaces a shorter checkpoint along an already retained branch. Exact
-  checkpoints and edited-tail anchors keep separate limits. The scheduler
-  still requires a complete matching history at the restore boundary.
+  checkpoints and edited-tail anchors keep separate limits. A short follow-up
+  keeps its matching edit anchor recent even when it creates no new checkpoint.
+  The scheduler still requires a complete matching history at the restore boundary.
 - Each worker can reuse up to 16 successful CPU image projections, with
   a 64 MiB limit. A hit requires the same cache scope, image bytes, position
   and geometry. Replays read hits before inserting misses so a long history

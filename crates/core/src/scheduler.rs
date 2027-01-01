@@ -637,7 +637,7 @@ pub struct Scheduler {
     draining: bool,
     hybrid: bool,
     prefix_retention: RecurrentPrefixRetention,
-    prefer_redundant_victims: bool,
+    qwen4_retention: bool,
     inflight_prefix_reuse: bool,
     generated_prefixes: bool,
 }
@@ -763,7 +763,7 @@ impl Scheduler {
             InklingPrefixPolicy::EXACT_LIMIT,
             crate::flash_next::prefix::MAX_STATE_SLOTS,
         )?;
-        out.prefer_redundant_victims = true;
+        out.qwen4_retention = true;
         out.inflight_prefix_reuse = true;
         out.flexible_mixed_chunk = true;
         Ok(out)
@@ -832,7 +832,7 @@ impl Scheduler {
             draining: false,
             hybrid,
             prefix_retention: InklingPrefixPolicy::Exact.retention(),
-            prefer_redundant_victims: false,
+            qwen4_retention: false,
             inflight_prefix_reuse: false,
             generated_prefixes: false,
         })
@@ -1077,7 +1077,7 @@ impl Scheduler {
     // already retained branch before taking another chat's only checkpoint.
     // Compare physical page generations: no prompt scans or new cache matches.
     fn prefix_victim(&self, incoming: &Prefix, oldest: usize) -> usize {
-        if !self.prefer_redundant_victims {
+        if !self.qwen4_retention {
             return oldest;
         }
         self.prefixes
@@ -1094,6 +1094,35 @@ impl Scheduler {
                     })
             })
             .unwrap_or(oldest)
+    }
+
+    fn touch_prefix(&mut self, index: usize) {
+        let hit = &self.prefixes[index];
+        // A short follow-up can hit the exact state without creating a new
+        // edit anchor. Keep its nearest retained ancestor hot as well.
+        let anchor = if self.qwen4_retention && !hit.anchor && !hit.generated {
+            self.prefixes
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    p.anchor && p.scope == hit.scope && hit.pages.starts_with(&p.pages)
+                })
+                .max_by_key(|(_, p)| p.pages.len())
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+        if index + 1 == self.prefixes.len() && anchor.is_none_or(|i| i + 1 == index) {
+            return;
+        }
+        let prefix = self.prefixes.remove(index).expect("prefix exists");
+        if let Some(i) = anchor {
+            let i = if i > index { i - 1 } else { i };
+            let anchor = self.prefixes.remove(i).expect("anchor exists");
+            self.prefixes.push_back(anchor);
+        }
+        self.prefixes.push_back(prefix);
+        self.prefix_revision = self.prefix_revision.wrapping_add(1);
     }
 
     fn remove_prefix(&mut self, index: usize) {
@@ -1430,12 +1459,8 @@ impl Scheduler {
             self.pool.retain(page, false);
         }
         let needed = total - pages.len();
-        if let Some((_, index)) = hit
-            && index + 1 < self.prefixes.len()
-        {
-            let prefix = self.prefixes.remove(index).expect("prefix exists");
-            self.prefixes.push_back(prefix);
-            self.prefix_revision = self.prefix_revision.wrapping_add(1);
+        if let Some((_, index)) = hit {
+            self.touch_prefix(index);
         }
         while self.pool.free.len() < needed && self.evict_idle_tail(needed) {}
         if self.pool.free.len() < needed {
@@ -2350,6 +2375,38 @@ mod tests {
                 assert_eq!(turn.admitted[0].restore_state, Some(snapshot(1, expected)));
                 assert!(s.state_owners().1.len() <= 2 * slots);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_exact_hit_protects_its_edit_anchor_across_a_new_sibling() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Scheduler::new_qwen4(691_456, 2, 524_288, 1_048_576)?;
+        s.configure_recurrent_prefixes(RecurrentPrefixRetention {
+            exact: 2,
+            anchors: 2,
+        })?;
+        s.set_chunks(4096, 256)?;
+        s.submit(request(1, 192_049, 1, 1, now)).unwrap();
+        finish_prefill(&mut s, 1)?;
+        for scope in [2, 3] {
+            for i in 0..5 {
+                let id = 10 * scope as u64 + i;
+                s.submit(request(id, 17_438 + 4608 * i as usize, 1, scope, now))
+                    .unwrap();
+                finish_prefill(&mut s, id)?;
+            }
+            let mut follow = request(100 + scope as u64, 192_177, 1, 1, now);
+            if scope == 3 {
+                Arc::make_mut(&mut follow.prompt.0)[191_457] = u32::MAX;
+            }
+            s.submit(follow).unwrap();
+            let turn = s.next_turn()?;
+            let n = if scope == 2 { 192_000 } else { 187_904 };
+            assert_eq!(turn.admitted[0].restore_state, Some(snapshot(1, n)));
+            s.completed(turn.batch.unwrap())?;
+            s.finish(100 + scope as u64);
         }
         Ok(())
     }

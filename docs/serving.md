@@ -222,7 +222,8 @@ Qwen4 keeps a limited number of recurrent checkpoints. When the exact or
 edited-tail quota fills, the scheduler first looks for a shorter checkpoint
 on a branch that already has a longer one. Both must share the same cache
 scope, checkpoint kind and physical page history. Otherwise it replaces the
-least recently used checkpoint of that kind. A fork before the retained
+least recently used checkpoint of that kind. An exact hit also refreshes
+the nearest retained edit anchor on that branch. A fork before the retained
 boundary or pressure on the shared KV pool can still require a fresh prefill.
 
 Qwen4 n-gram lookup reads only requested rows from the checkpoint. On Linux,
