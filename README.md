@@ -22,9 +22,10 @@ It streams text and tool calls, validates structured JSON, and accepts
 ordered images on supported checkpoints. Paged KV, prefix reuse, and
 verified speculative decoding let multiple requests share the same GPUs.
 
-**New in 0.2.1:** Qwen4 keeps independent conversations warm when another
-conversation advances through several checkpoints. Repeated images can
-reuse CPU projections. See [cache behavior and limits](RELEASE.md).
+**New in 0.2.1:** Qwen4 preferentially keeps checkpoints from different
+conversations and reuses CPU image projections. In an interleaved test,
+a returning 192K-token prompt reused 192,000 tokens instead of starting
+over. See [cache behavior and limits](RELEASE.md).
 
 **[Download Linux CUDA binaries](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.1/ampweave-0.2.1-linux-x86_64-cuda13.1.tar.gz)**
  · [Source archive](https://github.com/SourceHat/AmpWeave/releases/download/v0.2.1/ampweave-0.2.1-source.tar.gz)

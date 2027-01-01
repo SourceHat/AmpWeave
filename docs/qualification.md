@@ -1,4 +1,123 @@
-# AmpWeave 0.2.0 qualification
+# AmpWeave 0.2.1 qualification
+
+## Qwen4 cache replay
+
+Executable SHA-256: `98a1e39cd3b0851a80a8ef4ed9d4004f95763e15974c6151f7affcdd52ffb3c6`.
+
+The first replay used one 48 GiB SM80 GPU with Qwen4 35B A3B EXL3 K8,
+CPU vision, Q8 KV, MTP and lookup enabled. The control and candidate ran
+one at a time on the same 110 W device. Both reported 692,736 shared KV
+tokens and two active slots. The measured interval runs from HTTP submission
+to the first nonempty generated delta, excluding initial role announcements.
+The first table compares individual synthetic requests, not percentiles.
+
+| Request | Input | 0.2.0 cached | 0.2.1 cached | 0.2.0 first output | 0.2.1 first output |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial prompt | 192,049 | 0 | 0 | 162.04 s | 164.46 s |
+| Return after a competing conversation | 192,177 | 0 | 192,000 | 176.07 s | 0.40 s |
+| Edited return after a third conversation | 192,177 | 0 | 187,904 | 173.46 s | 5.30 s |
+
+The initial prompt placed a verification code at the beginning of a long
+log. Each competing conversation grew through five turns, from 17,438
+to 35,870 tokens in steps of 4,608. The original conversation then returned
+with 128 more tokens. After the third conversation advanced, one token
+near the end of the original log changed. The model retrieved the expected
+code in each case. With a different cache key the same 192,177-token
+prompt restored zero tokens in both versions (176.32 s on the control,
+172.69 s on the patch). A second 0.2.0 run after the patch took 166.78 s
+for the initial prompt, 176.44 s for the return and 172.49 s for the
+edited return, again with no reuse.
+The improvement comes from avoiding recomputation; it does not speed up
+a genuinely cold prompt.
+
+To reproduce the scheduler interleaving without a GPU, run
+`cargo test --locked -p ampweave-core --lib qwen4_exact_hit_protects`.
+For the hardware replay use the [refreshed K8 weights](model-recipes.md#reproduce-the-qwen4-benchmarks)
+and a dedicated server. Enable CPU vision, MTP depth 2, short MTP depth 3,
+mixed drafts, INT8 draft head and experts, prompt lookup depth 64 and
+generated lookup. Use temperature 0, seed 1729, no thinking, and independent
+stable `prompt_cache_key` values for the three histories. Send full histories
+on each Chat Completions call. Read `usage.prompt_tokens_details.cached_tokens`
+from the final usage event with `stream_options.include_usage` enabled.
+The system does not need a gateway or an explicit session pin for this test.
+
+For a separate context check, a synthetic archive held three distinct labels
+near the beginning, middle and end. The first input had 261,974 tokens.
+Extending the archive to 523,862 tokens restored 261,888 tokens and took
+485.73 seconds to first text while processing the new portion. An immediate
+replay restored 523,776 tokens and took 0.29 seconds to first text. All three
+responses returned the expected labels in order. This is a retrieval check,
+not a general long-context quality score.
+
+### Replaying an image
+
+A 256 by 256 solid red PNG produced the correct answer on both builds.
+The full prompt was only 102 tokens, shorter than a decoder page, so
+each call reported zero cached prompt tokens. The CPU encoder ran twice
+on 0.2.0. On 0.2.1 it ran once and the repeated call used the projection
+cache. Changing the cache key caused a new projection. In a separate
+red, blue, red sequence, the encoder ran twice, with one hit and three
+correct color answers. The real CPU encoder also produced identical
+131,072-element embedding buffers on cold and replay paths.
+
+The first and repeated image took 7.72 and 9.23 seconds to first text
+on 0.2.0 and 1.95 and 0.14 seconds on 0.2.1. Host CPU load varied between
+runs. The counter changes and same-build repeats establish reuse; the
+different first-call times do not establish a faster vision tower. The
+second stock run took 1.78 and 1.85 seconds for the same two images;
+its encoder still ran twice.
+
+The replay checked a function call, its streamed result, and a follow-up
+that retained assistant reasoning. Greedy and seeded sampling on the patch
+also matched their respective speculation-disabled controls. All tests use
+synthetic inputs. A change of worker, cache scope or earlier history can
+still cause a miss, as can exhausting the KV pool or both checkpoint quotas.
+
+### Decode controls on 48 GiB
+
+In the three interleaved launches the median single-stream rate across six
+counting responses was 46.32, 47.46 and 47.42 tokens/s, in control, patch,
+control order. The two-call trials completed 63.19, 63.25 and 63.23
+output tokens/s including request overhead. The server reached two active
+calls on each launch. The patch also served two independent growing
+conversations through three simultaneous rounds with correct per-conversation
+answers. Both reused 17,920 tokens on the last round.
+
+As a separate check, the bundled benchmark's counting workload measured
+47.43 tokens/s per single decode on 0.2.1 and 47.59 on the final control.
+Aggregate two-client decode was 68.06 and 68.47 tokens/s respectively.
+These are medians of seven measured runs after warmup. Single decode uses
+the server's decode duration; aggregate decode starts at first visible
+output and ends when both streams finish. A separate prompt-copy test
+showed more variability with speculative lookup. These measurements do
+not establish a change in raw generation speed.
+
+### Four-slot replay on 64 GiB
+
+A second SM80 card ran the executable extracted from the binary archive.
+Both builds used a 175 W limit, 1,947,904 shared KV tokens, a 1,048,576-token
+per-request cap and four active slots. To test both checkpoint quotas, each
+competing conversation advanced through seven turns. The original prompt
+contained 24,625 tokens. On the 24,753-token return the control restored
+zero tokens (14.67 s to first text); 0.2.1 restored 24,576 (0.20 s).
+After an edit, the control again restored zero (14.75 s); 0.2.1 restored
+20,480 (2.77 s). The second stock control took 14.71 and 14.82 s for
+the two returns, with no reuse. Changing the key restored zero on
+the patched server.
+
+Four simultaneous conversations returned their respective labels correctly
+over three rounds, with prefix reuse on both follow-ups. The packaged
+checker passed streaming and non-streaming JSON object and schema checks
+and greedy draft parity. The first control and patched engine measured
+52.81 and 52.17 tokens/s solo and 126.89 and 125.38 tokens/s at width four,
+respectively, using the same seven-run decode method as on the 48 GiB card.
+The final control measured 52.79 and 126.88 tokens/s. All three launches
+retained the same KV capacity and reached four simultaneous requests.
+
+## Historical 0.2.0 qualification
+
+The remaining tables and checks below describe 0.2.0. They were not
+rerun as a full hardware matrix for this Qwen4 patch.
 
 **Release evidence.** 33 launch configurations, including 28 for chat,
 with 1,142 checks in the main runs. Repeats with different served
