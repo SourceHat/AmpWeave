@@ -717,6 +717,15 @@ impl Gpu {
         Ok(self.ctx.mem_get_info()?)
     }
 
+    // Async frees of a preceding image's scratch can still be queued. Sample
+    // after this stream retires them, while charging all live embeddings.
+    fn free_for_image(&self) -> Result<usize> {
+        if self.ctx.has_async_alloc() {
+            self.synchronize()?;
+        }
+        Ok(self.memory()?.0)
+    }
+
     pub(crate) fn compute_capability(&self) -> Result<(i32, i32)> {
         Ok((
             self.ctx

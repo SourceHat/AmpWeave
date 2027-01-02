@@ -4,7 +4,8 @@ Use the [deployment recipes](model-recipes.md) for loader arguments,
 draft weights and companion encoders. The [qualification record](qualification.md)
 lists exact test coverage, timings, memory and limitations. The tables
 below are the v0.2.0 baseline. The [v0.2.1 replay](qualification.md#qwen4-cache-replay)
-separately covers the updated Qwen4 cache paths.
+covers the original Qwen4 cache changes. See [0.2.2 qualification](qualification.md#multi-image-chat)
+for the shared vision and checkpoint changes.
 
 ## Qualified chat paths
 

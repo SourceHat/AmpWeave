@@ -218,10 +218,11 @@ compatible MTP block. `--int8-draft-head` and `--int8-draft-experts` are
 options for the Qwen4 draft path; the target still verifies proposals with
 its original weights.
 
-Qwen4 keeps a limited number of recurrent checkpoints. When the exact or
+Recurrent decoders keep a limited number of checkpoints. When the exact or
 edited-tail quota fills, the scheduler first looks for a shorter checkpoint
 on a branch that already has a longer one. Both must share the same cache
-scope, checkpoint kind and physical page history. Otherwise it replaces the
+scope and checkpoint kind. The scheduler compares physical page generations
+or, for copied private histories, the retained token prefix. Otherwise it replaces the
 least recently used checkpoint of that kind. An exact hit also refreshes
 the nearest retained edit anchor on that branch. A fork before the retained
 boundary or pressure on the shared KV pool can still require a fresh prefill.
@@ -279,9 +280,9 @@ the tradeoff.
 Use inline PNG or JPEG data URLs. The server does not fetch remote images.
 The prefix cache keys include image bytes, position and layout, so a
 different image or order cannot reuse the old image state. Image processing
-precedes decoder prefix lookup. Qwen4 workers reuse up to 16 successful CPU
+precedes decoder prefix lookup. Vision workers reuse up to 16 successful CPU
 projections (64 MiB total) within the same cache scope, keyed by image digest,
-position and geometry. Image decoding and validation still run. A decoder
+position and geometry. A hit skips pixel expansion and CPU projection. A decoder
 prefix hit and a CPU projection hit are independent. For a small PNG on
 Linux and a loopback server without a token, send:
 
@@ -310,11 +311,23 @@ curl -fsS http://127.0.0.1:8000/v1/responses \
 JSON
 ```
 
-Images consume prompt positions. DeepSeek 1214 allows up to 1,024 image
-positions per image and 2,048 in total. Inkling allows 2,048 in total.
-Nano allows 4,096, including row separators and end markers. Qwen and
-GLM use the checkpoint's processor limits. Text and output still need room
-in the request context. Malformed or oversized image parts are rejected.
+### Screenshot resolution and limits
+
+Each image has its own processing budget. Across turns, all expanded images,
+text, special tokens, and any row separators must fit the serving context
+with room for output. There is no fixed image count. The server checks
+the expanded length before projecting images. It never removes old turns.
+Live embedding storage is still subject to host and device capacity.
+
+Vision chat endpoints accept inline PNG or JPEG request bodies up to
+256 MiB including base64 and JSON (or the text limit if larger). Allow
+for limits on any proxy in front of the engine. Source frames can contain
+up to 67,108,864 pixels with at most 32,768 pixels on either side. The
+encoder may work at a lower resolution. Qwen, MiMo and GLM follow the
+checkpoint processor. Inkling fits the full frame into 2,048 positions,
+DeepSeek 1214 into 1,024, and Nano uses its 1,540-pixel longest side.
+For tiny text, include a close-up alongside the full screenshot.
+
 Text-only chat servers
 reject image input; audio and video chat parts return HTTP 400. Use
 `serve-wan` to generate video from text or a first frame.
@@ -330,7 +343,7 @@ active encoder checks for cancellation between layers and images.
 | --- | --- |
 | `ampweave_cpu_vision_inflight` | Requests encoding images or waiting for the CPU encoder |
 | `ampweave_cpu_vision_images_total` | Images successfully projected on CPU |
-| `ampweave_cpu_vision_cache_hits_total` | Qwen4 image projections reused from the worker's CPU cache |
+| `ampweave_cpu_vision_cache_hits_total` | Image projections reused from the worker's CPU cache |
 | `ampweave_cpu_vision_us_total` | Cumulative projection and cache lookup time in microseconds, excluding the wait |
 | `ampweave_cpu_vision_failures_total` | CPU encoder or prompt worker faults, excluding ordinary input errors |
 | `ampweave_encoded_images_total` | Images prepared by the decoder after prefix filtering |
@@ -461,7 +474,8 @@ These allocations are specific to this checkpoint and setup.
 | Placement fails or the KV floor does not fit | Verify the number and order of GPU UUIDs, peer links, free memory, weights and draft choice. Lower the shared floor where appropriate; keep paired DeepSeek budget flags equal. |
 | Unexpected context or fewer slots | Read the three [live capacity metrics](#memory-and-concurrency). Check the request cap, page rounding, configured ceiling and threshold environment variable. |
 | Images rejected with 400 | Check `capabilities.image`, the endpoint's data URL shape, the image budget and space for output. Shrink the image or send fewer parts. |
-| HTTP 429 | A bounded queue is full. Back off before retrying; use `ampweave_cpu_vision_inflight` to distinguish image pressure from decoder load. |
+| HTTP 413 | The encoded body exceeds the upload limit. Check JSON size including base64 and any proxy limits. |
+| HTTP 429 | A bounded queue is full. Large uploads and queued image rows share worker capacity. Back off before retrying; use `ampweave_cpu_vision_inflight` to distinguish image pressure from decoder load. |
 | Image encoder unavailable (503) | Check the worker and CPU failure counter. Verify the exact encoder companion and available host memory before restarting. |
 | HTTP 422 or a structured stream error | Inspect the final event and output limit. Request a simpler schema or allow more generation tokens. |
 | No accepted draft tokens | Verify the [family switches](#speculative-decoding), compatible weights, request overrides and proposal counter. A lookup-only drafter needs a repeated sequence. |

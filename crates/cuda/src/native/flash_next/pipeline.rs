@@ -893,7 +893,11 @@ impl Pipeline {
                 "invalid Flash Next image coordinates"
             );
             last = end;
-            let free = input.gpu.memory()?.0 as u64;
+            let free = if site.encoder.is_some() && !image.patches.is_empty() {
+                input.gpu.free_for_image()?
+            } else {
+                input.gpu.memory()?.0
+            } as u64;
             let current = self.input_memory[0].saturating_sub(free);
             let available = free.saturating_sub(self.limits.reserve_bytes).min(
                 self.limits

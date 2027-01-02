@@ -578,7 +578,7 @@ impl Encoder {
         let tmp_elements = mlp_elements.max(output_elements);
         let padded = rows * cfg.num_heads * ATTENTION_WIDTH;
         let bytes = self.encode_bytes(image.text_tokens);
-        if bytes > gpu.memory()?.0.min(limit) {
+        if bytes > limit || (bytes > gpu.memory()?.0 && bytes > gpu.free_for_image()?) {
             return Err(ImageRejection::DeviceMemory.into());
         }
         let mut s = Scratch {

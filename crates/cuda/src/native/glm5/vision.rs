@@ -490,7 +490,7 @@ impl Encoder {
         let angles = gh.max(gw) * 32;
         let bytes = 4 * (core + tmp + partial + angles)
             + 2 * (5 * core + chunk + 2 * ff + dense + out + image.patches.len());
-        if bytes > memory.min(gpu.memory()?.0) {
+        if bytes > memory.min(gpu.free_for_image()?) {
             return Err(ImageRejection::DeviceMemory.into());
         }
         let mut s = Scratch {

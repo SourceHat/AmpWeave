@@ -404,7 +404,7 @@ impl Encoder {
         let result = image.tokens * text;
         let temporary = 4 * (2 * rows * h + chunk * h + a + b + positions * 32 + 6 * rows)
             + 2 * (input + act + 2 * rows * (q + kv) + result + image.patches.len());
-        if temporary > budget.min(gpu.memory()?.0) {
+        if temporary > budget.min(gpu.free_for_image()?) {
             return Err(ImageRejection::DeviceMemory.into());
         }
         let mut s = Scratch {
