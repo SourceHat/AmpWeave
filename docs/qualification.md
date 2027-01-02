@@ -1,4 +1,62 @@
-# AmpWeave 0.2.1 qualification
+# AmpWeave 0.2.2 qualification
+
+## Multi-image chat
+
+Executable SHA-256: `e3fe5c9d2d0deb72b890b2356494640514a74919ffd18a37f1df34e23d3203b5`.
+
+On one 48 GiB SM80 GPU, Qwen4 35B A3B EXL3 K8 received a synthetic red
+3840x2160 image, an assistant acknowledgment and a blue 7680x4320 image.
+The final question asked for both colors in order. Chat Completions and
+Responses returned HTTP 400 (vision patch budget) on 0.2.1 before projection.
+The 0.2.2 CUDA vision run returned **red, blue** on both APIs. Each prompt
+had 24,550 tokens, including 8,160 and 16,320 image positions. A separate
+Responses request with a noisy blue image used 99,596,900 bytes of JSON
+and returned both colors correctly. These are direct engine tests. They
+do not measure a proxy's upload limits, OCR accuracy or CPU vision latency.
+
+The new engine sizes the full prompt before projection and retires deferred
+CUDA scratch before testing whether the next image fits. It still charges live
+embeddings and respects the operator's memory reserve. The CUDA vision run
+had one slot and 346,368 KV positions. The control used CPU vision; its
+rejection occurs in the shared prompt builder before either encoder runs.
+
+### Processor and scheduler tests
+
+The opt-in display test decoded 3840x2160, 7680x4320 and 8192x4320 PNGs
+using all five chat preprocessing paths: Qwen-compatible (also used by
+MiMo), GLM, Inkling, DeepSeek 1214 and Mistral Nano. That test uses
+synthetic processor settings. A model can scale down the full frame.
+The test checks valid patch layouts, not the output quality of every
+checkpoint. Run it without model weights:
+
+```sh
+cargo test --release --locked -p ampweave --lib display_screenshots_decode_on_every_chat_processor -- --ignored --nocapture
+```
+
+The default tests cover nine full-HD screenshots (18,360 image positions),
+exact context boundaries, row separators, malformed images, cache isolation,
+cancellation and retained branches in shared-page and private-history decoders.
+A Mistral HTTP fixture verifies a hit for the repeated image and misses for
+changed bytes or a new cache scope. No snapshot or restore quota was raised.
+
+### CPU projection and cache checks
+
+With the same model on the same card, the normal CPU vision configuration
+retained two active slots and 692,736 KV positions. Two smaller color images
+(256x256 and 320x256) used two CPU projections on the first call, two cache
+hits on replay and two new projections after a scope change. The three
+answers preserved color order. End-to-end times were 3.90, 0.26 and 4.07 s.
+These individual timings do not establish a speedup for cold 8K processing.
+
+Two overlapping conversations recovered their own labels over three turns.
+After a competing history grew through five turns, a 24,753-token return
+restored 24,576 positions, an edit restored 20,480, and a different scope
+restored none. Tool call/result, reasoning replay, streaming and non-streaming
+JSON, and greedy and seeded draft parity also passed. The high-resolution
+generation test used CUDA vision; the other processor families were checked
+with synthetic input tests, not a new full hardware matrix.
+
+## Historical 0.2.1 qualification
 
 ## Qwen4 cache replay
 
