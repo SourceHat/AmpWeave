@@ -1,10 +1,8 @@
 //! Mistral 5 Nano's embedded Pixtral tower. Load one projection at a time
 //! so idle text replicas do not pin a second copy of the encoder in RAM.
 use super::*;
+use crate::ampweave::vision::{InlineImage, PlannedImage};
 use crate::gguf::{Archive, WeightType};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader};
-use std::io::Cursor;
 
 pub const IMAGE: u32 = 10;
 pub const BREAK: u32 = 12;
@@ -27,70 +25,57 @@ pub fn append_tokens(ids: &mut Vec<u32>, image: &ImageInput) {
     }
 }
 
-pub fn inlined(url: &str, remaining: usize) -> Result<ImageInput> {
-    let (mime, data) = url
-        .split_once(";base64,")
-        .context("expected inline image")?;
-    let format = match mime {
-        "data:image/png" => ImageFormat::Png,
-        "data:image/jpeg" => ImageFormat::Jpeg,
-        _ => anyhow::bail!("expected inline PNG or JPEG"),
-    };
-    let bytes = STANDARD.decode(data)?;
-    let reader = || ImageReader::with_format(Cursor::new(&bytes), format);
-    let (w, h) = reader().into_dimensions()?;
+pub fn inlined(uri: &str, remaining: usize) -> Result<ImageInput> {
+    let plan = plan(uri)?;
     ensure!(
-        w > 0 && h > 0 && w <= 32768 && h <= 32768 && u64::from(w) * u64::from(h) <= 32 << 20,
-        "invalid Mistral image dimensions"
+        plan.input.tokens <= remaining,
+        "Mistral image exceeds the remaining token budget"
     );
+    plan.prepare()
+}
+
+pub fn plan(uri: &str) -> Result<PlannedImage<'static>> {
+    let source = InlineImage::read(uri)?;
+    let (w, h) = (source.width, source.height);
     let scale = (MAX_SIDE as f64 / w.max(h) as f64).min(1.);
     let units = |n: u32| {
         (((n as f64 * scale).round() as usize + UNIT / 2) / UNIT).clamp(1, MAX_SIDE / UNIT)
     };
     let (rows, cols) = (units(h), units(w));
     let tokens = rows * (cols + 1);
-    ensure!(
-        tokens <= remaining,
-        "Mistral image exceeds the remaining token budget"
-    );
-    let rgb = reader().decode()?.into_rgb8();
-    let axis = |n: u32, target: usize| {
-        (0..target)
-            .map(|i| {
-                let x =
-                    ((i as f64 + 0.5) * n as f64 / target as f64 - 0.5).clamp(0., (n - 1) as f64);
-                (x as u32, (x as u32 + 1).min(n - 1), x.fract() as f32)
-            })
-            .collect::<Vec<_>>()
-    };
-    let ys = axis(h, rows * UNIT);
-    let xs = axis(w, cols * UNIT);
-    let mean = [0.48145466, 0.4578275, 0.40821073];
-    let std = [0.26862954, 0.2613026, 0.2757771];
-    let mut patches = Vec::with_capacity(rows * cols * 4 * PATCH_IN);
-    for py in ys.chunks_exact(PATCH) {
-        for px in xs.chunks_exact(PATCH) {
-            for c in 0..3 {
-                for &(y0, y1, dy) in py {
-                    for &(x0, x1, dx) in px {
-                        let pixel = |x, y| rgb.get_pixel(x, y)[c] as f32;
-                        let line = |y| (1. - dx) * pixel(x0, y) + dx * pixel(x1, y);
-                        let value = ((1. - dy) * line(y0) + dy * line(y1)) / 255.;
-                        patches.push(f16::from_f32((value - mean[c]) / std[c]).to_bits());
+    let input = source.layout(rows * 2, cols * 2, tokens);
+    Ok(PlannedImage::new(input, move || {
+        let rgb = source.decode()?.into_rgb8();
+        let axis = |n: u32, target: usize| {
+            (0..target)
+                .map(|i| {
+                    let x = ((i as f64 + 0.5) * n as f64 / target as f64 - 0.5)
+                        .clamp(0., (n - 1) as f64);
+                    (x as u32, (x as u32 + 1).min(n - 1), x.fract() as f32)
+                })
+                .collect::<Vec<_>>()
+        };
+        let ys = axis(h, rows * UNIT);
+        let xs = axis(w, cols * UNIT);
+        let mean = [0.48145466, 0.4578275, 0.40821073];
+        let std = [0.26862954, 0.2613026, 0.2757771];
+        let mut patches = Vec::with_capacity(rows * cols * 4 * PATCH_IN);
+        for py in ys.chunks_exact(PATCH) {
+            for px in xs.chunks_exact(PATCH) {
+                for c in 0..3 {
+                    for &(y0, y1, dy) in py {
+                        for &(x0, x1, dx) in px {
+                            let pixel = |x, y| rgb.get_pixel(x, y)[c] as f32;
+                            let line = |y| (1. - dx) * pixel(x0, y) + dx * pixel(x1, y);
+                            let value = ((1. - dy) * line(y0) + dy * line(y1)) / 255.;
+                            patches.push(f16::from_f32((value - mean[c]) / std[c]).to_bits());
+                        }
                     }
                 }
             }
         }
-    }
-    Ok(ImageInput {
-        patches,
-        embeddings: None,
-        patch_rows: rows * 2,
-        patch_cols: cols * 2,
-        first_token: 0,
-        tokens,
-        digest: crate::sha_bytes(&bytes),
-    })
+        Ok(patches)
+    }))
 }
 
 pub struct Pixtral {
@@ -319,6 +304,9 @@ impl Pixtral {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::ImageFormat;
+    use std::io::Cursor;
 
     #[test]
     fn row_separators_count_against_context() -> Result<()> {

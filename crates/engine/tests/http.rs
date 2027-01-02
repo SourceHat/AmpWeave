@@ -335,7 +335,10 @@ async fn cpu_images_queue_separately_cancel_and_recover() -> Result<()> {
         assert_eq!(cached > 0, hit, "red={} cached={cached}", png == RED);
     }
     let report = stats().send().await?.text().await?;
-    assert!(report.contains("ampweave_cpu_vision_images_total 4\n"));
+    // Unsalted red, salted red and changed bytes are distinct. The second
+    // salted red should hit both the CPU projection and decoder prefix.
+    assert!(report.contains("ampweave_cpu_vision_images_total 3\n"));
+    assert!(report.contains("ampweave_cpu_vision_cache_hits_total 1\n"));
     assert!(report.contains("ampweave_encoded_images_total 3\n"));
     tx.send(worker::Command::Shutdown).await?;
     owner.join().expect("fixture worker panicked")?;

@@ -1,8 +1,8 @@
 //! CPU image path for the DeepSeek V4.1 Flash 1214 vision tower.
 use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader, Rgb, RgbImage, imageops};
-use std::{io::Cursor, path::Path};
+use crate::ampweave::vision::{InlineImage, PlannedImage};
+use image::{Rgb, RgbImage, imageops};
+use std::path::Path;
 
 const PATCH: usize = 14;
 const MERGE: usize = 3;
@@ -21,7 +21,11 @@ fn tokens(h: usize, w: usize) -> usize {
 // Grid dimensions are in ViT patches, before the 3x3 spatial merge.
 fn grid(h: usize, w: usize) -> Result<(usize, usize)> {
     ensure!(
-        h > 0 && w > 0 && h <= 32768 && w <= 32768 && h * w <= 32 * 1024 * 1024,
+        h > 0
+            && w > 0
+            && h <= 32768
+            && w <= 32768
+            && h * w <= crate::ampweave::vision::MAX_SOURCE_PIXELS,
         "invalid DeepSeek image dimensions"
     );
     let scale = (295936. / (w * h) as f64).sqrt().max(1.);
@@ -50,58 +54,49 @@ fn grid(h: usize, w: usize) -> Result<(usize, usize)> {
 }
 
 pub fn inlined(uri: &str, remaining: usize) -> Result<ImageInput> {
-    let (media, encoded) = uri
-        .split_once(";base64,")
-        .context("expected an inline image")?;
-    let format = match media {
-        "data:image/png" => ImageFormat::Png,
-        "data:image/jpeg" => ImageFormat::Jpeg,
-        _ => anyhow::bail!("expected an inline PNG or JPEG"),
-    };
-    let bytes = STANDARD.decode(encoded)?;
-    let reader = || ImageReader::with_format(Cursor::new(&bytes), format);
-    let (w, h) = reader().into_dimensions()?;
-    let (rows, cols) = grid(h as usize, w as usize)?;
-    let count = tokens(rows, cols);
+    let plan = plan(uri)?;
     ensure!(
-        count <= remaining,
+        plan.input.tokens <= remaining,
         "request exceeds the DeepSeek image token budget"
     );
-    let rgb = reader().decode()?.into_rgb8();
-    let (width, height) = ((cols * PATCH) as u32, (rows * PATCH) as u32);
-    let fit = (width as f64 / w as f64).min(height as f64 / h as f64);
-    let rw = ((w as f64 * fit).round_ties_even() as u32).clamp(1, width);
-    let rh = ((h as f64 * fit).round_ties_even() as u32).clamp(1, height);
-    let mut padded = RgbImage::from_pixel(width, height, Rgb([127; 3]));
-    imageops::replace(
-        &mut padded,
-        &imageops::resize(&rgb, rw, rh, imageops::FilterType::CatmullRom),
-        ((width - rw) as f64 / 2.).round_ties_even() as i64,
-        ((height - rh) as f64 / 2.).round_ties_even() as i64,
-    );
-    let mut patches = Vec::with_capacity(rows * cols * 3 * PATCH * PATCH);
-    for y in 0..rows {
-        for x in 0..cols {
-            for c in 0..3 {
-                for dy in 0..PATCH {
-                    for dx in 0..PATCH {
-                        let pixel =
-                            padded.get_pixel((x * PATCH + dx) as u32, (y * PATCH + dy) as u32)[c];
-                        patches.push(bf16::from_f32(pixel as f32 / 127.5 - 1.).to_bits());
+    plan.prepare()
+}
+
+pub fn plan(uri: &str) -> Result<PlannedImage<'static>> {
+    let source = InlineImage::read(uri)?;
+    let (w, h) = (source.width, source.height);
+    let (rows, cols) = grid(h as usize, w as usize)?;
+    let count = tokens(rows, cols);
+    let input = source.layout(rows, cols, count);
+    Ok(PlannedImage::new(input, move || {
+        let rgb = source.decode()?.into_rgb8();
+        let (width, height) = ((cols * PATCH) as u32, (rows * PATCH) as u32);
+        let fit = (width as f64 / w as f64).min(height as f64 / h as f64);
+        let rw = ((w as f64 * fit).round_ties_even() as u32).clamp(1, width);
+        let rh = ((h as f64 * fit).round_ties_even() as u32).clamp(1, height);
+        let mut padded = RgbImage::from_pixel(width, height, Rgb([127; 3]));
+        imageops::replace(
+            &mut padded,
+            &imageops::resize(&rgb, rw, rh, imageops::FilterType::CatmullRom),
+            ((width - rw) as f64 / 2.).round_ties_even() as i64,
+            ((height - rh) as f64 / 2.).round_ties_even() as i64,
+        );
+        let mut patches = Vec::with_capacity(rows * cols * 3 * PATCH * PATCH);
+        for y in 0..rows {
+            for x in 0..cols {
+                for c in 0..3 {
+                    for dy in 0..PATCH {
+                        for dx in 0..PATCH {
+                            let pixel = padded
+                                .get_pixel((x * PATCH + dx) as u32, (y * PATCH + dy) as u32)[c];
+                            patches.push(bf16::from_f32(pixel as f32 / 127.5 - 1.).to_bits());
+                        }
                     }
                 }
             }
         }
-    }
-    Ok(ImageInput {
-        patches,
-        embeddings: None,
-        patch_rows: rows,
-        patch_cols: cols,
-        first_token: 0,
-        tokens: count,
-        digest: crate::sha_bytes(&bytes),
-    })
+        Ok(patches)
+    }))
 }
 
 struct Block {
@@ -332,6 +327,7 @@ impl Tower for DeepSeek {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     #[test]
     fn rectangular_grids_include_delimiters_and_pad_partial_merge_blocks() -> Result<()> {

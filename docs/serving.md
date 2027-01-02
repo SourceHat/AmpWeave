@@ -482,8 +482,8 @@ revisions and SPDX inventory.
 
 ```sh
 sh tools/stage-container.sh ./container-context
-docker build -f container-context/Containerfile -t ampweave:0.2.1 container-context
-docker run --rm ampweave:0.2.1 doctor --build-only
+docker build -f container-context/Containerfile -t ampweave:0.2.2 container-context
+docker run --rm ampweave:0.2.2 doctor --build-only
 ```
 
 For example, to serve one compatible Qwen4 checkpoint on the loopback
@@ -494,7 +494,7 @@ and `AMPWEAVE_API_TOKEN`, then run:
 docker run --rm --gpus "device=$GPU_UUID" \
   -e NVIDIA_VISIBLE_DEVICES="$GPU_UUID" -e CUDA_VISIBLE_DEVICES="$GPU_UUID" \
   -e AMPWEAVE_API_TOKEN -p 127.0.0.1:8000:8000 -v "$MODEL_DIR:/weights:ro" \
-  ampweave:0.2.1 serve-qwen4 --model-dir /weights --served-model-name local-model \
+  ampweave:0.2.2 serve-qwen4 --model-dir /weights --served-model-name local-model \
   --host 0.0.0.0 --port 8000 --max-context 32768 --kv-tokens 32768 \
   --max-running 1 --mtp-depth 2 --vision
 ```

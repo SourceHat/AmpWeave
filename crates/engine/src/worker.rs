@@ -605,6 +605,40 @@ pub(crate) enum LengthLimit {
     Pool,
 }
 
+/// Choices share host buffers and one reservation until the decoder consumes
+/// them. Dropped or rejected submissions release their charge automatically.
+#[derive(Clone, Default)]
+pub struct QueuedImages(Option<Arc<ImagePayload>>);
+
+struct ImagePayload {
+    images: Vec<ImageInput>,
+    _reservation: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl QueuedImages {
+    pub fn new(
+        images: Vec<ImageInput>,
+        reservation: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Self {
+        Self((!images.is_empty()).then(|| {
+            Arc::new(ImagePayload {
+                images,
+                _reservation: reservation,
+            })
+        }))
+    }
+
+    fn take(&mut self) -> Vec<ImageInput> {
+        let Some(batch) = self.0.take() else {
+            return Vec::new();
+        };
+        match Arc::try_unwrap(batch) {
+            Ok(payload) => payload.images,
+            Err(batch) => batch.images.clone(),
+        }
+    }
+}
+
 pub struct Submission {
     pub pending: Pending,
     pub elastic_output: bool,
@@ -616,7 +650,7 @@ pub struct Submission {
     pub(crate) prefilled: Option<oneshot::Sender<()>>,
     pub admitted: oneshot::Sender<AdmissionReply>,
     pub output: Output,
-    pub images: Vec<ImageInput>,
+    pub images: QueuedImages,
 }
 
 pub enum Frame {
@@ -1081,7 +1115,7 @@ struct Running<'a> {
     stop: StopFilter,
     thinking: Option<QwenThinking>,
     tool_output: Option<ToolOutput>,
-    images: Vec<ImageInput>,
+    images: QueuedImages,
     options: Arc<Options>,
     prefilled: Option<oneshot::Sender<()>>,
     length_limit: LengthLimit,
@@ -1111,7 +1145,7 @@ impl<'a> Running<'a> {
         }
         let (stop, tool_output) = if chat.is_inkling() {
             let direct_text = options.tools.is_empty()
-                && req.images.is_empty()
+                && req.images.0.is_none()
                 && chat
                     .id("<|message_model|>")
                     .zip(chat.id("<|content_text|>"))
@@ -1467,7 +1501,8 @@ pub fn run(
             } else {
                 let mut encoded = 0;
                 let keep_metadata = backend.uses_image_positions();
-                state.images.retain_mut(|image| {
+                let mut images = state.images.take();
+                images.retain_mut(|image| {
                     if image.first_token + image.tokens > admission.cached_tokens {
                         // An image that straddles the boundary still needs a full encode.
                         encoded += 1;
@@ -1480,10 +1515,10 @@ pub fn run(
                         false
                     }
                 });
-                let prepared = if state.images.is_empty() {
+                let prepared = if images.is_empty() {
                     Ok(())
                 } else {
-                    backend.prepare_images(id, std::mem::take(&mut state.images))
+                    backend.prepare_images(id, images)
                 };
                 match prepared {
                     Ok(()) => {
@@ -1986,7 +2021,7 @@ mod tests {
                     prefilled: None,
                     admitted,
                     output,
-                    images: vec![],
+                    images: QueuedImages::default(),
                 },
             );
             assert_eq!(state.emit_token(1, &[0])?, (stop.is_some(), false));
@@ -2101,7 +2136,7 @@ mod tests {
                 prefilled: None,
                 admitted,
                 output,
-                images,
+                images: QueuedImages::new(images, None),
             })))
             .await
             .ok()

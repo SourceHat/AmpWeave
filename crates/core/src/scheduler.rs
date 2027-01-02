@@ -637,7 +637,6 @@ pub struct Scheduler {
     draining: bool,
     hybrid: bool,
     prefix_retention: RecurrentPrefixRetention,
-    qwen4_retention: bool,
     inflight_prefix_reuse: bool,
     generated_prefixes: bool,
 }
@@ -763,7 +762,6 @@ impl Scheduler {
             InklingPrefixPolicy::EXACT_LIMIT,
             crate::flash_next::prefix::MAX_STATE_SLOTS,
         )?;
-        out.qwen4_retention = true;
         out.inflight_prefix_reuse = true;
         out.flexible_mixed_chunk = true;
         Ok(out)
@@ -832,7 +830,6 @@ impl Scheduler {
             draining: false,
             hybrid,
             prefix_retention: InklingPrefixPolicy::Exact.retention(),
-            qwen4_retention: false,
             inflight_prefix_reuse: false,
             generated_prefixes: false,
         })
@@ -1073,13 +1070,21 @@ impl Scheduler {
         )
     }
 
-    // Under Qwen4 snapshot pressure, evict an older checkpoint along an
-    // already retained branch before taking another chat's only checkpoint.
-    // Compare physical page generations: no prompt scans or new cache matches.
+    // Private-history decoders copy pages on restore. Compare their retained
+    // input instead. This only ranks victims; it never authorizes a restore.
+    fn same_branch(&self, shorter: &Prefix, longer: &Prefix) -> bool {
+        shorter.scope == longer.scope
+            && if self.private_histories.is_some() {
+                longer
+                    .retained(self.page_size)
+                    .starts_with(shorter.retained(self.page_size))
+            } else {
+                longer.pages.starts_with(&shorter.pages)
+            }
+    }
+
+    // Prefer a redundant checkpoint to another conversation's only state.
     fn prefix_victim(&self, incoming: &Prefix, oldest: usize) -> usize {
-        if !self.qwen4_retention {
-            return oldest;
-        }
         self.prefixes
             .iter()
             .position(|old| {
@@ -1088,9 +1093,8 @@ impl Scheduler {
                     && std::iter::once(incoming).chain(&self.prefixes).any(|new| {
                         new.anchor == old.anchor
                             && !new.generated
-                            && new.scope == old.scope
                             && new.pages.len() > old.pages.len()
-                            && new.pages.starts_with(&old.pages)
+                            && self.same_branch(old, new)
                     })
             })
             .unwrap_or(oldest)
@@ -1100,18 +1104,17 @@ impl Scheduler {
         let hit = &self.prefixes[index];
         // A short follow-up can hit the exact state without creating a new
         // edit anchor. Keep its nearest retained ancestor hot as well.
-        let anchor = if self.qwen4_retention && !hit.anchor && !hit.generated {
-            self.prefixes
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| {
-                    p.anchor && p.scope == hit.scope && hit.pages.starts_with(&p.pages)
-                })
-                .max_by_key(|(_, p)| p.pages.len())
-                .map(|(i, _)| i)
-        } else {
-            None
-        };
+        let anchor =
+            if self.hybrid && self.prefix_retention.anchors > 0 && !hit.anchor && !hit.generated {
+                self.prefixes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.anchor && self.same_branch(p, hit))
+                    .max_by_key(|(_, p)| p.pages.len())
+                    .map(|(i, _)| i)
+            } else {
+                None
+            };
         if index + 1 == self.prefixes.len() && anchor.is_none_or(|i| i + 1 == index) {
             return;
         }
@@ -2339,6 +2342,27 @@ mod tests {
                 return Ok(checkpoints);
             }
         }
+    }
+
+    #[test]
+    fn recurrent_families_keep_an_independent_conversation() -> Result<()> {
+        let now = Instant::now();
+        for mut s in [
+            Scheduler::new_paged_recurrent(131072, 2, 32768, 32768)?,
+            Scheduler::new_mistral5(131072, 2, 32768, 32768)?,
+            Scheduler::new_inkling(131072, 2, 32768, 32768)?,
+            Scheduler::new_qwen_hybrid(131072, 2, 32768, 32768)?,
+        ] {
+            s.configure_recurrent_prefixes(RecurrentPrefixRetention::exact(2))?;
+            for (id, len, scope) in [(1, 8193, 1), (2, 4097, 2), (3, 6145, 2), (4, 8193, 2)] {
+                s.submit(request(id, len, 1, scope, now)).unwrap();
+                finish_prefill(&mut s, id)?;
+            }
+            s.submit(request(5, 8300, 1, 1, now)).unwrap();
+            let turn = s.next_turn()?;
+            assert_eq!(turn.admitted[0].restore_state, Some(snapshot(1, 8192)));
+        }
+        Ok(())
     }
 
     #[test]

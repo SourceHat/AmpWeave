@@ -2,13 +2,11 @@ use super::Http;
 use crate::{
     protocol::{Options, StopFilter},
     worker::{
-        AdmissionReply, Command, Frame, LengthLimit, OutputReader, Submission, output_channel,
+        AdmissionReply, Command, Frame, LengthLimit, OutputReader, QueuedImages, Submission,
+        output_channel,
     },
 };
-use ampweave_core::{
-    ampweave::vision::ImageInput,
-    scheduler::{Pending, PromptTokens, RequestId},
-};
+use ampweave_core::scheduler::{Pending, PromptTokens, RequestId};
 use axum::http::StatusCode;
 use std::{
     collections::VecDeque,
@@ -28,7 +26,7 @@ pub(super) struct Prompt {
     pub stop: StopFilter,
     pub elastic_output: bool,
     pub length_limit: LengthLimit,
-    pub images: Vec<ImageInput>,
+    pub images: QueuedImages,
 }
 
 impl Prompt {

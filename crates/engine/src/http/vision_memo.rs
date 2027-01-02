@@ -1,4 +1,4 @@
-//! Qwen4 can replay a long image history on every turn. Cache only the CPU
+//! Chat clients replay image history on every turn. Cache only the CPU
 //! tower's output. The decoder still checks its own scope and image positions.
 use ampweave_core::{ampweave::vision::ImageInput, vision_cpu::Encoder};
 use std::{collections::VecDeque, mem::size_of_val, sync::Mutex};
@@ -32,18 +32,24 @@ impl Key {
 pub(super) struct VisionMemo(Mutex<VecDeque<(Key, Box<[u16]>)>>);
 
 impl VisionMemo {
-    // A replay longer than the LRU can evict every hit before reading it.
-    // Visit hits first via references; the decoder still sees the original order.
-    pub(super) fn hits_first(&self, scope: [u8; 32], images: &mut [&mut ImageInput]) {
-        if images.len() > 1
-            && let Ok(entries) = self.0.lock()
-            && !entries.is_empty()
+    pub(super) fn restore(
+        &self,
+        scope: [u8; 32],
+        image: &mut ImageInput,
+        check: &(dyn Fn() -> anyhow::Result<()> + Sync),
+    ) -> anyhow::Result<bool> {
+        check()?;
+        let key = Key::new(scope, image);
+        if let Ok(mut entries) = self.0.lock()
+            && let Some(i) = entries.iter().position(|(k, _)| k == &key)
+            && let Some(entry) = entries.remove(i)
         {
-            images.sort_by_cached_key(|image| {
-                let key = Key::new(scope, image);
-                !entries.iter().any(|(k, _)| *k == key)
-            });
+            image.embeddings = Some(entry.1.to_vec());
+            image.patches = Vec::new();
+            entries.push_back(entry);
+            return Ok(true);
         }
+        Ok(false)
     }
 
     // The HTTP image worker serializes CPU projections per server.
@@ -54,23 +60,29 @@ impl VisionMemo {
         image: &mut ImageInput,
         encoder: &Encoder,
         check: &(dyn Fn() -> anyhow::Result<()> + Sync),
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         check()?;
         let key = Key::new(scope, image);
-        if let Ok(mut entries) = self.0.lock()
-            && let Some(i) = entries.iter().position(|(k, _)| *k == key)
-            && let Some(entry) = entries.remove(i)
-        {
-            image.embeddings = Some(entry.1.to_vec());
-            image.patches = Vec::new();
-            entries.push_back(entry);
-            return Ok(true);
-        }
         encoder.encode_checked(std::slice::from_mut(image), check)?;
         check()?;
         if let Some(values) = image.embeddings.as_deref() {
             self.insert(key, values, MAX_BYTES);
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn replay(
+        &self,
+        scope: [u8; 32],
+        image: &mut ImageInput,
+        encoder: &Encoder,
+        check: &(dyn Fn() -> anyhow::Result<()> + Sync),
+    ) -> anyhow::Result<bool> {
+        if self.restore(scope, image, check)? {
+            return Ok(true);
+        }
+        self.project(scope, image, encoder, check)?;
         Ok(false)
     }
 
@@ -136,11 +148,12 @@ mod tests {
                     ..input(i as u8)
                 })
                 .collect();
-            let mut order = history.iter_mut().collect::<Vec<_>>();
-            cache.hits_first([0; 32], &mut order);
             let mut hits = 0;
-            for image in order {
-                hits += usize::from(cache.project([0; 32], image, &encoder, &|| Ok(()))?);
+            for image in &mut history {
+                hits += usize::from(cache.restore([0; 32], image, &|| Ok(()))?);
+            }
+            for image in history.iter_mut().filter(|i| i.embeddings.is_none()) {
+                cache.project([0; 32], image, &encoder, &|| Ok(()))?;
             }
             assert_eq!(hits, expected);
             for (i, image) in history.iter().enumerate() {
@@ -162,7 +175,7 @@ mod tests {
         let key = |n| Key::new([1; 32], &input(n));
         cache.insert(key(1), &[1; 3], 12);
         cache.insert(key(2), &[2; 3], 12);
-        assert!(cache.project([1; 32], &mut input(1), &encoder, &|| Ok(()))?);
+        assert!(cache.replay([1; 32], &mut input(1), &encoder, &|| Ok(()))?);
         cache.insert(key(3), &[3; 3], 12);
         cache.insert(key(4), &[4; 7], 12);
         let entries = cache.0.lock().unwrap();
@@ -182,21 +195,21 @@ mod tests {
         };
         assert!(
             cache
-                .project([0; 32], &mut input(1), &encoder, &check)
+                .replay([0; 32], &mut input(1), &encoder, &check)
                 .is_err()
         );
-        assert!(!cache.project([0; 32], &mut input(1), &encoder, &|| Ok(()))?);
+        assert!(!cache.replay([0; 32], &mut input(1), &encoder, &|| Ok(()))?);
         assert_eq!(calls.load(Relaxed), 2);
         Ok(())
     }
 
     #[test]
-    fn qwen4_replay_uses_only_successful_matching_projections() -> anyhow::Result<()> {
+    fn replay_uses_only_successful_matching_projections() -> anyhow::Result<()> {
         let cache = VisionMemo::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let encoder = Encoder::new(Counting(calls.clone()), 1)?;
         let encode =
-            |scope, image: &mut ImageInput| cache.project([scope; 32], image, &encoder, &|| Ok(()));
+            |scope, image: &mut ImageInput| cache.replay([scope; 32], image, &encoder, &|| Ok(()));
         let mut bad = input(1);
         bad.patches.clear();
         assert!(encode(0, &mut bad).is_err());
@@ -217,7 +230,7 @@ mod tests {
         assert!(!encode(0, &mut resized)?);
         assert!(
             cache
-                .project([0; 32], &mut input(1), &encoder, &|| anyhow::bail!(
+                .replay([0; 32], &mut input(1), &encoder, &|| anyhow::bail!(
                     "cancelled"
                 ))
                 .is_err()

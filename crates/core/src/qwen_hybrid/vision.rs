@@ -1,18 +1,16 @@
 use super::{Architecture, TextConfig, TextPack};
 use crate::{
-    ampweave::vision::ImageInput,
+    ampweave::vision::{ImageInput, InlineImage, PlannedImage},
     exl3::LinearSpec,
     model::{Dtype, WeightArchive},
 };
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use half::{bf16, f16};
-use image::{ImageFormat, ImageReader, RgbImage, imageops::FilterType};
+use image::{RgbImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::Cursor,
     path::Path,
 };
 
@@ -324,41 +322,29 @@ impl Processor {
         self.size.longest_edge / (self.patch_size * self.merge_size).pow(2)
     }
 
-    pub fn inlined(&self, uri: &str, tokens_left: usize) -> Result<ImageInput> {
-        let Some((media, content)) = uri.split_once(";base64,") else {
-            anyhow::bail!("use a base64 data URL for images");
-        };
-        let format = match media {
-            "data:image/png" => ImageFormat::Png,
-            "data:image/jpeg" => ImageFormat::Jpeg,
-            _ => anyhow::bail!("expected an inline PNG or JPEG"),
-        };
-        let bytes = STANDARD.decode(content)?;
-        let input = || ImageReader::with_format(Cursor::new(&bytes), format);
-        let (width, height) = input().into_dimensions()?;
-        let (w, h) = self.resize(width as usize, height as usize)?;
+    pub fn plan(&self, uri: &str) -> Result<PlannedImage<'_>> {
+        let source = InlineImage::read(uri)?;
+        let (w, h) = self.resize(source.width as usize, source.height as usize)?;
+        let (rows, cols) = (h / self.patch_size, w / self.patch_size);
+        let tokens = rows * cols / self.merge_size.pow(2);
         ensure!(
-            w * h / (self.patch_size * self.merge_size).pow(2) <= tokens_left,
+            tokens <= self.max_tokens(),
+            "image exceeds the checkpoint pixel budget"
+        );
+        let input = source.layout(rows, cols, tokens);
+
+        Ok(PlannedImage::new(input, move || {
+            Ok(self.prepare_rgb(&source.on_white()?)?.patches)
+        }))
+    }
+
+    pub fn inlined(&self, uri: &str, tokens_left: usize) -> Result<ImageInput> {
+        let plan = self.plan(uri)?;
+        ensure!(
+            plan.input.tokens <= tokens_left,
             "request exceeds the vision patch budget"
         );
-        let rgba = input().decode()?.into_rgba8();
-        let rgb = RgbImage::from_fn(width, height, |x, y| {
-            let p = rgba.get_pixel(x, y).0;
-            let alpha = u16::from(p[3]);
-            image::Rgb(std::array::from_fn(|i| {
-                ((u16::from(p[i]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
-            }))
-        });
-        let prepared = self.prepare_rgb(&rgb)?;
-        Ok(ImageInput {
-            embeddings: None,
-            patches: prepared.patches,
-            patch_rows: prepared.grid[1],
-            patch_cols: prepared.grid[2],
-            first_token: 0,
-            tokens: prepared.text_tokens,
-            digest: crate::sha_bytes(&bytes),
-        })
+        plan.prepare()
     }
 }
 

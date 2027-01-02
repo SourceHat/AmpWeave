@@ -309,12 +309,12 @@ impl ReasoningVision {
         }
     }
 
-    pub fn max_tokens(&self) -> usize {
+    pub fn plan(&self, uri: &str) -> Result<crate::ampweave::vision::PlannedImage<'_>> {
         match self {
-            Self::DeepSeek1214 => 2048,
-            Self::Mistral5 => 4096,
-            Self::Qwen(processor, _) => processor.max_tokens(),
-            Self::Glm5(processor, _) => processor.max_tokens(),
+            Self::DeepSeek1214 => crate::vision_cpu::deepseek::plan(uri),
+            Self::Mistral5 => crate::vision_cpu::mistral5::plan(uri),
+            Self::Qwen(processor, _) => processor.plan(uri),
+            Self::Glm5(processor, _) => processor.plan(uri),
         }
     }
 

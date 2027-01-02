@@ -6,12 +6,13 @@ use crate::{
     worker::{AdmissionError, Command, Done, Frame, LengthLimit, Lifecycle, Metrics, Times},
 };
 use ampweave_core::{
-    ampweave::vision::{IMAGE_TOKEN, ImageInput, ImageRejection, MAX_IMAGE_TOKENS},
+    ampweave::vision::{IMAGE_TOKEN, ImageInput, ImageRejection, PlannedImage},
     chat::{ChatTokenizer, Message, text_part},
     scheduler::{MAX_QUEUE, PromptTokens, Reject},
 };
 use axum::{
     Json, Router,
+    body::HttpBody,
     extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     response::{
@@ -35,6 +36,8 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 mod choices;
+#[cfg(test)]
+mod image_tests;
 mod responses;
 mod text_tokens;
 mod vision_memo;
@@ -44,6 +47,9 @@ use text_tokens::TextTokenMemo;
 const TOKEN_WORKERS: usize = 4;
 const CPU_IMAGE_INTAKE: usize = 4;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+// An uncompressible 8K RGBA screenshot takes about 169 MiB in base64.
+const VISION_BODY_BYTES: usize = 256 << 20;
+const INTAKE_UNIT: usize = 16 << 20;
 
 #[derive(Clone, Copy, Default)]
 pub struct ThinkingSamplingDefaults {
@@ -93,12 +99,13 @@ impl ThinkingSamplingDefaults {
 pub struct Http {
     tokenizer: Arc<ChatTokenizer>,
     text_tokens: TextTokenMemo,
-    qwen_images: vision_memo::VisionMemo,
-    qwen_image_hits: AtomicU64,
+    vision_memo: vision_memo::VisionMemo,
+    vision_hits: AtomicU64,
     commands: mpsc::Sender<Command>,
     token_workers: Arc<Semaphore>,
     image_intake: Arc<Semaphore>,
     image_worker: Arc<Semaphore>,
+    image_rows: Arc<Semaphore>,
     intake: Arc<Semaphore>,
     model: String,
     aliases: Vec<String>,
@@ -129,12 +136,15 @@ impl Http {
         Self {
             tokenizer,
             text_tokens: TextTokenMemo::default(),
-            qwen_images: vision_memo::VisionMemo::default(),
-            qwen_image_hits: AtomicU64::new(0),
+            vision_memo: vision_memo::VisionMemo::default(),
+            vision_hits: AtomicU64::new(0),
             commands,
             token_workers: Arc::new(Semaphore::new(TOKEN_WORKERS)),
             image_intake: Arc::new(Semaphore::new(CPU_IMAGE_INTAKE)),
             image_worker: Arc::new(Semaphore::new(1)),
+            // Bound host payloads queued behind the decoder, even for highly
+            // compressed screenshots. A single request can use the full context.
+            image_rows: Arc::new(Semaphore::new(context.min(Semaphore::MAX_PERMITS))),
             intake: Arc::new(Semaphore::new(MAX_QUEUE + TOKEN_WORKERS)),
             model,
             aliases: Vec::new(),
@@ -181,6 +191,17 @@ impl Http {
         Ok(ids)
     }
 
+    fn body_limit(&self) -> usize {
+        let text = self.context.saturating_mul(16).saturating_add(4 << 20);
+        if self.tokenizer.vision().is_some() || self.tokenizer.reasoning_vision().is_some() {
+            text.max(VISION_BODY_BYTES)
+        } else if self.tokenizer.is_inkling() || self.tokenizer.uses_reasoning_chat() {
+            text
+        } else {
+            2 << 20
+        }
+    }
+
     pub fn router(self) -> Router {
         let inkling = self.tokenizer.is_inkling();
         let hybrid = self.tokenizer.uses_reasoning_chat();
@@ -191,12 +212,7 @@ impl Http {
         } else {
             post(chat)
         };
-        // A valid long prompt can exceed the legacy Qwen body limit before tokenization.
-        let body_limit = if inkling || hybrid {
-            (self.context.saturating_mul(16)).saturating_add(4 << 20)
-        } else {
-            2 << 20
-        };
+        let body_limit = self.body_limit();
         Router::new()
             .route("/healthz", get(|| async { StatusCode::OK }))
             .route("/health", get(health))
@@ -249,7 +265,9 @@ pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response 
     let kind = match status {
         StatusCode::UNPROCESSABLE_ENTITY => "invalid_model_output",
         StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
-        StatusCode::BAD_REQUEST | StatusCode::REQUEST_TIMEOUT => "invalid_request_error",
+        StatusCode::BAD_REQUEST | StatusCode::REQUEST_TIMEOUT | StatusCode::PAYLOAD_TOO_LARGE => {
+            "invalid_request_error"
+        }
         StatusCode::UNAUTHORIZED => "authentication_error",
         _ => "server_error",
     };
@@ -362,7 +380,7 @@ async fn metrics(State(s): State<Arc<Http>>, h: HeaderMap) -> Response {
         ("generated_tokens_total", &m.generated),
         ("encoded_images_total", &m.encoded_images),
         ("cpu_vision_images_total", &m.cpu_vision_images),
-        ("cpu_vision_cache_hits_total", &s.qwen_image_hits),
+        ("cpu_vision_cache_hits_total", &s.vision_hits),
         ("cpu_vision_us_total", &m.cpu_vision_us),
         ("cpu_vision_failures_total", &m.cpu_vision_failures),
         (
@@ -500,8 +518,20 @@ async fn read_submission<T: DeserializeOwned>(
     if !s.is_ready() {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, "model is not ready"));
     }
-    // Acquire before buffering the body, and hold through tokenization.
-    let Ok(permit) = s.intake.clone().try_acquire_owned() else {
+    // Bound buffered bytes as well as request count. Reserve the endpoint
+    // maximum before reading a chunked body whose size is not yet known.
+    let limit = s.body_limit() as u64;
+    let length = request.body().size_hint().upper().unwrap_or(limit);
+    if length > limit {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {limit} bytes"),
+        ));
+    }
+    let units = length
+        .div_ceil(INTAKE_UNIT as u64)
+        .clamp(1, (MAX_QUEUE + TOKEN_WORKERS) as u64);
+    let Ok(permit) = s.intake.clone().try_acquire_many_owned(units as u32) else {
         return Err(error(
             StatusCode::TOO_MANY_REQUESTS,
             "request intake is full",
@@ -509,6 +539,10 @@ async fn read_submission<T: DeserializeOwned>(
     };
     match tokio::time::timeout(BODY_TIMEOUT, Json::<T>::from_request(request, s)).await {
         Ok(Ok(Json(body))) => Ok((permit, body)),
+        Ok(Err(e)) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {limit} bytes"),
+        )),
         Ok(Err(e)) => Err(error(StatusCode::BAD_REQUEST, e.body_text())),
         Err(_) => Err(error(StatusCode::REQUEST_TIMEOUT, "request body deadline")),
     }
@@ -594,16 +628,16 @@ fn checked_inkling(
     Ok((Input::Inkling { messages, effort }, options))
 }
 
-fn encode_inkling(
-    tokenizer: &ChatTokenizer,
+fn encode_inkling<'a>(
+    tokenizer: &'a ChatTokenizer,
+    context: usize,
     mut messages: Vec<Value>,
     tools: &[Value],
     effort: &Value,
     encode_text: impl FnOnce(&str) -> anyhow::Result<PromptTokens>,
-) -> anyhow::Result<(PromptTokens, Vec<ImageInput>)> {
+) -> anyhow::Result<(PromptTokens, Vec<PlannedImage<'a>>)> {
     use anyhow::{Context, ensure};
     let mut images = Vec::new();
-    let mut total = 0;
     for msg in &mut messages {
         let role = msg["role"].as_str().unwrap_or("").to_owned();
         if let Some(parts) = msg["content"].as_array_mut() {
@@ -619,15 +653,10 @@ fn encode_inkling(
                             .and_then(|u| u.as_str().or_else(|| u.get("url")?.as_str()))
                             .or_else(|| part.get("image").and_then(Value::as_str))
                             .context("missing image URL")?;
-                        let img = ImageInput::inlined(
+                        let img = ImageInput::plan(
                             url,
                             tokenizer.vision().context("model has no vision tower")?,
                         )?;
-                        total += img.tokens;
-                        ensure!(
-                            total <= MAX_IMAGE_TOKENS,
-                            "request exceeds the Inkling image patch budget"
-                        );
                         images.push(img);
                         *part = json!({"type":"image"});
                     }
@@ -661,22 +690,13 @@ fn encode_inkling(
         return Ok((ids, images));
     }
     let encoded = tokenizer.encode(&rendered)?;
-    let mut ids = Vec::with_capacity(encoded.len() + total);
-    let mut next = 0;
-    for id in encoded {
-        if Some(id) == marker {
-            let img = images
-                .get_mut(next)
-                .context("unexpected image placeholder")?;
-            img.first_token = ids.len();
-            ids.extend(std::iter::repeat_n(id, img.tokens));
-            next += 1;
-        } else {
-            ids.push(id);
-        }
-    }
-    ensure!(next == images.len(), "missing image placeholder");
-    Ok((ids.into(), images))
+    expand_images(
+        encoded,
+        marker.context("missing image token")?,
+        images,
+        context,
+        false,
+    )
 }
 
 async fn chat(State(s): State<Arc<Http>>, request: Request) -> Response {
@@ -848,7 +868,7 @@ fn take_hybrid_images(
             let Some(content) = msg.get_mut("content") else {
                 continue;
             };
-            let Some(parts) = content.as_array() else {
+            let Some(parts) = content.as_array_mut() else {
                 continue;
             };
             // GLM can conflate consecutive, short image spans without an ordinal.
@@ -874,11 +894,20 @@ fn take_hybrid_images(
                 match part.get("type").and_then(Value::as_str) {
                     Some("image_url" | "input_image" | "image") => {
                         ensure!(can_see, "images require a user or tool message");
-                        let url = part
-                            .get("image_url")
-                            .and_then(|v| v.as_str().or_else(|| v.get("url")?.as_str()))
-                            .or_else(|| part.get("image").and_then(Value::as_str))
-                            .context("missing image URL")?;
+                        // Move a potentially large data URL out of the JSON.
+                        let url = match part.get_mut("image_url").map(Value::take) {
+                            Some(Value::String(url)) => Some(url),
+                            Some(Value::Object(mut nested)) => match nested.remove("url") {
+                                Some(Value::String(url)) => Some(url),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                        .or_else(|| match part.get_mut("image").map(Value::take) {
+                            Some(Value::String(url)) => Some(url),
+                            _ => None,
+                        })
+                        .context("missing image URL")?;
                         if numbered {
                             index += 1;
                             if !rendered.is_empty() && !rendered.ends_with('\n') {
@@ -890,7 +919,7 @@ fn take_hybrid_images(
                         if numbered {
                             rendered.push('\n');
                         }
-                        urls.push(url.to_owned());
+                        urls.push(url);
                     }
                     _ => anyhow::bail!("unsupported content part"),
                 }
@@ -901,41 +930,47 @@ fn take_hybrid_images(
     Ok(urls)
 }
 
-fn encode_hybrid_images(
-    tokenizer: &ChatTokenizer,
+// Each processor validates one image. Only the expanded prompt, including
+// text, image delimiters and any row breaks, shares the request context.
+fn expand_images(
     encoded: Vec<u32>,
-    urls: Vec<String>,
-) -> anyhow::Result<(Vec<u32>, Vec<ImageInput>)> {
+    marker: u32,
+    mut images: Vec<PlannedImage<'_>>,
+    context: usize,
+    row_breaks: bool,
+) -> anyhow::Result<(PromptTokens, Vec<PlannedImage<'_>>)> {
     use anyhow::{Context, ensure};
-    let processor = tokenizer
-        .reasoning_vision()
-        .context("model has no vision tower")?;
-    let marker = processor.marker();
     ensure!(
-        encoded.iter().filter(|&&id| id == marker).count() == urls.len(),
+        encoded.iter().filter(|&&id| id == marker).count() == images.len(),
         "image placeholders do not match the request"
     );
-    let mut remaining = processor.max_tokens();
-    let mut images = Vec::with_capacity(urls.len());
-    let mut urls = urls.into_iter();
-    let mut ids = Vec::with_capacity(encoded.len());
+    let length = images
+        .iter()
+        .try_fold(encoded.len() - images.len(), |n, image| {
+            n.checked_add(image.input.tokens)
+                .context("image span overflow")
+        })?;
+    ensure!(
+        length < context,
+        "prompt leaves no room for output in the context"
+    );
+    let mut next = images.iter_mut();
+    let mut ids = Vec::with_capacity(length);
     for id in encoded {
-        if id == marker {
-            let url = urls.next().context("missing image input")?;
-            let mut image = processor.inlined(&url, remaining)?;
-            remaining -= image.tokens;
-            image.first_token = ids.len();
-            if tokenizer.is_mistral5() {
-                ampweave_core::vision_cpu::mistral5::append_tokens(&mut ids, &image);
-            } else {
-                ids.extend(std::iter::repeat_n(id, image.tokens));
-            }
-            images.push(image);
-        } else {
+        if id != marker {
             ids.push(id);
+            continue;
+        }
+        let image = &mut next.next().context("missing image input")?.input;
+        image.first_token = ids.len();
+        if row_breaks {
+            ampweave_core::vision_cpu::mistral5::append_tokens(&mut ids, image);
+        } else {
+            ids.extend(std::iter::repeat_n(id, image.tokens));
         }
     }
-    Ok((ids, images))
+    ensure!(ids.len() == length, "inconsistent image positions");
+    Ok((ids.into(), images))
 }
 
 fn checked_reasoning_chat(
@@ -1319,9 +1354,10 @@ async fn submit(
         let tokenizer = &route.tokenizer;
         let encode = |rendered: &str| route.encode_text(scope, rendered);
         let qwen_effort = qwen_effort.as_deref();
+        let context = route.metrics.context_limit(route.context);
         let encoded = match input {
             Input::Inkling { messages, effort } => {
-                encode_inkling(tokenizer, messages, &tools, &effort, encode)
+                encode_inkling(tokenizer, context, messages, &tools, &effort, encode)
             }
             Input::Chat(messages) if tokenizer.is_deepseek41_1214() => tokenizer
                 .encode_deepseek41_1214(&messages, &tools, qwen_effort)
@@ -1338,70 +1374,113 @@ async fn submit(
                 } else {
                     tokenizer.encode(&tokenizer.render_chat(&messages, &tools, qwen_effort)?)?
                 };
-                encode_hybrid_images(tokenizer, encoded, urls)
-                    .map(|(ids, images)| (ids.into(), images))
+                let processor = tokenizer
+                    .reasoning_vision()
+                    .ok_or_else(|| anyhow::anyhow!("model has no vision tower"))?;
+                let images = urls
+                    .into_iter()
+                    .map(|url| processor.plan(&url))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                expand_images(
+                    encoded,
+                    processor.marker(),
+                    images,
+                    context,
+                    tokenizer.is_mistral5(),
+                )
             }
             Input::Rendered(raw) => Ok((encode(&raw)?, Vec::new())),
         };
-        let (ids, mut images) = encoded?;
+        let (ids, plans) = encoded?;
         route
             .metrics
             .tokenization_us
             .fetch_add(token_start.elapsed().as_micros() as u64, Relaxed);
-        if !images.is_empty()
-            && let Some(encoder) = &tokenizer.cpu_vision
-        {
+        let rows = plans.iter().map(|p| p.input.tokens).sum::<usize>();
+        let reservation = if rows == 0 {
+            None
+        } else {
+            Some(
+                route
+                    .image_rows
+                    .clone()
+                    .try_acquire_many_owned(rows.try_into()?)?,
+            )
+        };
+        let check = || {
             anyhow::ensure!(
-                ids.len() < route.metrics.context_limit(route.context),
-                "prompt leaves no room for output in the context"
+                !cancel.is_closed() && route.is_ready(),
+                "image request abandoned"
             );
-            let check = || {
-                anyhow::ensure!(
-                    !cancel.is_closed() && route.is_ready(),
-                    "image request abandoned"
-                );
-                Ok(())
-            };
-            let mut projections = images.iter_mut().collect::<Vec<_>>();
-            if tokenizer.is_qwen4() {
-                route.qwen_images.hits_first(scope, &mut projections);
-            }
-            for image in projections {
+            Ok(())
+        };
+        let mut images = Vec::with_capacity(plans.len());
+        let mut misses = Vec::new();
+        // Consume hits before a long replay can evict them. Project one image
+        // at a time and fill its original position, independent of cache order.
+        for plan in plans {
+            if tokenizer.cpu_vision.is_some() {
+                let mut plan = plan;
                 let started = Instant::now();
-                let result = if tokenizer.is_qwen4() {
-                    route.qwen_images.project(scope, image, encoder, &check)
-                } else {
-                    encoder
-                        .encode_checked(std::slice::from_mut(image), &check)
-                        .map(|()| false)
+                let Ok(hit) = route.vision_memo.restore(scope, &mut plan.input, &check) else {
+                    return Ok(None);
                 };
                 route
                     .metrics
                     .cpu_vision_us
                     .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-                match result {
-                    Ok(true) => {
-                        route.qwen_image_hits.fetch_add(1, Relaxed);
-                    }
-                    Ok(false) => {
-                        route.metrics.cpu_vision_images.fetch_add(1, Relaxed);
-                    }
-                    Err(_) => {
-                        if check().is_ok() {
-                            route.metrics.cpu_vision_failures.fetch_add(1, Relaxed);
-                        }
-                        return Ok(None);
-                    }
+                if hit {
+                    route.vision_hits.fetch_add(1, Relaxed);
+                    images.push(Some(plan.input));
+                } else {
+                    misses.push((images.len(), plan));
+                    images.push(None);
                 }
+            } else {
+                if check().is_err() {
+                    return Ok(None);
+                }
+                images.push(Some(plan.prepare()?));
             }
         }
-        Ok::<_, anyhow::Error>(Some((ids, images, StopFilter::new(stops))))
+        if let Some(encoder) = &tokenizer.cpu_vision {
+            for (index, plan) in misses {
+                if check().is_err() {
+                    return Ok(None);
+                }
+                let mut image = plan.prepare()?;
+                let started = Instant::now();
+                let result = route
+                    .vision_memo
+                    .project(scope, &mut image, encoder, &check);
+                route
+                    .metrics
+                    .cpu_vision_us
+                    .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+                if result.is_err() {
+                    if check().is_ok() {
+                        route.metrics.cpu_vision_failures.fetch_add(1, Relaxed);
+                    }
+                    return Ok(None);
+                }
+                route.metrics.cpu_vision_images.fetch_add(1, Relaxed);
+                images[index] = Some(image);
+            }
+        }
+        let images = images
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| anyhow::anyhow!("missing image projection"))?;
+        Ok::<_, anyhow::Error>(Some((ids, images, StopFilter::new(stops), reservation)))
     });
     let result = computed.await;
     drop(observer);
-    let (ids, images, stop) = match result {
+    let (ids, images, stop, reservation) = match result {
         Ok(Ok(Some(result))) => result,
         Ok(Ok(None)) => return error(StatusCode::SERVICE_UNAVAILABLE, "image encoder unavailable"),
+        Ok(Err(cause)) if cause.is::<tokio::sync::TryAcquireError>() => {
+            return error(StatusCode::TOO_MANY_REQUESTS, "image staging queue is full");
+        }
         Ok(Err(cause)) => {
             return error(
                 StatusCode::BAD_REQUEST,
@@ -1473,7 +1552,7 @@ async fn submit(
         length_limit,
         options: Arc::new(options),
         stop,
-        images,
+        images: crate::worker::QueuedImages::new(images, reservation),
     };
     let (notice, more) = if count > 1 {
         // Short prompts cannot share a complete page before the final prompt token.
@@ -1906,13 +1985,16 @@ fn inkling_instruction_roles_keep_prefix_tokens() -> anyhow::Result<()> {
         let Input::Inkling { messages, effort } = input else {
             anyhow::bail!("expected Inkling request");
         };
-        Ok(
-            encode_inkling(&tokenizer, messages, &options.tools, &effort, |text| {
-                tokenizer.encode(text).map(Into::into)
-            })?
-            .0
-            .to_vec(),
-        )
+        Ok(encode_inkling(
+            &tokenizer,
+            usize::MAX,
+            messages,
+            &options.tools,
+            &effort,
+            |text| tokenizer.encode(text).map(Into::into),
+        )?
+        .0
+        .to_vec())
     };
     let mut messages = vec![
         json!({"role":"system","content":"This is an archive."}),

@@ -1,12 +1,15 @@
 //! GLM5 Next vision checkpoint and single-image preprocessing.
 use super::Checkpoint;
-use crate::{ampweave::vision::ImageInput, exl3::LinearSpec, model::Dtype};
+use crate::{
+    ampweave::vision::{ImageInput, InlineImage, PlannedImage},
+    exl3::LinearSpec,
+    model::Dtype,
+};
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use half::f16;
-use image::{ImageFormat, ImageReader, Rgb, RgbImage, imageops};
+use image::{RgbImage, imageops};
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Cursor, path::Path};
+use std::{fs::File, path::Path};
 
 pub const VISUAL: &str = "model.visual";
 
@@ -102,7 +105,7 @@ impl Processor {
                 && height > 0
                 && width
                     .checked_mul(height)
-                    .is_some_and(|n| n <= 64 * 1024 * 1024),
+                    .is_some_and(|n| n <= crate::ampweave::vision::MAX_SOURCE_PIXELS),
             "invalid GLM5 image size"
         );
         let edge = self.patch_size * self.merge_size;
@@ -198,32 +201,29 @@ impl Processor {
         })
     }
 
-    pub fn inlined(&self, uri: &str, tokens_left: usize) -> Result<ImageInput> {
-        let Some((media, data)) = uri.split_once(";base64,") else {
-            anyhow::bail!("use a base64 data URL for images");
-        };
-        let format = match media {
-            "data:image/png" => ImageFormat::Png,
-            "data:image/jpeg" => ImageFormat::Jpeg,
-            _ => anyhow::bail!("expected an inline PNG or JPEG"),
-        };
-        let bytes = STANDARD.decode(data)?;
-        let reader = || ImageReader::with_format(Cursor::new(&bytes), format);
-        let (width, height) = reader().into_dimensions()?;
-        let (w, h) = self.canvas(width as usize, height as usize)?;
+    pub fn plan(&self, uri: &str) -> Result<PlannedImage<'_>> {
+        let source = InlineImage::read(uri)?;
+        let (w, h) = self.canvas(source.width as usize, source.height as usize)?;
+        let (rows, cols) = (h / self.patch_size, w / self.patch_size);
+        let tokens = rows * cols / self.merge_size.pow(2);
         ensure!(
-            w * h / (self.patch_size * self.merge_size).pow(2) <= tokens_left,
+            tokens <= self.max_tokens(),
+            "image exceeds the checkpoint pixel budget"
+        );
+        let input = source.layout(rows, cols, tokens);
+        let digest = input.digest;
+        Ok(PlannedImage::new(input, move || {
+            Ok(self.prepare_rgb(&source.on_white()?, digest)?.patches)
+        }))
+    }
+
+    pub fn inlined(&self, uri: &str, tokens_left: usize) -> Result<ImageInput> {
+        let plan = self.plan(uri)?;
+        ensure!(
+            plan.input.tokens <= tokens_left,
             "request exceeds the GLM5 image token budget"
         );
-        let pixels = reader().decode()?.into_rgba8();
-        let rgb = RgbImage::from_fn(width, height, |x, y| {
-            let rgba = pixels.get_pixel(x, y).0;
-            let a = u16::from(rgba[3]);
-            Rgb(std::array::from_fn(|i| {
-                ((a * u16::from(rgba[i]) + (255 - a) * 255 + 127) / 255) as u8
-            }))
-        });
-        self.prepare_rgb(&rgb, crate::sha_bytes(&bytes))
+        plan.prepare()
     }
 
     pub fn prepare_rgb8(&self, width: u32, height: u32, pixels: Vec<u8>) -> Result<ImageInput> {
@@ -403,6 +403,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgb;
 
     fn processor() -> Processor {
         Processor {
